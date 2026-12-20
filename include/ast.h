@@ -44,6 +44,7 @@ typedef struct AstType {
 typedef enum {
     EXPR_INT_LIT,
     EXPR_FLOAT_LIT,
+    EXPR_CHAR_LIT,
     EXPR_STRING_LIT,
     EXPR_IDENT,
     EXPR_UNARY,
@@ -61,6 +62,7 @@ typedef struct AstExpr {
     union {
         long long int_val;
         double float_val;
+        char char_val;
         InternedStr str_val;
         InternedStr ident;
 
@@ -115,9 +117,20 @@ typedef enum {
     STMT_IF,
     STMT_WHILE,
     STMT_FOR,
+    STMT_SWITCH,
+    STMT_BREAK,
+    STMT_CONTINUE,
     STMT_RETURN,
     STMT_EXPR
 } AstStmtKind;
+
+typedef struct {
+    bool is_default;
+    long long case_val;
+    Span span;
+    struct AstStmt **stmts;
+    int stmt_count;
+} AstSwitchCase;
 
 typedef struct AstStmt {
     AstStmtKind kind;
@@ -159,6 +172,12 @@ typedef struct AstStmt {
         struct {
             AstExpr *expr;
         } expr_stmt;
+
+        struct {
+            AstExpr *cond;
+            AstSwitchCase *cases;
+            int case_count;
+        } switch_stmt;
     };
 } AstStmt;
 

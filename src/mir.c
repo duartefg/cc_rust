@@ -8,14 +8,21 @@
 // ============================================================================
 
 typedef struct {
+    MirBlockId break_bb;
+    MirBlockId continue_bb;   // UINT32_MAX when inside a `switch` (so `continue` targets enclosing loop!)
+    int active_local_depth;   // Active locals count upon entering loop/switch
+} ControlTarget;
+
+typedef struct {
     Arena *arena;
     StringInterner *interner;
     MirBody *body;
     MirBlockId current_bb;
     MirLocalId active_locals[256];
     int active_local_count;
+    ControlTarget ctrl_stack[64];
+    int ctrl_top;
 } MirBuilder;
-
 
 static MirLocalId mir_new_temp(MirBuilder *b, HirType *type, Span span) {
     MirBody *body = b->body;
@@ -326,6 +333,7 @@ static void lower_stmt(MirBuilder *b, const HirStmt *stmt) {
         case HIR_STMT_WHILE: {
             MirBlockId cond_bb = mir_new_block(b);
             MirBlockId body_bb = mir_new_block(b);
+            MirBlockId step_bb = stmt->while_stmt.step ? mir_new_block(b) : cond_bb;
             MirBlockId exit_bb = mir_new_block(b);
 
             mir_terminate(b, (MirTerminator){ .kind = MIR_TERM_GOTO, .span = stmt->span, .goto_target = cond_bb });
@@ -339,14 +347,169 @@ static void lower_stmt(MirBuilder *b, const HirStmt *stmt) {
                 .switch_int = { .cond = cond, .then_bb = body_bb, .else_bb = exit_bb }
             });
 
-            // Loop body block -> jumps back to cond_bb
+            // Push loop targets (`continue` jumps to `step_bb` so `for`-loop `i++` still runs!)
+            if (b->ctrl_top + 1 < 64) {
+                b->ctrl_stack[++b->ctrl_top] = (ControlTarget){
+                    .break_bb = exit_bb,
+                    .continue_bb = step_bb,
+                    .active_local_depth = b->active_local_count
+                };
+            }
+
+            // Loop body block -> jumps to step_bb (which is cond_bb if no step)
             b->current_bb = body_bb;
             lower_stmt(b, stmt->while_stmt.body);
             if (!mir_block_terminated(b, b->current_bb)) {
-                mir_terminate(b, (MirTerminator){ .kind = MIR_TERM_GOTO, .span = stmt->span, .goto_target = cond_bb });
+                mir_terminate(b, (MirTerminator){ .kind = MIR_TERM_GOTO, .span = stmt->span, .goto_target = step_bb });
+            }
+
+            if (b->ctrl_top >= 0) b->ctrl_top--;
+
+            // Step block (`i++`) -> jumps back to cond_bb
+            if (stmt->while_stmt.step) {
+                b->current_bb = step_bb;
+                lower_stmt(b, stmt->while_stmt.step);
+                if (!mir_block_terminated(b, b->current_bb)) {
+                    mir_terminate(b, (MirTerminator){ .kind = MIR_TERM_GOTO, .span = stmt->span, .goto_target = cond_bb });
+                }
             }
 
             b->current_bb = exit_bb;
+            break;
+        }
+
+        case HIR_STMT_SWITCH: {
+            MirOperand cond_op = lower_expr_to_operand(b, stmt->switch_stmt.cond);
+            int ccount = stmt->switch_stmt.case_count;
+            MirBlockId exit_bb = mir_new_block(b);
+
+            if (ccount == 0) {
+                mir_terminate(b, (MirTerminator){ .kind = MIR_TERM_GOTO, .span = stmt->span, .goto_target = exit_bb });
+                b->current_bb = exit_bb;
+                break;
+            }
+
+            // Pre-create one target block per `case` / `default` arm
+            MirBlockId *case_bbs = ARENA_ARRAY(b->arena, MirBlockId, (size_t)ccount);
+            MirBlockId default_bb = exit_bb;
+            for (int c = 0; c < ccount; c++) {
+                case_bbs[c] = mir_new_block(b);
+                if (stmt->switch_stmt.cases[c].is_default) {
+                    default_bb = case_bbs[c];
+                }
+            }
+
+            HirType *int_ty = ARENA_NEW(b->arena, HirType);
+            int_ty->kind = HIR_TY_INT;
+            int_ty->size = 4;
+            int_ty->align = 4;
+
+            // Emit dispatch chain of `cond == case_val` comparisons
+            for (int c = 0; c < ccount; c++) {
+                HirSwitchCase hc = stmt->switch_stmt.cases[c];
+                if (hc.is_default) continue;
+
+                MirBlockId next_check_bb = mir_new_block(b);
+                MirLocalId cmp_tmp = mir_new_temp(b, int_ty, hc.span);
+                MirOperand val_op = {
+                    .kind = MIR_OP_CONST_INT,
+                    .type = stmt->switch_stmt.cond->type,
+                    .int_val = hc.case_val
+                };
+
+                mir_push_stmt(b, (MirStmt){
+                    .kind = MIR_STMT_ASSIGN,
+                    .span = hc.span,
+                    .assign = {
+                        .lhs = { .local = cmp_tmp },
+                        .rhs = {
+                            .kind = MIR_RV_BINARY,
+                            .binary = { .op = TOKEN_EQUAL_EQUAL, .lhs = cond_op, .rhs = val_op }
+                        }
+                    }
+                });
+
+                mir_terminate(b, (MirTerminator){
+                    .kind = MIR_TERM_SWITCH_INT,
+                    .span = hc.span,
+                    .switch_int = {
+                        .cond = { .kind = MIR_OP_COPY, .type = int_ty, .place = { .local = cmp_tmp } },
+                        .then_bb = case_bbs[c],
+                        .else_bb = next_check_bb
+                    }
+                });
+
+                b->current_bb = next_check_bb;
+            }
+
+            // Fallthrough of dispatch chain jumps to `default:` (or `exit_bb` if no default)
+            mir_terminate(b, (MirTerminator){ .kind = MIR_TERM_GOTO, .span = stmt->span, .goto_target = default_bb });
+
+            // Push `switch` target (`break` exits switch; `continue` targets enclosing loop)
+            if (b->ctrl_top + 1 < 64) {
+                b->ctrl_stack[++b->ctrl_top] = (ControlTarget){
+                    .break_bb = exit_bb,
+                    .continue_bb = UINT32_MAX,
+                    .active_local_depth = b->active_local_count
+                };
+            }
+
+            // Lower each case body; if it doesn't `break`/`return`, fall through to the next case!
+            for (int c = 0; c < ccount; c++) {
+                b->current_bb = case_bbs[c];
+                HirSwitchCase hc = stmt->switch_stmt.cases[c];
+                for (int s = 0; s < hc.stmt_count; s++) {
+                    lower_stmt(b, hc.stmts[s]);
+                }
+                if (!mir_block_terminated(b, b->current_bb)) {
+                    MirBlockId fallthrough = (c + 1 < ccount) ? case_bbs[c + 1] : exit_bb;
+                    mir_terminate(b, (MirTerminator){ .kind = MIR_TERM_GOTO, .span = hc.span, .goto_target = fallthrough });
+                }
+            }
+
+            if (b->ctrl_top >= 0) b->ctrl_top--;
+            b->current_bb = exit_bb;
+            break;
+        }
+
+        case HIR_STMT_BREAK: {
+            if (b->ctrl_top >= 0) {
+                ControlTarget target = b->ctrl_stack[b->ctrl_top];
+                for (int i = b->active_local_count - 1; i >= target.active_local_depth; i--) {
+                    mir_push_stmt(b, (MirStmt){
+                        .kind = MIR_STMT_STORAGE_DEAD,
+                        .span = stmt->span,
+                        .dead_local = b->active_locals[i]
+                    });
+                }
+                mir_terminate(b, (MirTerminator){
+                    .kind = MIR_TERM_GOTO,
+                    .span = stmt->span,
+                    .goto_target = target.break_bb
+                });
+            }
+            break;
+        }
+
+        case HIR_STMT_CONTINUE: {
+            for (int t = b->ctrl_top; t >= 0; t--) {
+                if (b->ctrl_stack[t].continue_bb != UINT32_MAX) {
+                    ControlTarget target = b->ctrl_stack[t];
+                    for (int i = b->active_local_count - 1; i >= target.active_local_depth; i--) {
+                        mir_push_stmt(b, (MirStmt){
+                            .kind = MIR_STMT_STORAGE_DEAD,
+                            .span = stmt->span,
+                            .dead_local = b->active_locals[i]
+                        });
+                    }
+                    mir_terminate(b, (MirTerminator){
+                        .kind = MIR_TERM_GOTO,
+                        .span = stmt->span,
+                        .goto_target = target.continue_bb
+                    });
+                    break;
+                }
+            }
             break;
         }
 
@@ -422,7 +585,8 @@ MirModule *mir_lower_hir(const HirModule *hir, Arena *mir_arena,
             .arena = mir_arena,
             .interner = interner,
             .body = body,
-            .current_bb = 0
+            .current_bb = 0,
+            .ctrl_top = -1
         };
         MirBlockId entry = mir_new_block(&builder);
         builder.current_bb = entry;

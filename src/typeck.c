@@ -57,9 +57,11 @@ typedef struct {
     // Lexical scopes
     Scope *current_scope;
 
-    // Current function context
+    // Current function & control-flow nesting context
     HirFunction *current_func;
     uint32_t next_local_id;
+    int loop_depth;
+    int switch_depth;
 } TypeChecker;
 
 static size_t align_up_sz(size_t val, size_t align) {
@@ -316,6 +318,12 @@ static HirExpr *check_expr(TypeChecker *tc, const AstExpr *expr) {
             out->int_val = expr->int_val;
             return out;
 
+        case EXPR_CHAR_LIT:
+            out->kind = HIR_EXPR_INT_LIT;
+            out->type = tc->ty_char;
+            out->int_val = (unsigned char)expr->char_val;
+            return out;
+
         case EXPR_FLOAT_LIT:
             out->kind = HIR_EXPR_FLOAT_LIT;
             out->type = tc->ty_float;
@@ -409,7 +417,6 @@ static HirExpr *check_expr(TypeChecker *tc, const AstExpr *expr) {
                           "cannot apply `++`/`--` to this type", "invalid operand type");
                 return out;
             }
-            // Desugar `i++` / `i--` into `i += 1` / `i -= 1` in HIR
             HirExpr *one = ARENA_NEW(tc->arena, HirExpr);
             one->kind = HIR_EXPR_INT_LIT;
             one->type = tc->ty_int;
@@ -674,7 +681,7 @@ static HirExpr *check_expr(TypeChecker *tc, const AstExpr *expr) {
 }
 
 // ============================================================================
-// 5. STATEMENT TYPE CHECKING & LOWERING (Including `for` Loop Desugaring)
+// 5. STATEMENT TYPE CHECKING & LOWERING
 // ============================================================================
 
 static HirStmt *check_stmt(TypeChecker *tc, const AstStmt *stmt) {
@@ -765,15 +772,17 @@ static HirStmt *check_stmt(TypeChecker *tc, const AstStmt *stmt) {
                           "`while` condition must be a scalar (integer, float, or pointer)",
                           "invalid condition type");
             }
+            tc->loop_depth++;
+            HirStmt *body = check_stmt(tc, stmt->while_stmt.body);
+            tc->loop_depth--;
+
             out->kind = HIR_STMT_WHILE;
             out->while_stmt.cond = cond;
-            out->while_stmt.body = check_stmt(tc, stmt->while_stmt.body);
+            out->while_stmt.body = body;
             return out;
         }
 
         case STMT_FOR: {
-            // Rust-style HIR desugaring:
-            // `for (init; cond; step) body`  ==>  `{ init; while (cond) { body; step; } }`
             push_scope(tc);
 
             HirStmt *init_hir = stmt->for_stmt.init ? check_stmt(tc, stmt->for_stmt.init) : NULL;
@@ -793,7 +802,9 @@ static HirStmt *check_stmt(TypeChecker *tc, const AstStmt *stmt) {
                 cond_hir->int_val = 1;
             }
 
+            tc->loop_depth++;
             HirStmt *body_hir = check_stmt(tc, stmt->for_stmt.body);
+            tc->loop_depth--;
 
             HirStmt *step_hir = NULL;
             if (stmt->for_stmt.step) {
@@ -805,7 +816,6 @@ static HirStmt *check_stmt(TypeChecker *tc, const AstStmt *stmt) {
 
             pop_scope(tc);
 
-            // Build inner loop block `{ body; step; }`
             HirStmt *loop_body = body_hir;
             if (step_hir) {
                 loop_body = ARENA_NEW(tc->arena, HirStmt);
@@ -821,7 +831,8 @@ static HirStmt *check_stmt(TypeChecker *tc, const AstStmt *stmt) {
             while_hir->kind = HIR_STMT_WHILE;
             while_hir->span = stmt->span;
             while_hir->while_stmt.cond = cond_hir;
-            while_hir->while_stmt.body = loop_body;
+            while_hir->while_stmt.body = body_hir;
+            while_hir->while_stmt.step = step_hir;
 
             out->kind = HIR_STMT_BLOCK;
             if (init_hir) {
@@ -836,6 +847,66 @@ static HirStmt *check_stmt(TypeChecker *tc, const AstStmt *stmt) {
             }
             return out;
         }
+
+        case STMT_SWITCH: {
+            HirExpr *cond = check_expr(tc, stmt->switch_stmt.cond);
+            if (!is_integer_type(cond->type) && cond->type->kind != HIR_TY_ERROR) {
+                diag_emit(tc->diag, DIAG_ERROR, stmt->switch_stmt.cond->span,
+                          "`switch` condition must have an integer or `char` type",
+                          "expected integer expression");
+            }
+
+            push_scope(tc);
+            tc->switch_depth++;
+
+            int ccount = stmt->switch_stmt.case_count;
+            HirSwitchCase *cases = NULL;
+            if (ccount > 0) {
+                cases = ARENA_ARRAY(tc->arena, HirSwitchCase, (size_t)ccount);
+                for (int c = 0; c < ccount; c++) {
+                    AstSwitchCase ac = stmt->switch_stmt.cases[c];
+                    cases[c].is_default = ac.is_default;
+                    cases[c].case_val = ac.case_val;
+                    cases[c].span = ac.span;
+                    cases[c].stmt_count = ac.stmt_count;
+                    if (ac.stmt_count > 0) {
+                        cases[c].stmts = ARENA_ARRAY(tc->arena, HirStmt *, (size_t)ac.stmt_count);
+                        for (int s = 0; s < ac.stmt_count; s++) {
+                            cases[c].stmts[s] = check_stmt(tc, ac.stmts[s]);
+                        }
+                    } else {
+                        cases[c].stmts = NULL;
+                    }
+                }
+            }
+
+            tc->switch_depth--;
+            pop_scope(tc);
+
+            out->kind = HIR_STMT_SWITCH;
+            out->switch_stmt.cond = cond;
+            out->switch_stmt.cases = cases;
+            out->switch_stmt.case_count = ccount;
+            return out;
+        }
+
+        case STMT_BREAK:
+            if (tc->loop_depth == 0 && tc->switch_depth == 0) {
+                diag_emit(tc->diag, DIAG_ERROR, stmt->span,
+                          "cannot `break` outside of a loop or `switch` statement",
+                          "`break` not inside loop or `switch`");
+            }
+            out->kind = HIR_STMT_BREAK;
+            return out;
+
+        case STMT_CONTINUE:
+            if (tc->loop_depth == 0) {
+                diag_emit(tc->diag, DIAG_ERROR, stmt->span,
+                          "cannot `continue` outside of a loop",
+                          "`continue` not inside a loop");
+            }
+            out->kind = HIR_STMT_CONTINUE;
+            return out;
 
         case STMT_RETURN: {
             HirType *expected = tc->current_func->return_type;
@@ -1111,6 +1182,25 @@ static void hir_print_stmt(const HirStmt *s, int depth) {
         case HIR_STMT_WHILE:
             printf("HirWhile ("); hir_print_expr(s->while_stmt.cond); printf(")\n");
             hir_print_stmt(s->while_stmt.body, depth + 1);
+            break;
+        case HIR_STMT_SWITCH:
+            printf("HirSwitch ("); hir_print_expr(s->switch_stmt.cond); printf(") {\n");
+            for (int c = 0; c < s->switch_stmt.case_count; c++) {
+                for (int i = 0; i < depth + 1; i++) printf("  ");
+                if (s->switch_stmt.cases[c].is_default) printf("default:\n");
+                else printf("case %lld:\n", s->switch_stmt.cases[c].case_val);
+                for (int j = 0; j < s->switch_stmt.cases[c].stmt_count; j++) {
+                    hir_print_stmt(s->switch_stmt.cases[c].stmts[j], depth + 2);
+                }
+            }
+            for (int i = 0; i < depth; i++) printf("  ");
+            printf("}\n");
+            break;
+        case HIR_STMT_BREAK:
+            printf("HirBreak\n");
+            break;
+        case HIR_STMT_CONTINUE:
+            printf("HirContinue\n");
             break;
         case HIR_STMT_RETURN:
             printf("HirReturn");

@@ -7,8 +7,12 @@
 #include <stdbool.h>
 #include <stddef.h>
 
+// ============================================================================
+// 1. CANONICAL HIR TYPES & STRUCT LAYOUTS
+// ============================================================================
+
 typedef enum {
-    HIR_TY_ERROR,
+    HIR_TY_ERROR,   // Poison type to prevent cascading errors
     HIR_TY_VOID,
     HIR_TY_CHAR,
     HIR_TY_INT,
@@ -24,7 +28,7 @@ typedef struct HirType HirType;
 typedef struct {
     InternedStr name;
     HirType *type;
-    size_t offset;
+    size_t offset;      // Byte offset inside the struct
     Span span;
 } HirField;
 
@@ -32,9 +36,9 @@ typedef struct {
     InternedStr name;
     HirField *fields;
     int field_count;
-    size_t size;
-    size_t align;
-    bool is_complete;
+    size_t size;        // Total byte size including alignment padding
+    size_t align;       // Required alignment in bytes
+    bool is_complete;   // True once body has been resolved
     Span span;
 } HirStructDef;
 
@@ -53,23 +57,27 @@ struct HirType {
     };
 };
 
+// ============================================================================
+// 2. TYPE-ANNOTATED HIR EXPRESSIONS & STATEMENTS
+// ============================================================================
+
 typedef enum {
     HIR_EXPR_INT_LIT,
     HIR_EXPR_FLOAT_LIT,
     HIR_EXPR_STRING_LIT,
     HIR_EXPR_VAR,
-    HIR_EXPR_ADDR_OF,
-    HIR_EXPR_DEREF,
-    HIR_EXPR_UNARY,
-    HIR_EXPR_BINARY,
-    HIR_EXPR_ASSIGN,
-    HIR_EXPR_CALL,
-    HIR_EXPR_FIELD
+    HIR_EXPR_ADDR_OF,     // &place
+    HIR_EXPR_DEREF,       // *ptr
+    HIR_EXPR_UNARY,       // -x, !x
+    HIR_EXPR_BINARY,      // lhs op rhs
+    HIR_EXPR_ASSIGN,      // target = value
+    HIR_EXPR_CALL,        // fn(args...)
+    HIR_EXPR_FIELD        // base.field (after lowering ptr->field to (*ptr).field)
 } HirExprKind;
 
 typedef struct HirExpr {
     HirExprKind kind;
-    HirType *type;
+    HirType *type;        // Every HIR expression carries its resolved type!
     Span span;
     bool is_lvalue;
     union {
@@ -78,7 +86,7 @@ typedef struct HirExpr {
         InternedStr str_val;
         struct {
             InternedStr name;
-            uint32_t local_id;
+            uint32_t local_id; // Unique slot ID for MIR/borrow checker
         } var;
 
         struct {
@@ -116,9 +124,20 @@ typedef enum {
     HIR_STMT_LOCAL_DECL,
     HIR_STMT_IF,
     HIR_STMT_WHILE,
+    HIR_STMT_SWITCH,
+    HIR_STMT_BREAK,
+    HIR_STMT_CONTINUE,
     HIR_STMT_RETURN,
     HIR_STMT_EXPR
 } HirStmtKind;
+
+typedef struct {
+    bool is_default;
+    long long case_val;
+    Span span;
+    struct HirStmt **stmts;
+    int stmt_count;
+} HirSwitchCase;
 
 typedef struct HirStmt {
     HirStmtKind kind;
@@ -145,7 +164,14 @@ typedef struct HirStmt {
         struct {
             HirExpr *cond;
             struct HirStmt *body;
+            struct HirStmt *step; // Non-NULL when desugared from `for (init; cond; step)`
         } while_stmt;
+
+        struct {
+            HirExpr *cond;
+            HirSwitchCase *cases;
+            int case_count;
+        } switch_stmt;
 
         struct {
             HirExpr *value;
@@ -168,7 +194,7 @@ typedef struct {
     HirType *return_type;
     HirParam *params;
     int param_count;
-    uint32_t local_count;
+    uint32_t local_count; // Total locals + params in function (for MIR slots)
     HirStmt *body;
     Span span;
 } HirFunction;
@@ -179,6 +205,10 @@ typedef struct {
     HirFunction **functions;
     int function_count;
 } HirModule;
+
+// ============================================================================
+// 3. TYPE CHECKER API
+// ============================================================================
 
 HirModule *typeck_lower_ast(const AstTranslationUnit *tu, Arena *hir_arena,
                             StringInterner *interner, DiagEngine *diag);

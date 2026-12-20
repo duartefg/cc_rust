@@ -63,6 +63,9 @@ static void synchronize(Parser *p) {
             case TOKEN_IF:
             case TOKEN_WHILE:
             case TOKEN_FOR:
+            case TOKEN_SWITCH:
+            case TOKEN_BREAK:
+            case TOKEN_CONTINUE:
             case TOKEN_RETURN:
                 return;
             default:
@@ -234,6 +237,21 @@ static AstExpr *parse_expression(Parser *p) {
     return parse_expression_prec(p, PREC_ASSIGN);
 }
 
+static char decode_char_token(Token tok) {
+    if (tok.length >= 4 && tok.start[1] == '\\') {
+        switch (tok.start[2]) {
+            case 'n':  return '\n';
+            case 't':  return '\t';
+            case 'r':  return '\r';
+            case '0':  return '\0';
+            case '\\': return '\\';
+            case '\'': return '\'';
+            default:   return tok.start[2];
+        }
+    }
+    return tok.length >= 3 ? tok.start[1] : '\0';
+}
+
 static AstExpr *parse_prefix(Parser *p) {
     Token tok = p->current;
 
@@ -259,6 +277,14 @@ static AstExpr *parse_prefix(Parser *p) {
             expr->kind = EXPR_INT_LIT;
             expr->int_val = strtoll(buf, NULL, 0);
         }
+        return expr;
+    }
+
+    if (match(p, TOKEN_CHAR)) {
+        AstExpr *expr = ARENA_NEW(p->arena, AstExpr);
+        expr->kind = EXPR_CHAR_LIT;
+        expr->span = tok.span;
+        expr->char_val = decode_char_token(tok);
         return expr;
     }
 
@@ -554,6 +580,101 @@ static AstStmt *parse_statement(Parser *p) {
         return stmt;
     }
 
+    if (match(p, TOKEN_SWITCH)) {
+        Span sw_span = p->previous.span;
+        consume(p, TOKEN_LPAREN, "expected `(` after `switch`", "expected `(`");
+        AstExpr *cond = parse_expression(p);
+        consume(p, TOKEN_RPAREN, "expected `)` after `switch` expression", "expected `)`");
+        consume(p, TOKEN_LBRACE, "expected `{` to start `switch` body", "expected `{`");
+
+        AstSwitchCase temp_cases[64];
+        int ccount = 0;
+
+        while (!check(p, TOKEN_RBRACE) && !check(p, TOKEN_EOF)) {
+            bool is_def = false;
+            long long val = 0;
+            Span arm_span = p->current.span;
+
+            if (match(p, TOKEN_CASE)) {
+                bool neg = match(p, TOKEN_MINUS);
+                if (match(p, TOKEN_NUMBER)) {
+                    char buf[32];
+                    int len = p->previous.length < 31 ? p->previous.length : 31;
+                    memcpy(buf, p->previous.start, (size_t)len);
+                    buf[len] = '\0';
+                    val = strtoll(buf, NULL, 0);
+                    if (neg) val = -val;
+                } else if (match(p, TOKEN_CHAR)) {
+                    val = (unsigned char)decode_char_token(p->previous);
+                } else {
+                    parser_error_at(p, p->current, "expected integer or character constant after `case`", "expected constant");
+                }
+                consume(p, TOKEN_COLON, "expected `:` after `case` value", "expected `:`");
+            } else if (match(p, TOKEN_DEFAULT)) {
+                is_def = true;
+                consume(p, TOKEN_COLON, "expected `:` after `default`", "expected `:`");
+            } else {
+                parser_error_at(p, p->current, "expected `case` or `default` inside `switch`", "unexpected statement");
+                advance(p);
+                continue;
+            }
+
+            AstStmt *arm_stmts[128];
+            int scount = 0;
+            while (!check(p, TOKEN_CASE) && !check(p, TOKEN_DEFAULT) &&
+                   !check(p, TOKEN_RBRACE) && !check(p, TOKEN_EOF)) {
+                if (scount < 128) {
+                    arm_stmts[scount++] = parse_statement(p);
+                }
+            }
+
+            if (ccount < 64) {
+                temp_cases[ccount].is_default = is_def;
+                temp_cases[ccount].case_val = val;
+                temp_cases[ccount].span = arm_span;
+                temp_cases[ccount].stmt_count = scount;
+                if (scount > 0) {
+                    temp_cases[ccount].stmts = ARENA_ARRAY(p->arena, AstStmt *, (size_t)scount);
+                    memcpy(temp_cases[ccount].stmts, arm_stmts, sizeof(AstStmt *) * (size_t)scount);
+                } else {
+                    temp_cases[ccount].stmts = NULL;
+                }
+                ccount++;
+            }
+        }
+
+        consume(p, TOKEN_RBRACE, "unclosed `switch` body", "expected `}`");
+
+        AstStmt *stmt = ARENA_NEW(p->arena, AstStmt);
+        stmt->kind = STMT_SWITCH;
+        stmt->span = sw_span;
+        stmt->switch_stmt.cond = cond;
+        stmt->switch_stmt.case_count = ccount;
+        if (ccount > 0) {
+            stmt->switch_stmt.cases = ARENA_ARRAY(p->arena, AstSwitchCase, (size_t)ccount);
+            memcpy(stmt->switch_stmt.cases, temp_cases, sizeof(AstSwitchCase) * (size_t)ccount);
+        }
+        return stmt;
+    }
+
+    if (match(p, TOKEN_BREAK)) {
+        Span bspan = p->previous.span;
+        consume(p, TOKEN_SEMICOLON, "expected `;` after `break`", "expected `;`");
+        AstStmt *stmt = ARENA_NEW(p->arena, AstStmt);
+        stmt->kind = STMT_BREAK;
+        stmt->span = bspan;
+        return stmt;
+    }
+
+    if (match(p, TOKEN_CONTINUE)) {
+        Span cspan = p->previous.span;
+        consume(p, TOKEN_SEMICOLON, "expected `;` after `continue`", "expected `;`");
+        AstStmt *stmt = ARENA_NEW(p->arena, AstStmt);
+        stmt->kind = STMT_CONTINUE;
+        stmt->span = cspan;
+        return stmt;
+    }
+
     if (match(p, TOKEN_RETURN)) {
         Span ret_span = p->previous.span;
         AstExpr *val = NULL;
@@ -779,6 +900,7 @@ static void print_expr(const AstExpr *e) {
     switch (e->kind) {
         case EXPR_INT_LIT:    printf("%lld", e->int_val); break;
         case EXPR_FLOAT_LIT:  printf("%g", e->float_val); break;
+        case EXPR_CHAR_LIT:   printf("'%c'", e->char_val >= 32 ? e->char_val : '?'); break;
         case EXPR_STRING_LIT: printf("\"%s\"", e->str_val); break;
         case EXPR_IDENT:      printf("%s", e->ident); break;
         case EXPR_UNARY:
@@ -875,6 +997,25 @@ static void print_stmt(const AstStmt *s, int depth) {
             }
             print_stmt(s->for_stmt.body, depth + 1);
             break;
+        case STMT_SWITCH:
+            print_indent(depth); printf("Switch (");
+            print_expr(s->switch_stmt.cond); printf(") {\n");
+            for (int c = 0; c < s->switch_stmt.case_count; c++) {
+                print_indent(depth + 1);
+                if (s->switch_stmt.cases[c].is_default) printf("default:\n");
+                else printf("case %lld:\n", s->switch_stmt.cases[c].case_val);
+                for (int j = 0; j < s->switch_stmt.cases[c].stmt_count; j++) {
+                    print_stmt(s->switch_stmt.cases[c].stmts[j], depth + 2);
+                }
+            }
+            print_indent(depth); printf("}\n");
+            break;
+        case STMT_BREAK:
+            print_indent(depth); printf("Break\n");
+            break;
+        case STMT_CONTINUE:
+            print_indent(depth); printf("Continue\n");
+            break;
         case STMT_RETURN:
             print_indent(depth); printf("Return");
             if (s->return_stmt.value) {
@@ -895,9 +1036,9 @@ void ast_print(const AstTranslationUnit *tu) {
     for (int i = 0; i < tu->decl_count; i++) {
         const AstDecl *d = tu->decls[i];
         if (d->kind == DECL_TYPEDEF) {
-            printf("TypedefDecl `%s` = ", d->name);
+            printf("Typedef `%s` = ", d->name);
             print_type(d->typedef_target);
-            printf("\n\n");
+            printf(";\n\n");
         } else if (d->kind == DECL_STRUCT) {
             printf("StructDecl `%s` {\n", d->name);
             for (int f = 0; f < d->struct_decl.field_count; f++) {

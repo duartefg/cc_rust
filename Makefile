@@ -41,6 +41,10 @@ test: $(TARGET) | $(OBJ_DIR)
 	@out=$$(./$(OBJ_DIR)/features_test); \
 	echo "  features_test  -> $$out"; \
 	[ "$$out" = "Array length = 6, Total = 235" ]
+	./$(TARGET) $(TEST_DIR)/control_str_test.c -o $(OBJ_DIR)/control_str_test
+	@out=$$(./$(OBJ_DIR)/control_str_test); \
+	echo "  control_str_test -> $$out"; \
+	[ "$$out" = "Vowels = 1, Digits = 4" ]
 	@echo "=== Running Negative Compile-Time Safety Tests ==="
 	@if ./$(TARGET) $(TEST_DIR)/use_after_move.c --no-color -o $(OBJ_DIR)/use_after_move 2> $(OBJ_DIR)/move_err.txt; then \
 		echo "FAIL: use_after_move.c should have been rejected!"; exit 1; \
