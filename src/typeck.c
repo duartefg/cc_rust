@@ -118,6 +118,40 @@ static bool is_integer_type(const HirType *t) {
     return t->kind == HIR_TY_CHAR || t->kind == HIR_TY_INT;
 }
 
+static bool is_float_type(const HirType *t) {
+    return t->kind == HIR_TY_FLOAT || t->kind == HIR_TY_DOUBLE;
+}
+
+// C's usual arithmetic conversions: double > float > int (char promotes to int)
+static HirType *arith_common_type(TypeChecker *tc, const HirType *a, const HirType *b) {
+    if (a->kind == HIR_TY_DOUBLE || b->kind == HIR_TY_DOUBLE) return tc->ty_double;
+    if (a->kind == HIR_TY_FLOAT || b->kind == HIR_TY_FLOAT) return tc->ty_float;
+    return tc->ty_int;
+}
+
+// Wraps `e` in an implicit numeric conversion to `target` when their kinds differ.
+// Int literals converted to a float type are folded into float literals.
+static HirExpr *coerce_numeric(TypeChecker *tc, HirExpr *e, HirType *target) {
+    if (!e || !target || !is_numeric_type(e->type) || !is_numeric_type(target)) return e;
+    if (e->type->kind == target->kind) return e;
+
+    if (is_float_type(target) && (e->kind == HIR_EXPR_INT_LIT || e->kind == HIR_EXPR_FLOAT_LIT)) {
+        HirExpr *lit = ARENA_NEW(tc->arena, HirExpr);
+        lit->kind = HIR_EXPR_FLOAT_LIT;
+        lit->span = e->span;
+        lit->type = target;
+        lit->float_val = (e->kind == HIR_EXPR_INT_LIT) ? (double)e->int_val : e->float_val;
+        return lit;
+    }
+
+    HirExpr *cast = ARENA_NEW(tc->arena, HirExpr);
+    cast->kind = HIR_EXPR_CAST;
+    cast->span = e->span;
+    cast->type = target;
+    cast->unary.operand = e;
+    return cast;
+}
+
 // Operators defined only on integer operands: `%`, bitwise `& | ^`, and shifts
 static bool is_integer_only_op(TokenType op) {
     return op == TOKEN_PERCENT || op == TOKEN_AMPERSAND || op == TOKEN_PIPE ||
@@ -349,7 +383,11 @@ static HirExpr *check_expr(TypeChecker *tc, const AstExpr *expr) {
 
         case EXPR_FLOAT_LIT:
             out->kind = HIR_EXPR_FLOAT_LIT;
-            out->type = tc->ty_float;
+            {
+                // Unsuffixed floating literals are `double`; only `1.5f` is `float`
+                char last = expr->span.length > 0 ? expr->span.start[expr->span.length - 1] : 0;
+                out->type = (last == 'f' || last == 'F') ? tc->ty_float : tc->ty_double;
+            }
             out->float_val = expr->float_val;
             return out;
 
@@ -460,6 +498,7 @@ static HirExpr *check_expr(TypeChecker *tc, const AstExpr *expr) {
             one->type = tc->ty_int;
             one->span = expr->span;
             one->int_val = 1;
+            one = coerce_numeric(tc, one, target->type);
 
             out->kind = HIR_EXPR_ASSIGN;
             out->type = target->type;
@@ -485,6 +524,11 @@ static HirExpr *check_expr(TypeChecker *tc, const AstExpr *expr) {
                     snprintf(msg, sizeof(msg), "cannot compare `%s` with `%s`", lbuf, rbuf);
                     diag_emit(tc->diag, DIAG_ERROR, expr->span, msg, "mismatched types in comparison");
                     return out;
+                }
+                if (is_numeric_type(lhs->type) && is_numeric_type(rhs->type)) {
+                    HirType *common = arith_common_type(tc, lhs->type, rhs->type);
+                    lhs = coerce_numeric(tc, lhs, common);
+                    rhs = coerce_numeric(tc, rhs, common);
                 }
                 out->kind = HIR_EXPR_BINARY;
                 out->type = tc->ty_int;
@@ -530,16 +574,16 @@ static HirExpr *check_expr(TypeChecker *tc, const AstExpr *expr) {
             }
 
             out->kind = HIR_EXPR_BINARY;
-            if (op == TOKEN_LT || op == TOKEN_LT_EQUAL ||
-                op == TOKEN_GT || op == TOKEN_GT_EQUAL ||
-                op == TOKEN_AMP_AMP || op == TOKEN_PIPE_PIPE) {
+            if (op == TOKEN_AMP_AMP || op == TOKEN_PIPE_PIPE) {
+                // Each side is tested against zero in its own type
                 out->type = tc->ty_int;
-            } else if (lhs->type->kind == HIR_TY_DOUBLE || rhs->type->kind == HIR_TY_DOUBLE) {
-                out->type = tc->ty_double;
-            } else if (lhs->type->kind == HIR_TY_FLOAT || rhs->type->kind == HIR_TY_FLOAT) {
-                out->type = tc->ty_float;
             } else {
-                out->type = tc->ty_int;
+                HirType *common = arith_common_type(tc, lhs->type, rhs->type);
+                lhs = coerce_numeric(tc, lhs, common);
+                rhs = coerce_numeric(tc, rhs, common);
+                bool is_relational = op == TOKEN_LT || op == TOKEN_LT_EQUAL ||
+                                     op == TOKEN_GT || op == TOKEN_GT_EQUAL;
+                out->type = is_relational ? tc->ty_int : common;
             }
             out->binary.op = op;
             out->binary.lhs = lhs;
@@ -585,6 +629,10 @@ static HirExpr *check_expr(TypeChecker *tc, const AstExpr *expr) {
                     diag_emit(tc->diag, DIAG_ERROR, expr->span, msg, "invalid operand types");
                     return out;
                 }
+                // `t op= v` computes `t op v` in the common type; MIR converts back to `t`'s type
+                if (is_numeric_type(target->type) && is_numeric_type(val->type)) {
+                    val = coerce_numeric(tc, val, arith_common_type(tc, target->type, val->type));
+                }
             } else if (!is_assignable(target->type, expr->assign.value, val->type)) {
                 char tbuf[128], vbuf[128], msg[320];
                 format_type_name(target->type, tbuf, sizeof(tbuf));
@@ -592,6 +640,8 @@ static HirExpr *check_expr(TypeChecker *tc, const AstExpr *expr) {
                 snprintf(msg, sizeof(msg), "mismatched types: expected `%s`, found `%s`", tbuf, vbuf);
                 diag_emit(tc->diag, DIAG_ERROR, expr->assign.value->span, msg, "incompatible type");
                 return out;
+            } else {
+                val = coerce_numeric(tc, val, target->type);
             }
 
             out->kind = HIR_EXPR_ASSIGN;
@@ -700,6 +750,8 @@ static HirExpr *check_expr(TypeChecker *tc, const AstExpr *expr) {
                         snprintf(msg, sizeof(msg),
                                  "mismatched argument type: expected `%s`, found `%s`", ebuf, fbuf);
                         diag_emit(tc->diag, DIAG_ERROR, expr->call.args[i]->span, msg, "wrong argument type");
+                    } else {
+                        args[i] = coerce_numeric(tc, args[i], fn->params[i].type);
                     }
                 }
             }
@@ -799,6 +851,8 @@ static HirStmt *check_stmt(TypeChecker *tc, const AstStmt *stmt) {
                              "mismatched types in variable initializer: expected `%s`, found `%s`",
                              tbuf, ibuf);
                     diag_emit(tc->diag, DIAG_ERROR, stmt->var_decl.init->span, msg, "incompatible initializer");
+                } else {
+                    init_hir = coerce_numeric(tc, init_hir, var_ty);
                 }
             }
 
@@ -995,6 +1049,8 @@ static HirStmt *check_stmt(TypeChecker *tc, const AstStmt *stmt) {
                     snprintf(msg, sizeof(msg),
                              "mismatched return type: expected `%s`, found `%s`", ebuf, fbuf);
                     diag_emit(tc->diag, DIAG_ERROR, stmt->return_stmt.value->span, msg, "wrong return type");
+                } else {
+                    val = coerce_numeric(tc, val, expected);
                 }
             } else if (expected->kind != HIR_TY_VOID && expected->kind != HIR_TY_ERROR) {
                 char ebuf[128], msg[256];
@@ -1207,6 +1263,8 @@ static void hir_print_expr(const HirExpr *e) {
             printf("("); hir_print_expr(e->assign.target);
             printf(" %.*s ", e->span.length, e->span.start);
             hir_print_expr(e->assign.value); printf("): %s", ty_buf); break;
+        case HIR_EXPR_CAST:
+            printf("(%s)", ty_buf); hir_print_expr(e->unary.operand); break;
         case HIR_EXPR_FIELD:
             printf("("); hir_print_expr(e->field.base);
             printf(".%s [offset +%zu]): %s", e->field.field->name, e->field.field->offset, ty_buf); break;

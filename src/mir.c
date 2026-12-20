@@ -130,6 +130,14 @@ static MirPlace lower_lvalue_to_place(MirBuilder *b, const HirExpr *expr) {
     return lhs;
 }
 
+// A zero constant of `ty` (float or int), for comparing an operand against zero
+static MirOperand mir_zero_like(HirType *ty, HirType *int_ty) {
+    if (ty && (ty->kind == HIR_TY_FLOAT || ty->kind == HIR_TY_DOUBLE)) {
+        return (MirOperand){ .kind = MIR_OP_CONST_FLOAT, .type = ty, .float_val = 0.0 };
+    }
+    return (MirOperand){ .kind = MIR_OP_CONST_INT, .type = int_ty, .int_val = 0 };
+}
+
 static MirOperand lower_expr_to_operand(MirBuilder *b, const HirExpr *expr) {
     switch (expr->kind) {
         case HIR_EXPR_INT_LIT:
@@ -152,6 +160,17 @@ static MirOperand lower_expr_to_operand(MirBuilder *b, const HirExpr *expr) {
                 .kind = MIR_STMT_ASSIGN,
                 .span = expr->span,
                 .assign = { .lhs = lhs, .rhs = { .kind = MIR_RV_REF, .ref_place = target } }
+            });
+            return (MirOperand){ .kind = MIR_OP_COPY, .type = expr->type, .place = lhs };
+        }
+        case HIR_EXPR_CAST: {
+            MirOperand inner = lower_expr_to_operand(b, expr->unary.operand);
+            MirLocalId tmp = mir_new_temp(b, expr->type, expr->span);
+            MirPlace lhs = { .local = tmp };
+            mir_push_stmt(b, (MirStmt){
+                .kind = MIR_STMT_ASSIGN,
+                .span = expr->span,
+                .assign = { .lhs = lhs, .rhs = { .kind = MIR_RV_CAST, .cast_from = inner } }
             });
             return (MirOperand){ .kind = MIR_OP_COPY, .type = expr->type, .place = lhs };
         }
@@ -220,7 +239,7 @@ static MirOperand lower_expr_to_operand(MirBuilder *b, const HirExpr *expr) {
                             .binary = {
                                 .op = TOKEN_BANG_EQUAL,
                                 .lhs = rhs_op,
-                                .rhs = { .kind = MIR_OP_CONST_INT, .type = expr->type, .int_val = 0 }
+                                .rhs = mir_zero_like(rhs_op.type, expr->type)
                             }
                         }
                     }
@@ -273,6 +292,48 @@ static MirOperand lower_expr_to_operand(MirBuilder *b, const HirExpr *expr) {
                 }
 
                 MirOperand cur_val = { .kind = MIR_OP_COPY, .type = expr->type, .place = target };
+                HirType *op_ty = rhs_op.type;
+                bool widen = expr->type && op_ty && expr->type->kind != op_ty->kind &&
+                             (op_ty->kind == HIR_TY_INT || op_ty->kind == HIR_TY_FLOAT ||
+                              op_ty->kind == HIR_TY_DOUBLE) &&
+                             expr->type->kind != HIR_TY_POINTER && expr->type->kind != HIR_TY_ARRAY;
+                if (widen) {
+                    // e.g. `int i; i += 0.5;` computes `(double)i + 0.5`, then converts to `int`
+                    MirPlace wide_cur = { .local = mir_new_temp(b, op_ty, expr->span) };
+                    mir_push_stmt(b, (MirStmt){
+                        .kind = MIR_STMT_ASSIGN,
+                        .span = expr->span,
+                        .assign = { .lhs = wide_cur, .rhs = { .kind = MIR_RV_CAST, .cast_from = cur_val } }
+                    });
+                    MirPlace wide_res = { .local = mir_new_temp(b, op_ty, expr->span) };
+                    mir_push_stmt(b, (MirStmt){
+                        .kind = MIR_STMT_ASSIGN,
+                        .span = expr->span,
+                        .assign = {
+                            .lhs = wide_res,
+                            .rhs = {
+                                .kind = MIR_RV_BINARY,
+                                .binary = {
+                                    .op = bin_op,
+                                    .lhs = { .kind = MIR_OP_COPY, .type = op_ty, .place = wide_cur },
+                                    .rhs = rhs_op
+                                }
+                            }
+                        }
+                    });
+                    mir_push_stmt(b, (MirStmt){
+                        .kind = MIR_STMT_ASSIGN,
+                        .span = expr->span,
+                        .assign = {
+                            .lhs = target,
+                            .rhs = {
+                                .kind = MIR_RV_CAST,
+                                .cast_from = { .kind = MIR_OP_COPY, .type = op_ty, .place = wide_res }
+                            }
+                        }
+                    });
+                    return (MirOperand){ .kind = MIR_OP_COPY, .type = expr->type, .place = target };
+                }
                 mir_push_stmt(b, (MirStmt){
                     .kind = MIR_STMT_ASSIGN,
                     .span = expr->span,
@@ -828,6 +889,9 @@ static void transfer_stmt(const MirBody *body, SlotInfo *slots, const MirStmt *s
             case MIR_RV_UNARY:
                 check_operand_read(body, slots, rhs.unary.operand, stmt->span, diag, reported);
                 break;
+            case MIR_RV_CAST:
+                check_operand_read(body, slots, rhs.cast_from, stmt->span, diag, reported);
+                break;
             case MIR_RV_BINARY:
                 check_operand_read(body, slots, rhs.binary.lhs, stmt->span, diag, reported);
                 check_operand_read(body, slots, rhs.binary.rhs, stmt->span, diag, reported);
@@ -1067,6 +1131,11 @@ void mir_print(const MirModule *mir) {
                     case MIR_RV_REF:
                         printf("&");
                         mir_print_place(body, rv.ref_place);
+                        break;
+                    case MIR_RV_CAST:
+                        printf("cast(");
+                        mir_print_operand(body, rv.cast_from);
+                        printf(")");
                         break;
                     case MIR_RV_UNARY:
                         printf("%s", rv.unary.op == TOKEN_MINUS ? "-" :

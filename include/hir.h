@@ -72,7 +72,8 @@ typedef enum {
     HIR_EXPR_BINARY,      // lhs op rhs
     HIR_EXPR_ASSIGN,      // target = value
     HIR_EXPR_CALL,        // fn(args...)
-    HIR_EXPR_FIELD        // base.field (after lowering ptr->field to (*ptr).field)
+    HIR_EXPR_FIELD,       // base.field (after lowering ptr->field to (*ptr).field)
+    HIR_EXPR_CAST         // Implicit numeric conversion of `unary.operand` to `type`
 } HirExprKind;
 
 typedef struct HirExpr {

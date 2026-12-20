@@ -6,6 +6,53 @@
 // System V AMD64 integer/pointer argument registers
 static const char *ARG_REGS_64[6] = { "%rdi", "%rsi", "%rdx", "%rcx", "%r8", "%r9" };
 static const char *ARG_REGS_32[6] = { "%edi", "%esi", "%edx", "%ecx", "%r8d", "%r9d" };
+#define MAX_SSE_ARG_REGS 8  // %xmm0-%xmm7
+
+// Value convention in %rax: char/int sign-extended to 64 bits, pointers as-is,
+// double as its raw 64-bit pattern, float as its raw 32-bit pattern in %eax.
+static bool is_fp(const HirType *t) {
+    return t && (t->kind == HIR_TY_FLOAT || t->kind == HIR_TY_DOUBLE);
+}
+
+// Moves the floating value in %rax into `xmm` (e.g. "%xmm0")
+static void emit_rax_to_xmm(FILE *out, const HirType *t, const char *xmm) {
+    if (t->kind == HIR_TY_FLOAT) fprintf(out, "    movd %%eax, %s\n", xmm);
+    else                         fprintf(out, "    movq %%rax, %s\n", xmm);
+}
+
+// Moves the floating value in `xmm` back into %rax
+static void emit_xmm_to_rax(FILE *out, const HirType *t, const char *xmm) {
+    if (t->kind == HIR_TY_FLOAT) fprintf(out, "    movd %s, %%eax\n", xmm);
+    else                         fprintf(out, "    movq %s, %%rax\n", xmm);
+}
+
+// Converts the value in %rax from type `from` to type `to` (numeric types only)
+static void emit_convert(FILE *out, const HirType *from, const HirType *to) {
+    if (!from || !to || from->kind == to->kind) return;
+    bool from_fp = is_fp(from), to_fp = is_fp(to);
+    if (!from_fp && to_fp) {
+        // Integers are already sign-extended to 64 bits
+        if (to->kind == HIR_TY_DOUBLE) fprintf(out, "    cvtsi2sdq %%rax, %%xmm0\n");
+        else                           fprintf(out, "    cvtsi2ssq %%rax, %%xmm0\n");
+        emit_xmm_to_rax(out, to, "%xmm0");
+    } else if (from_fp && !to_fp) {
+        emit_rax_to_xmm(out, from, "%xmm0");
+        // C truncates toward zero
+        if (from->kind == HIR_TY_DOUBLE) fprintf(out, "    cvttsd2siq %%xmm0, %%rax\n");
+        else                             fprintf(out, "    cvttss2siq %%xmm0, %%rax\n");
+        if (to->kind == HIR_TY_CHAR)     fprintf(out, "    movsbq %%al, %%rax\n");
+        else if (to->kind == HIR_TY_INT) fprintf(out, "    movslq %%eax, %%rax\n");
+    } else if (from_fp && to_fp) {
+        emit_rax_to_xmm(out, from, "%xmm0");
+        if (to->kind == HIR_TY_DOUBLE) fprintf(out, "    cvtss2sd %%xmm0, %%xmm0\n");
+        else                           fprintf(out, "    cvtsd2ss %%xmm0, %%xmm0\n");
+        emit_xmm_to_rax(out, to, "%xmm0");
+    } else if (to->kind == HIR_TY_CHAR) {
+        fprintf(out, "    movsbq %%al, %%rax\n");
+    } else if (to->kind == HIR_TY_INT) {
+        fprintf(out, "    movslq %%eax, %%rax\n");
+    }
+}
 
 typedef struct {
     FILE *out;
@@ -45,6 +92,8 @@ static void emit_load_place(CodegenCtx *cg, MirPlace place, const HirType *ty) {
         fprintf(cg->out, "    movsbq (%%rcx), %%rax\n");
     } else if (ty && ty->kind == HIR_TY_INT) {
         fprintf(cg->out, "    movslq (%%rcx), %%rax\n");
+    } else if (ty && ty->kind == HIR_TY_FLOAT) {
+        fprintf(cg->out, "    movl (%%rcx), %%eax\n");
     } else {
         fprintf(cg->out, "    movq (%%rcx), %%rax\n");
     }
@@ -57,7 +106,7 @@ static void emit_store_place(CodegenCtx *cg, MirPlace place, const HirType *ty) 
     emit_place_addr(cg, place);
     if (ty && ty->kind == HIR_TY_CHAR) {
         fprintf(cg->out, "    movb %%dl, (%%rcx)\n");
-    } else if (ty && ty->kind == HIR_TY_INT) {
+    } else if (ty && (ty->kind == HIR_TY_INT || ty->kind == HIR_TY_FLOAT)) {
         fprintf(cg->out, "    movl %%edx, (%%rcx)\n");
     } else {
         fprintf(cg->out, "    movq %%rdx, (%%rcx)\n");
@@ -71,10 +120,17 @@ static void emit_load_operand(CodegenCtx *cg, MirOperand op) {
             fprintf(cg->out, "    movq $%lld, %%rax\n", op.int_val);
             break;
         case MIR_OP_CONST_FLOAT: {
-            // Bit-cast double/float bits into integer register for simple transport
-            long long bits = 0;
-            memcpy(&bits, &op.float_val, sizeof(double));
-            fprintf(cg->out, "    movabsq $%lld, %%rax\n", bits);
+            // Materialize the IEEE-754 bit pattern of the literal in its own width
+            if (op.type && op.type->kind == HIR_TY_FLOAT) {
+                float f = (float)op.float_val;
+                uint32_t bits = 0;
+                memcpy(&bits, &f, sizeof(float));
+                fprintf(cg->out, "    movl $%u, %%eax\n", bits);
+            } else {
+                long long bits = 0;
+                memcpy(&bits, &op.float_val, sizeof(double));
+                fprintf(cg->out, "    movabsq $%lld, %%rax\n", bits);
+            }
             break;
         }
         case MIR_OP_CONST_STR: {
@@ -132,6 +188,27 @@ static void emit_copy_bytes(CodegenCtx *cg, size_t size) {
     }
 }
 
+typedef enum { ARG_GPR, ARG_SSE, ARG_STACK } ArgLocKind;
+typedef struct { ArgLocKind kind; int reg; } ArgLoc;
+
+// Assigns each argument (by `args[i].type` or `types[i]`) a GPR, an SSE register, or a stack slot
+static void classify_args(int argc, const MirOperand *args, HirType *const *types,
+                          ArgLoc *locs, int *stack_argc, int *sse_used) {
+    int gpr = 0, sse = 0, stack = 0;
+    for (int i = 0; i < argc; i++) {
+        const HirType *t = types ? types[i] : args[i].type;
+        if (is_fp(t) && sse < MAX_SSE_ARG_REGS) {
+            locs[i] = (ArgLoc){ ARG_SSE, sse++ };
+        } else if (!is_fp(t) && gpr < 6) {
+            locs[i] = (ArgLoc){ ARG_GPR, gpr++ };
+        } else {
+            locs[i] = (ArgLoc){ ARG_STACK, stack++ };
+        }
+    }
+    *stack_argc = stack;
+    *sse_used = sse;
+}
+
 static void emit_stmt(CodegenCtx *cg, MirStmt stmt) {
     if (stmt.kind == MIR_STMT_STORAGE_DEAD) return;
     if (stmt.kind != MIR_STMT_ASSIGN) return;
@@ -160,8 +237,37 @@ static void emit_stmt(CodegenCtx *cg, MirStmt stmt) {
             emit_store_place(cg, lhs, lhs_ty);
             break;
 
+        case MIR_RV_CAST:
+            emit_load_operand(cg, rhs.cast_from);
+            emit_convert(cg->out, rhs.cast_from.type, lhs_ty);
+            emit_store_place(cg, lhs, lhs_ty);
+            break;
+
         case MIR_RV_UNARY:
             emit_load_operand(cg, rhs.unary.operand);
+            if (is_fp(rhs.unary.operand.type)) {
+                const HirType *ft = rhs.unary.operand.type;
+                bool is_double = ft->kind == HIR_TY_DOUBLE;
+                if (rhs.unary.op == TOKEN_MINUS) {
+                    // Flip the IEEE-754 sign bit
+                    if (is_double) {
+                        fprintf(cg->out, "    btcq $63, %%rax\n");
+                    } else {
+                        fprintf(cg->out, "    xorl $0x80000000, %%eax\n");
+                    }
+                } else if (rhs.unary.op == TOKEN_BANG) {
+                    // `!x` is 1 only when x == 0.0 (NaN is unordered, so not equal)
+                    emit_rax_to_xmm(cg->out, ft, "%xmm0");
+                    fprintf(cg->out, "    xorps %%xmm1, %%xmm1\n");
+                    fprintf(cg->out, "    %s %%xmm1, %%xmm0\n", is_double ? "ucomisd" : "ucomiss");
+                    fprintf(cg->out, "    sete %%al\n");
+                    fprintf(cg->out, "    setnp %%dl\n");
+                    fprintf(cg->out, "    andb %%dl, %%al\n");
+                    fprintf(cg->out, "    movzbq %%al, %%rax\n");
+                }
+                emit_store_place(cg, lhs, lhs_ty);
+                break;
+            }
             if (rhs.unary.op == TOKEN_MINUS) {
                 fprintf(cg->out, "    negq %%rax\n");
             } else if (rhs.unary.op == TOKEN_TILDE) {
@@ -175,6 +281,77 @@ static void emit_stmt(CodegenCtx *cg, MirStmt stmt) {
             break;
 
         case MIR_RV_BINARY: {
+            const HirType *lt = rhs.binary.lhs.type, *rt = rhs.binary.rhs.type;
+            if (is_fp(lt) || is_fp(rt)) {
+                // Typeck gives both operands the same type; convert defensively if not
+                const HirType *ft = (lt && lt->kind == HIR_TY_DOUBLE) || (rt && rt->kind == HIR_TY_DOUBLE)
+                                        ? (lt && lt->kind == HIR_TY_DOUBLE ? lt : rt)
+                                        : (is_fp(lt) ? lt : rt);
+                bool is_double = ft->kind == HIR_TY_DOUBLE;
+                const char *sfx = is_double ? "sd" : "ss";
+                const char *ucom = is_double ? "ucomisd" : "ucomiss";
+
+                emit_load_operand(cg, rhs.binary.lhs);
+                emit_convert(cg->out, lt, ft);
+                fprintf(cg->out, "    pushq %%rax\n");
+                emit_load_operand(cg, rhs.binary.rhs);
+                emit_convert(cg->out, rt, ft);
+                emit_rax_to_xmm(cg->out, ft, "%xmm1");   // rhs in %xmm1
+                fprintf(cg->out, "    popq %%rax\n");
+                emit_rax_to_xmm(cg->out, ft, "%xmm0");   // lhs in %xmm0
+
+                // Relational ops use `seta`/`setae` (CF=0 and ZF=0), which are false when unordered
+                switch (rhs.binary.op) {
+                    case TOKEN_PLUS:  fprintf(cg->out, "    add%s %%xmm1, %%xmm0\n", sfx); break;
+                    case TOKEN_MINUS: fprintf(cg->out, "    sub%s %%xmm1, %%xmm0\n", sfx); break;
+                    case TOKEN_STAR:  fprintf(cg->out, "    mul%s %%xmm1, %%xmm0\n", sfx); break;
+                    case TOKEN_SLASH: fprintf(cg->out, "    div%s %%xmm1, %%xmm0\n", sfx); break;
+                    case TOKEN_EQUAL_EQUAL:
+                        fprintf(cg->out, "    %s %%xmm1, %%xmm0\n", ucom);
+                        fprintf(cg->out, "    sete %%al\n");
+                        fprintf(cg->out, "    setnp %%dl\n");
+                        fprintf(cg->out, "    andb %%dl, %%al\n");
+                        break;
+                    case TOKEN_BANG_EQUAL:
+                        fprintf(cg->out, "    %s %%xmm1, %%xmm0\n", ucom);
+                        fprintf(cg->out, "    setne %%al\n");
+                        fprintf(cg->out, "    setp %%dl\n");
+                        fprintf(cg->out, "    orb %%dl, %%al\n");
+                        break;
+                    case TOKEN_GT:
+                        fprintf(cg->out, "    %s %%xmm1, %%xmm0\n", ucom);
+                        fprintf(cg->out, "    seta %%al\n");
+                        break;
+                    case TOKEN_GT_EQUAL:
+                        fprintf(cg->out, "    %s %%xmm1, %%xmm0\n", ucom);
+                        fprintf(cg->out, "    setae %%al\n");
+                        break;
+                    case TOKEN_LT:
+                        fprintf(cg->out, "    %s %%xmm0, %%xmm1\n", ucom);
+                        fprintf(cg->out, "    seta %%al\n");
+                        break;
+                    case TOKEN_LT_EQUAL:
+                        fprintf(cg->out, "    %s %%xmm0, %%xmm1\n", ucom);
+                        fprintf(cg->out, "    setae %%al\n");
+                        break;
+                    default:
+                        fprintf(stderr, "codegen: unhandled floating-point binary operator %d\n",
+                                (int)rhs.binary.op);
+                        abort();
+                }
+                switch (rhs.binary.op) {
+                    case TOKEN_PLUS: case TOKEN_MINUS: case TOKEN_STAR: case TOKEN_SLASH:
+                        emit_xmm_to_rax(cg->out, ft, "%xmm0");
+                        emit_convert(cg->out, ft, lhs_ty);
+                        break;
+                    default:
+                        fprintf(cg->out, "    movzbq %%al, %%rax\n");
+                        break;
+                }
+                emit_store_place(cg, lhs, lhs_ty);
+                break;
+            }
+
             // Evaluate lhs -> push to stack -> evaluate rhs -> pop lhs into %rdi
             emit_load_operand(cg, rhs.binary.lhs);
             fprintf(cg->out, "    pushq %%rax\n");
@@ -284,31 +461,42 @@ static void emit_stmt(CodegenCtx *cg, MirStmt stmt) {
         }
 
         case MIR_RV_CALL: {
-            // System V AMD64: first 6 integer args in registers, the rest on the stack
-            // (args[6] at the lowest address). %rsp must be 16-byte aligned at `call`.
+            // System V AMD64: integer/pointer args in the 6 GPRs, float/double args in
+            // %xmm0-7, the rest on the stack in argument order (lowest address first).
+            // %rsp must be 16-byte aligned at `call`.
             int argc = rhs.call.arg_count;
-            int reg_argc = argc < 6 ? argc : 6;
-            int stack_argc = argc - reg_argc;
+            ArgLoc *locs = calloc(argc > 0 ? (size_t)argc : 1, sizeof(ArgLoc));
+            int stack_argc = 0, sse_used = 0;
+            classify_args(argc, rhs.call.args, NULL, locs, &stack_argc, &sse_used);
+
             bool needs_pad = (stack_argc % 2) != 0;
             if (needs_pad) {
                 fprintf(cg->out, "    subq $8, %%rsp\n");
             }
             // Stack args stay pushed through the call, pushed right-to-left
-            for (int i = argc - 1; i >= reg_argc; i--) {
+            for (int i = argc - 1; i >= 0; i--) {
+                if (locs[i].kind != ARG_STACK) continue;
                 emit_load_operand(cg, rhs.call.args[i]);
                 fprintf(cg->out, "    pushq %%rax\n");
             }
             // Register args: evaluate all first (loads clobber %rcx), then pop into ABI registers
-            for (int i = reg_argc - 1; i >= 0; i--) {
+            for (int i = argc - 1; i >= 0; i--) {
+                if (locs[i].kind == ARG_STACK) continue;
                 emit_load_operand(cg, rhs.call.args[i]);
                 fprintf(cg->out, "    pushq %%rax\n");
             }
-            for (int i = 0; i < reg_argc; i++) {
-                fprintf(cg->out, "    popq %s\n", ARG_REGS_64[i]);
+            for (int i = 0; i < argc; i++) {
+                if (locs[i].kind == ARG_GPR) {
+                    fprintf(cg->out, "    popq %s\n", ARG_REGS_64[locs[i].reg]);
+                } else if (locs[i].kind == ARG_SSE) {
+                    fprintf(cg->out, "    popq %%rax\n");
+                    fprintf(cg->out, "    movq %%rax, %%xmm%d\n", locs[i].reg);
+                }
             }
+            free(locs);
 
-            // Clear %al for variadic C functions like printf()
-            fprintf(cg->out, "    xorl %%eax, %%eax\n");
+            // %al = number of vector registers used, as variadic callees like printf() expect
+            fprintf(cg->out, "    movl $%d, %%eax\n", sse_used);
             fprintf(cg->out, "    call %s@PLT\n", rhs.call.func_name);
 
             int cleanup = 8 * stack_argc + (needs_pad ? 8 : 0);
@@ -316,6 +504,9 @@ static void emit_stmt(CodegenCtx *cg, MirStmt stmt) {
                 fprintf(cg->out, "    addq $%d, %%rsp\n", cleanup);
             }
 
+            if (is_fp(lhs_ty)) {
+                emit_xmm_to_rax(cg->out, lhs_ty, "%xmm0");
+            }
             if (lhs_ty && lhs_ty->kind != HIR_TY_VOID) {
                 emit_store_place(cg, lhs, lhs_ty);
             }
@@ -333,13 +524,27 @@ static void emit_terminator(CodegenCtx *cg, MirTerminator term) {
             break;
         case MIR_TERM_SWITCH_INT:
             emit_load_operand(cg, term.switch_int.cond);
-            fprintf(cg->out, "    cmpq $0, %%rax\n");
+            if (is_fp(term.switch_int.cond.type)) {
+                // Nonzero (including NaN, which compares unordered) takes the `then` branch
+                const HirType *ft = term.switch_int.cond.type;
+                emit_rax_to_xmm(cg->out, ft, "%xmm0");
+                fprintf(cg->out, "    xorps %%xmm1, %%xmm1\n");
+                fprintf(cg->out, "    %s %%xmm1, %%xmm0\n",
+                        ft->kind == HIR_TY_DOUBLE ? "ucomisd" : "ucomiss");
+                fprintf(cg->out, "    jp .L_%s_bb%u\n", cg->body->name, term.switch_int.then_bb);
+            } else {
+                fprintf(cg->out, "    cmpq $0, %%rax\n");
+            }
             fprintf(cg->out, "    jne .L_%s_bb%u\n", cg->body->name, term.switch_int.then_bb);
             fprintf(cg->out, "    jmp .L_%s_bb%u\n", cg->body->name, term.switch_int.else_bb);
             break;
         case MIR_TERM_RETURN:
             if (term.has_return_val) {
                 emit_load_operand(cg, term.return_val);
+                if (is_fp(cg->body->return_type)) {
+                    emit_convert(cg->out, term.return_val.type, cg->body->return_type);
+                    emit_rax_to_xmm(cg->out, cg->body->return_type, "%xmm0");
+                }
             } else {
                 fprintf(cg->out, "    xorl %%eax, %%eax\n");
             }
@@ -378,33 +583,46 @@ static void emit_function(CodegenCtx *cg, const MirBody *body) {
         fprintf(cg->out, "    subq $%d, %%rsp\n", cg->frame_size);
     }
 
-    // Spill incoming System V ABI register arguments into their stack slots
-    int max_reg_params = body->param_count < 6 ? body->param_count : 6;
-    for (int p = 0; p < max_reg_params; p++) {
-        HirType *pty = body->locals[p].type;
+    // Spill incoming parameters into their stack slots: GPR and SSE registers first,
+    // then stack-passed ones from the caller's frame at 16(%rbp), 24(%rbp), ...
+    int pc = body->param_count;
+    HirType **ptypes = calloc(pc > 0 ? (size_t)pc : 1, sizeof(HirType *));
+    ArgLoc *plocs = calloc(pc > 0 ? (size_t)pc : 1, sizeof(ArgLoc));
+    for (int p = 0; p < pc; p++) ptypes[p] = body->locals[p].type;
+    int pstack = 0, psse = 0;
+    classify_args(pc, NULL, ptypes, plocs, &pstack, &psse);
+    for (int p = 0; p < pc; p++) {
+        HirType *pty = ptypes[p];
         int off = cg->local_offsets[p];
-        if (pty && (pty->kind == HIR_TY_INT || pty->kind == HIR_TY_CHAR)) {
-            fprintf(cg->out, "    movl %s, %d(%%rbp)\n", ARG_REGS_32[p], off);
+        if (plocs[p].kind == ARG_GPR) {
+            int r = plocs[p].reg;
+            if (pty && pty->kind == HIR_TY_CHAR) {
+                fprintf(cg->out, "    movl %s, %%eax\n", ARG_REGS_32[r]);
+                fprintf(cg->out, "    movb %%al, %d(%%rbp)\n", off);
+            } else if (pty && pty->kind == HIR_TY_INT) {
+                fprintf(cg->out, "    movl %s, %d(%%rbp)\n", ARG_REGS_32[r], off);
+            } else {
+                fprintf(cg->out, "    movq %s, %d(%%rbp)\n", ARG_REGS_64[r], off);
+            }
+        } else if (plocs[p].kind == ARG_SSE) {
+            fprintf(cg->out, "    %s %%xmm%d, %d(%%rbp)\n",
+                    pty->kind == HIR_TY_FLOAT ? "movss" : "movsd", plocs[p].reg, off);
         } else {
-            fprintf(cg->out, "    movq %s, %d(%%rbp)\n", ARG_REGS_64[p], off);
+            int src = 16 + 8 * plocs[p].reg;
+            if (pty && pty->kind == HIR_TY_CHAR) {
+                fprintf(cg->out, "    movb %d(%%rbp), %%al\n", src);
+                fprintf(cg->out, "    movb %%al, %d(%%rbp)\n", off);
+            } else if (pty && (pty->kind == HIR_TY_INT || pty->kind == HIR_TY_FLOAT)) {
+                fprintf(cg->out, "    movl %d(%%rbp), %%eax\n", src);
+                fprintf(cg->out, "    movl %%eax, %d(%%rbp)\n", off);
+            } else {
+                fprintf(cg->out, "    movq %d(%%rbp), %%rax\n", src);
+                fprintf(cg->out, "    movq %%rax, %d(%%rbp)\n", off);
+            }
         }
     }
-    // Copy stack-passed parameters (7th onward) from the caller's frame: 16(%rbp), 24(%rbp), ...
-    for (int p = 6; p < body->param_count; p++) {
-        HirType *pty = body->locals[p].type;
-        int off = cg->local_offsets[p];
-        int src = 16 + 8 * (p - 6);
-        if (pty && pty->kind == HIR_TY_CHAR) {
-            fprintf(cg->out, "    movb %d(%%rbp), %%al\n", src);
-            fprintf(cg->out, "    movb %%al, %d(%%rbp)\n", off);
-        } else if (pty && pty->kind == HIR_TY_INT) {
-            fprintf(cg->out, "    movl %d(%%rbp), %%eax\n", src);
-            fprintf(cg->out, "    movl %%eax, %d(%%rbp)\n", off);
-        } else {
-            fprintf(cg->out, "    movq %d(%%rbp), %%rax\n", src);
-            fprintf(cg->out, "    movq %%rax, %d(%%rbp)\n", off);
-        }
-    }
+    free(ptypes);
+    free(plocs);
 
     // Emit each MIR basic block in sequence
     for (uint32_t b = 0; b < body->block_count; b++) {

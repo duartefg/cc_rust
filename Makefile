@@ -57,6 +57,25 @@ test: $(TARGET) | $(OBJ_DIR)
 	@out=$$(./$(OBJ_DIR)/bitwise_test); \
 	echo "  bitwise_test -> $$out"; \
 	[ "$$out" = "ops=1181 prec=16 r=2081312 s=13 m=240" ]
+	./$(TARGET) $(TEST_DIR)/float_test.c -o $(OBJ_DIR)/float_test
+	@./$(OBJ_DIR)/float_test > $(OBJ_DIR)/float_out.txt
+	@printf '%s\n' \
+		'arith 3.75 -0.75 1.125' \
+		'mixed 2.5 3.5 7.75' \
+		'float 0.3 2.5 1.6' \
+		'cmp 21 2 0' \
+		'unary -1.5 1 1101' \
+		'conv -11 65 -2' \
+		'compound 4 3.375 3.25' \
+		'calls 2.75 1155 0.05' \
+		'struct 7 4 7' \
+		'loop 2.083333 1 1' > $(OBJ_DIR)/float_expected.txt
+	@diff $(OBJ_DIR)/float_out.txt $(OBJ_DIR)/float_expected.txt || { echo "FAIL: float_test output differs"; exit 1; }
+	@echo "  float_test     -> SSE arithmetic, NaN compares, conversions match gcc"
+	./$(TARGET) $(TEST_DIR)/float_abi.c -S -o $(OBJ_DIR)/float_abi.s
+	$(CC) -O0 $(OBJ_DIR)/float_abi.s $(TEST_DIR)/float_abi_check.c -o $(OBJ_DIR)/float_abi
+	@./$(OBJ_DIR)/float_abi || { echo "FAIL: float/double ABI mismatch with gcc"; exit 1; }
+	@echo "  float_abi      -> xmm args/returns interoperate with gcc both ways"
 	@echo "=== Running Negative Compile-Time Safety Tests ==="
 	@if ./$(TARGET) $(TEST_DIR)/use_after_move.c --no-color -o $(OBJ_DIR)/use_after_move 2> $(OBJ_DIR)/move_err.txt; then \
 		echo "FAIL: use_after_move.c should have been rejected!"; exit 1; \

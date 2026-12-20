@@ -43,13 +43,15 @@ typedef enum {
     MIR_RV_REF,            // &place (borrow / address-of)
     MIR_RV_UNARY,          // -op, !op
     MIR_RV_BINARY,         // lhs op rhs
-    MIR_RV_CALL            // func(args...)
+    MIR_RV_CALL,           // func(args...)
+    MIR_RV_CAST            // Numeric conversion of `cast_from` to the destination's type
 } MirRvalueKind;
 
 typedef struct {
     MirRvalueKind kind;
     union {
         MirOperand use;
+        MirOperand cast_from;
         MirPlace ref_place;
         struct {
             TokenType op;
