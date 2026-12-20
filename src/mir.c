@@ -654,6 +654,16 @@ static void lower_stmt(MirBuilder *b, const HirStmt *stmt) {
             if (stmt->return_stmt.value) {
                 val = lower_expr_to_operand(b, stmt->return_stmt.value);
                 has_val = true;
+                // Read `*p` / `s.f` now, while every local they may point into is still live
+                if (val.kind == MIR_OP_COPY && (val.place.deref || val.place.field)) {
+                    MirPlace tmp = { .local = mir_new_temp(b, val.type, stmt->span) };
+                    mir_push_stmt(b, (MirStmt){
+                        .kind = MIR_STMT_ASSIGN,
+                        .span = stmt->span,
+                        .assign = { .lhs = tmp, .rhs = { .kind = MIR_RV_USE, .use = val } }
+                    });
+                    val = (MirOperand){ .kind = MIR_OP_COPY, .type = val.type, .place = tmp };
+                }
             }
             // Emit StorageDead for all active locals before returning!
             for (int i = b->active_local_count - 1; i >= 0; i--) {
@@ -755,7 +765,9 @@ typedef enum {
     STATE_MOVED,        // Ownership transferred to another variable or function
     STATE_MAYBE_MOVED,  // Moved on some paths, live on others
     STATE_FREED,        // Explicitly passed to free()
-    STATE_MAYBE_FREED   // Freed on some paths, live on others
+    STATE_MAYBE_FREED,  // Freed on some paths, live on others
+    STATE_DANGLING,     // Borrows a stack local whose scope has ended
+    STATE_MAYBE_DANGLING
 } LocalState;
 
 typedef enum {
@@ -784,6 +796,9 @@ static SlotInfo join_slot(SlotInfo a, SlotInfo b) {
         if (a.state == STATE_FREED || b.state == STATE_FREED ||
             a.state == STATE_MAYBE_FREED || b.state == STATE_MAYBE_FREED) {
             out.state = STATE_MAYBE_FREED;
+        } else if (a.state == STATE_DANGLING || b.state == STATE_DANGLING ||
+                   a.state == STATE_MAYBE_DANGLING || b.state == STATE_MAYBE_DANGLING) {
+            out.state = STATE_MAYBE_DANGLING;
         } else if (a.state == STATE_MOVED || b.state == STATE_MOVED ||
                    a.state == STATE_MAYBE_MOVED || b.state == STATE_MAYBE_MOVED) {
             out.state = STATE_MAYBE_MOVED;
@@ -841,6 +856,18 @@ static void check_place_read(const MirBody *body, const SlotInfo *slots,
         diag_emit(diag, DIAG_ERROR, span, msg,
                   place.deref ? "dereferenced after `free()`" : "read after `free()`");
         reported[id] = true;
+    } else if (info.state == STATE_DANGLING || info.state == STATE_MAYBE_DANGLING) {
+        char msg[256], label[160];
+        const char *target = body->locals[info.target_local].name;
+        snprintf(msg, sizeof(msg),
+                 info.state == STATE_DANGLING
+                     ? "use of dangling pointer `%s`: `%s` is no longer in scope"
+                     : "use of pointer `%s` which may dangle: `%s` is out of scope on some paths",
+                 decl->name, target);
+        snprintf(label, sizeof(label), "%s after `%s` went out of scope",
+                 place.deref ? "dereferenced" : "read", target);
+        diag_emit(diag, DIAG_ERROR, span, msg, label);
+        reported[id] = true;
     }
 }
 
@@ -859,7 +886,7 @@ static void transfer_stmt(const MirBody *body, SlotInfo *slots, const MirStmt *s
         // Invalidate any pointer borrowing this dying stack local!
         for (uint32_t i = 0; i < body->local_count; i++) {
             if (slots[i].prov == PROV_LOCAL_STACK && slots[i].target_local == dead) {
-                slots[i].state = STATE_FREED;
+                slots[i].state = STATE_DANGLING;
             }
         }
         return;
@@ -898,6 +925,13 @@ static void transfer_stmt(const MirBody *body, SlotInfo *slots, const MirStmt *s
                 break;
             case MIR_RV_CALL:
                 for (int a = 0; a < rhs.call.arg_count; a++) {
+                    // `free(p)` on a freed `p` is reported below as a double free
+                    if (a == 0 && strcmp(rhs.call.func_name, "free") == 0 &&
+                        rhs.call.args[0].kind == MIR_OP_COPY && !rhs.call.args[0].place.deref &&
+                        (slots[rhs.call.args[0].place.local].state == STATE_FREED ||
+                         slots[rhs.call.args[0].place.local].state == STATE_MAYBE_FREED)) {
+                        continue;
+                    }
                     check_operand_read(body, slots, rhs.call.args[a], stmt->span, diag, reported);
                 }
                 break;
@@ -949,6 +983,17 @@ static void transfer_stmt(const MirBody *body, SlotInfo *slots, const MirStmt *s
         }
     }
 
+    // Storing an owned heap pointer through `*p` or into a field moves ownership there
+    if ((lhs.deref || lhs.field) && rhs.kind == MIR_RV_USE && rhs.use.kind == MIR_OP_COPY &&
+        !rhs.use.place.deref && !rhs.use.place.field) {
+        MirLocalId src_id = rhs.use.place.local;
+        if (slots[src_id].prov == PROV_HEAP) {
+            slots[src_id].state = STATE_MOVED;
+            slots[src_id].prov = PROV_UNKNOWN;
+            slots[src_id].move_span = stmt->span;
+        }
+    }
+
     // Update destination slot state when assigning directly to a local (`local = ...`)
     if (!lhs.deref && !lhs.field) {
         MirLocalId dst = lhs.local;
@@ -986,13 +1031,18 @@ static void check_terminator(const MirBody *body, const SlotInfo *slots,
     if (term->kind == MIR_TERM_SWITCH_INT) {
         check_operand_read(body, slots, term->switch_int.cond, term->span, diag, reported);
     } else if (term->kind == MIR_TERM_RETURN && term->has_return_val) {
-        check_operand_read(body, slots, term->return_val, term->span, diag, reported);
+        MirOperand rv = term->return_val;
+        bool returns_local_ptr = rv.kind == MIR_OP_COPY && !rv.place.deref && !rv.place.field &&
+                                 slots[rv.place.local].prov == PROV_LOCAL_STACK;
+        if (!returns_local_ptr) {
+            check_operand_read(body, slots, rv, term->span, diag, reported);
+        }
 
         // Reject returning a pointer to a local stack variable (`return &local;`)!
-        if (term->return_val.kind == MIR_OP_COPY) {
-            MirLocalId ret_id = term->return_val.place.local;
+        if (returns_local_ptr) {
+            MirLocalId ret_id = rv.place.local;
             SlotInfo info = slots[ret_id];
-            if (info.prov == PROV_LOCAL_STACK) {
+            {
                 char msg[256];
                 snprintf(msg, sizeof(msg),
                          "cannot return reference to local variable `%s` (dangling stack pointer)",
@@ -1245,7 +1295,16 @@ static void drop_transfer_stmt(uint32_t max_locals, OwnershipState *own, MirStmt
         }
     }
 
-    // 3. Direct assignment to a local variable (`dst = ...`)
+    // 3. Storing an owned pointer through `*p` or into a field moves ownership out
+    if ((lhs.deref || lhs.field) && rhs.kind == MIR_RV_USE && rhs.use.kind == MIR_OP_COPY &&
+        !rhs.use.place.deref && !rhs.use.place.field) {
+        MirLocalId src = rhs.use.place.local;
+        if (src < max_locals && (own[src] == OWN_LIVE || own[src] == OWN_MAYBE)) {
+            own[src] = OWN_MOVED;
+        }
+    }
+
+    // 4. Direct assignment to a local variable (`dst = ...`)
     if (!lhs.deref && !lhs.field && lhs.local < max_locals) {
         MirLocalId dst = lhs.local;
         if (is_malloc_call(rhs)) {
@@ -1451,6 +1510,20 @@ static void elaborate_drops_body(MirBody *body, Arena *arena, StringInterner *in
                                 });
                             }
                         }
+                    }
+                }
+                if ((lhs.deref || lhs.field) && rhs.kind == MIR_RV_USE &&
+                    rhs.use.kind == MIR_OP_COPY && !rhs.use.place.deref && !rhs.use.place.field) {
+                    MirLocalId src = rhs.use.place.local;
+                    if (src < n_locals && drop_flags[src] != UINT32_MAX) {
+                        mir_push_stmt(&builder, (MirStmt){
+                            .kind = MIR_STMT_ASSIGN,
+                            .span = st.span,
+                            .assign = {
+                                .lhs = { .local = drop_flags[src] },
+                                .rhs = { .kind = MIR_RV_USE, .use = { .kind = MIR_OP_CONST_INT, .type = int_ty, .int_val = 0 } }
+                            }
+                        });
                     }
                 }
                 if (!lhs.deref && !lhs.field && lhs.local < n_locals) {

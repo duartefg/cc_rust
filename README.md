@@ -42,3 +42,10 @@ make test
 ```
 
 Compiles and runs the programs in `tests/`, checking their output. It also links against `gcc`-built harnesses to check that call sites are 16-byte aligned and that `float`/`double` arguments and returns interoperate with `gcc` code in both directions, and that unsafe or ill-typed programs, such as a use-after-move or bitwise operators on `double`, are rejected at compile time. CI runs the same suite on every push.
+
+Safety checker tests are data-driven:
+
+- `tests/reject/*.c`: each program must fail to compile with exactly the diagnostics listed in its `// expect-error:` (and `// expect-note:`) header lines, and no others.
+- `tests/accept/*.c`: each program must compile cleanly and exit with the status in its `// expect-exit:` header, guarding against false positives. CI also runs these under Valgrind to verify that automatic drop insertion neither leaks nor double-frees.
+
+To add a case, drop a new file into either directory.

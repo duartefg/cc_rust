@@ -89,6 +89,32 @@ test: $(TARGET) | $(OBJ_DIR)
 	@grep -q "error: cannot apply \`&\` to \`double\` and \`int\`" $(OBJ_DIR)/bitwise_err.txt
 	@grep -q "error: cannot apply \`%=\` to \`double\` and \`int\`" $(OBJ_DIR)/bitwise_err.txt
 	@echo "  bitwise_type_error -> non-integer operands rejected"
+	@# Each tests/reject/*.c must fail with exactly its `// expect-error:` lines (plus any `// expect-note:`)
+	@for f in $(TEST_DIR)/reject/*.c; do \
+		err=$(OBJ_DIR)/reject_err.txt; \
+		if ./$(TARGET) $$f --no-color -o $(OBJ_DIR)/reject_bin 2> $$err; then \
+			echo "FAIL: $$f should have been rejected"; exit 1; \
+		fi; \
+		want=$$(grep -c '^// expect-error: ' $$f); \
+		got=$$(grep -c '^error: ' $$err); got=$$((got - 1)); \
+		if [ "$$want" -ne "$$got" ]; then \
+			echo "FAIL: $$f: expected $$want error(s), got $$got:"; cat $$err; exit 1; \
+		fi; \
+		sed -n 's,^// expect-\(error\|note\): \(.*\),\1: \2,p' $$f | while IFS= read -r line; do \
+			grep -qxF "$$line" $$err || { echo "FAIL: $$f: missing \"$$line\":"; cat $$err; exit 1; }; \
+		done || exit 1; \
+		echo "  reject/$$(basename $$f) -> $$(sed -n 's|^// expect-error: ||p' $$f | head -1)"; \
+	done
+	@echo "=== Running Safety Checker Acceptance Tests (no false positives) ==="
+	@# Each tests/accept/*.c must compile cleanly and exit with its `// expect-exit:` status
+	@for f in $(TEST_DIR)/accept/*.c; do \
+		name=$$(basename $$f .c); \
+		./$(TARGET) $$f --no-color -o $(OBJ_DIR)/accept_$$name || { echo "FAIL: $$f was rejected"; exit 1; }; \
+		want=$$(sed -n 's|^// expect-exit: ||p' $$f); \
+		./$(OBJ_DIR)/accept_$$name; got=$$?; \
+		if [ "$$want" != "$$got" ]; then echo "FAIL: $$f exited $$got, expected $$want"; exit 1; fi; \
+		echo "  accept/$$name.c -> exit $$got"; \
+	done
 	@echo "=== All tests passed! ==="
 
 clean:
