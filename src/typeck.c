@@ -118,6 +118,29 @@ static bool is_integer_type(const HirType *t) {
     return t->kind == HIR_TY_CHAR || t->kind == HIR_TY_INT;
 }
 
+// Operators defined only on integer operands: `%`, bitwise `& | ^`, and shifts
+static bool is_integer_only_op(TokenType op) {
+    return op == TOKEN_PERCENT || op == TOKEN_AMPERSAND || op == TOKEN_PIPE ||
+           op == TOKEN_CARET || op == TOKEN_LSHIFT || op == TOKEN_RSHIFT;
+}
+
+// Maps a compound assignment token (`+=`, `<<=`, ...) to its binary operator
+static TokenType compound_assign_binop(TokenType op) {
+    switch (op) {
+        case TOKEN_PLUS_EQUAL:    return TOKEN_PLUS;
+        case TOKEN_MINUS_EQUAL:   return TOKEN_MINUS;
+        case TOKEN_STAR_EQUAL:    return TOKEN_STAR;
+        case TOKEN_SLASH_EQUAL:   return TOKEN_SLASH;
+        case TOKEN_PERCENT_EQUAL: return TOKEN_PERCENT;
+        case TOKEN_AMP_EQUAL:     return TOKEN_AMPERSAND;
+        case TOKEN_PIPE_EQUAL:    return TOKEN_PIPE;
+        case TOKEN_CARET_EQUAL:   return TOKEN_CARET;
+        case TOKEN_LSHIFT_EQUAL:  return TOKEN_LSHIFT;
+        case TOKEN_RSHIFT_EQUAL:  return TOKEN_RSHIFT;
+        default:                  return TOKEN_ERROR;
+    }
+}
+
 static void format_type_name(const HirType *t, char *buf, size_t cap) {
     if (!t) { snprintf(buf, cap, "<unknown>"); return; }
     switch (t->kind) {
@@ -389,6 +412,21 @@ static HirExpr *check_expr(TypeChecker *tc, const AstExpr *expr) {
                 return out;
             }
 
+            if (expr->unary.op == TOKEN_TILDE) {
+                if (!is_integer_type(operand->type)) {
+                    char ty_buf[128], msg[256];
+                    format_type_name(operand->type, ty_buf, sizeof(ty_buf));
+                    snprintf(msg, sizeof(msg), "cannot apply `~` to type `%s`", ty_buf);
+                    diag_emit(tc->diag, DIAG_ERROR, expr->span, msg, "operand must be an integer");
+                    return out;
+                }
+                out->kind = HIR_EXPR_UNARY;
+                out->type = tc->ty_int;
+                out->unary.op = TOKEN_TILDE;
+                out->unary.operand = operand;
+                return out;
+            }
+
             if (!is_numeric_type(operand->type)) {
                 char ty_buf[128], msg[256];
                 format_type_name(operand->type, ty_buf, sizeof(ty_buf));
@@ -471,6 +509,17 @@ static HirExpr *check_expr(TypeChecker *tc, const AstExpr *expr) {
                 return out;
             }
 
+            if (is_integer_only_op(op) &&
+                (!is_integer_type(lhs->type) || !is_integer_type(rhs->type))) {
+                char lbuf[128], rbuf[128], msg[320];
+                format_type_name(lhs->type, lbuf, sizeof(lbuf));
+                format_type_name(rhs->type, rbuf, sizeof(rbuf));
+                snprintf(msg, sizeof(msg), "cannot apply `%.*s` to `%s` and `%s`",
+                         expr->span.length, expr->span.start, lbuf, rbuf);
+                diag_emit(tc->diag, DIAG_ERROR, expr->span, msg, "operands must be integers");
+                return out;
+            }
+
             if (!is_numeric_type(lhs->type) || !is_numeric_type(rhs->type)) {
                 char lbuf[128], rbuf[128], msg[320];
                 format_type_name(lhs->type, lbuf, sizeof(lbuf));
@@ -515,7 +564,28 @@ static HirExpr *check_expr(TypeChecker *tc, const AstExpr *expr) {
                 return out;
             }
 
-            if (!is_assignable(target->type, expr->assign.value, val->type)) {
+            if (expr->assign.op != TOKEN_EQUAL) {
+                // Compound assignment `t op= v` is valid when `t op v` is
+                TokenType bin = compound_assign_binop(expr->assign.op);
+                bool ok;
+                if (is_integer_only_op(bin)) {
+                    ok = is_integer_type(target->type) && is_integer_type(val->type);
+                } else if ((bin == TOKEN_PLUS || bin == TOKEN_MINUS) &&
+                           target->type->kind == HIR_TY_POINTER) {
+                    ok = is_integer_type(val->type);
+                } else {
+                    ok = is_numeric_type(target->type) && is_numeric_type(val->type);
+                }
+                if (!ok) {
+                    char tbuf[128], vbuf[128], msg[320];
+                    format_type_name(target->type, tbuf, sizeof(tbuf));
+                    format_type_name(val->type, vbuf, sizeof(vbuf));
+                    snprintf(msg, sizeof(msg), "cannot apply `%.*s` to `%s` and `%s`",
+                             expr->span.length, expr->span.start, tbuf, vbuf);
+                    diag_emit(tc->diag, DIAG_ERROR, expr->span, msg, "invalid operand types");
+                    return out;
+                }
+            } else if (!is_assignable(target->type, expr->assign.value, val->type)) {
                 char tbuf[128], vbuf[128], msg[320];
                 format_type_name(target->type, tbuf, sizeof(tbuf));
                 format_type_name(val->type, vbuf, sizeof(vbuf));
