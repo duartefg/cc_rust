@@ -6,6 +6,44 @@ A Rust-inspired C compiler written in pure C11, featuring a multi-stage IR pipel
 
 ## Architecture
 
+```
+  input.c
+     │  pp.c, lexer.c      preprocess and tokenize, keeping source spans
+     ▼
+  tokens
+     │  parser.c           Pratt parser
+     ▼
+  AST
+     │  typeck.c           types, layouts, implicit conversions made explicit
+     ▼
+  HIR
+     │  mir.c              lower to a control-flow graph of basic blocks
+     ▼
+  MIR ──▶ safety & borrow checker ──▶ errors (compilation stops here)
+     │
+     │  mir.c              drop elaboration: insert free() at scope exit
+     ▼
+  MIR (with drops)
+     │  codegen.c          System V x86-64 assembly
+     ▼
+  out.s ──▶ gcc (assemble + link) ──▶ native binary
+```
+
+| Stage | File | Input → Output | What it does |
+|---|---|---|---|
+| Preprocessor | `src/pp.c` | tokens → tokens | `#include`, `#define`, `#ifdef`; `<stdarg.h>` is built in |
+| Lexer | `src/lexer.c` | text → tokens | tracks source spans for diagnostics |
+| Parser | `src/parser.c` | tokens → AST | Pratt parser, `typedef`s, `...`, `va_arg` |
+| Type checker | `src/typeck.c` | AST → HIR | types, struct layouts, numeric and `const` conversions, variadic promotion |
+| MIR lowering | `src/mir.c` | HIR → MIR | basic blocks, short-circuit `&&` and `\|\|` |
+| Safety & borrow checker | `src/mir.c` | MIR → errors | init/move/free/dangling checks, per-field ownership, shared and mutable borrows |
+| Drop elaboration | `src/mir.c` | MIR → MIR | inserts `free()` at scope exit, with runtime drop flags where ownership differs by path |
+| Code generation | `src/codegen.c` | MIR → x86-64 assembly | System V calling convention, SSE floating point, variadic register save area |
+| Driver | `src/main.c` | command line → binary | parses options, runs the stages, assembles and links with `gcc` |
+| Support | `src/arena.c`, `src/diag.c` | — | arena allocation and string interning; `rustc`-style diagnostics |
+
+### Stage details
+
 - **Lexer & Token-Stream Preprocessor (`lexer.c`, `pp.c`):** Handles `#include`, `#define` (object & function-like macros), `#ifdef`/`#ifndef`/`#else`/`#endif`, and tracks macro expansion `Span` origins.
 - **Arena Allocator & String Interner (`arena.c`):** Chunked bump-pointer memory management paired with FNV-1a string interning for $O(1)$ identifier equality.
 - **Diagnostic Engine (`diag.c`):** `rustc`-style ANSI terminal diagnostics with underlined source snippets and macro expansion traces.
@@ -42,6 +80,43 @@ make
 ./cc_rust tests/auto_drop_test.c -S -o out.s
 ```
 
+### Command-line options
+
+```
+./cc_rust <input.c> [options]
+```
+
+| Option | Effect |
+|---|---|
+| `-o <file>` | Write the binary (or the assembly, with `-S`) to `<file>`. Default: `a.out` |
+| `-S` | Emit x86-64 assembly only; do not assemble or link |
+| `--emit-ast` | Print the parsed AST and exit |
+| `--emit-hir` | Print the type-checked HIR and exit |
+| `--emit-mir` | Print the MIR control-flow graph, after drop elaboration, and exit |
+| `--no-safety` | Skip the safety and borrow checker (drops are still inserted) |
+| `--no-color` | Print diagnostics without ANSI colors |
+| `-h`, `--help` | Show the usage message |
+
+One input file is compiled per run. Linking uses `gcc`, so programs can call libc. No libc headers are bundled: declare the functions you use (for example `int printf(const char *fmt, ...);` or `void *malloc(int size);`). `#include <stdarg.h>` is accepted and built in.
+
+### Make targets
+
+| Target | What it does |
+|---|---|
+| `make` | Build `cc_rust` (with AddressSanitizer and UBSan enabled) |
+| `make test` | The full suite: runtime tests, gcc ABI interop, reject/accept safety tests, then `difftest` |
+| `make difftest` | Compare `tests/diff/*.c`, `float_test.c` and `variadic_test.c` against gcc, plus 40 random programs (seeds 1–40) |
+| `make fuzz` | Compare `N` random programs (default 200) starting at seed `SEED` (default: the current time) |
+| `make run` | Print `cc_rust --help` |
+| `make clean` | Remove `build/` and the binary |
+
+The comparison scripts also take arguments and environment variables:
+
+| Script | Arguments and variables |
+|---|---|
+| `tests/difftest.sh [-k] FILE.c...` | `-k` keeps going after a mismatch. `CC_RUST` (default `./cc_rust`), `GCC` (default `gcc`), `WORK` (default `build/difftest`), `TIMEOUT` seconds per run (default 10) |
+| `tests/fuzz/fuzz.sh FIRST_SEED COUNT` | `GCC` (default `gcc`), `WORK` (default `build/fuzz`) |
+
 ## Testing
 
 ```bash
@@ -69,3 +144,263 @@ python3 tests/fuzz/gen.py 1234        # print the program for a failing seed
 ```
 
 Failing fuzz programs are kept in `build/fuzz/fail_SEED.c`.
+
+## Examples
+
+Every diagnostic below is real compiler output (`--no-color`).
+
+### Automatic `free()`
+
+Heap pointers are freed when their owner goes out of scope, including pointers stored in struct fields. This program prints `3` and runs clean under Valgrind; built with gcc, the same source leaks both allocations.
+
+```c
+int printf(const char *fmt, ...);
+void *malloc(int size);
+
+struct Buffer {
+    int *data;
+    int len;
+};
+
+int main() {
+    int *scratch = malloc(16);
+    struct Buffer b;
+    b.data = malloc(64);
+    b.len = 16;
+    scratch[0] = 1;
+    b.data[0] = 2;
+    printf("%d\n", scratch[0] + b.data[0]);
+    return 0;   // no free() needed: both allocations are freed here
+}
+```
+
+`--emit-mir` shows the inserted drops at the end of `main`:
+
+```
+    _11(_t11) = free(_1(b).data);
+    _12(_t12) = free(_0(scratch));
+```
+
+### Use-after-free
+
+```c
+void *malloc(int size);
+void free(void *p);
+
+int main() {
+    int *p = malloc(4);
+    *p = 42;
+    free(p);
+    return *p;
+}
+```
+
+```
+error: use of freed pointer `p` (use-after-free)
+  --> uaf.c:8:5
+   |
+ 8 |     return *p;
+   |     ^^^^^^ dereferenced after `free()`
+
+error: aborting due to 1 previous error(s)
+```
+
+### Double free
+
+```c
+void *malloc(int size);
+void free(void *p);
+
+int main() {
+    int *p = malloc(4);
+    free(p);
+    free(p);
+    return 0;
+}
+```
+
+```
+error: double free of pointer `p` (value already freed)
+  --> dfree.c:7:9
+   |
+ 7 |     free(p);
+   |         ^ freed a second time here
+
+error: aborting due to 1 previous error(s)
+```
+
+### Use after move
+
+Passing an owned pointer to a function moves it.
+
+```c
+void *malloc(int size);
+void consume(int *p);
+
+int main() {
+    int *p = malloc(4);
+    consume(p);
+    *p = 1;
+    return 0;
+}
+```
+
+```
+error: use of moved pointer `p`
+  --> move.c:7:8
+   |
+ 7 |     *p = 1;
+   |        ^ dereferenced after move
+
+note: value moved here
+  --> move.c:6:12
+   |
+ 6 |     consume(p);
+   |            ^ ownership transferred here
+
+error: aborting due to 1 previous error(s)
+```
+
+### Dangling pointer to a local
+
+```c
+int *make_counter() {
+    int count = 0;
+    return &count;
+}
+```
+
+```
+error: cannot return reference to local variable `count` (dangling stack pointer)
+  --> dangle.c:3:5
+   |
+ 3 |     return &count;
+   |     ^^^^^^ returns a pointer to data owned by the current function
+
+error: aborting due to 1 previous error(s)
+```
+
+### Reading a mutably borrowed variable
+
+A plain `T *` taken with `&x` is a mutable borrow: until its last use, `x` itself cannot be read or written.
+
+```c
+int main() {
+    int x = 1;
+    int *m = &x;      // mutable borrow
+    int y = x;        // read while m is still in use
+    *m = 2;
+    return y;
+}
+```
+
+```
+error: cannot use `x` because it is mutably borrowed
+  --> mut_bad.c:4:5
+   |
+ 4 |     int y = x;        // read while m is still in use
+   |     ^^^ use of borrowed `x`
+
+note: `x` is borrowed here
+  --> mut_bad.c:3:14
+   |
+ 3 |     int *m = &x;      // mutable borrow
+   |              ^ mutable borrow occurs here
+
+note: borrow later used here
+  --> mut_bad.c:5:8
+   |
+ 5 |     *m = 2;
+   |        ^ borrow later used here
+
+error: aborting due to 1 previous error(s)
+```
+
+### Freeing memory that is still borrowed
+
+A `const T *` is a shared borrow. The allocation cannot be freed, moved or written while the borrow is still used.
+
+```c
+void *malloc(int size);
+void free(void *p);
+
+int main() {
+    int *items = malloc(8);
+    items[0] = 7;
+    const int *first = items;   // shared borrow of *items
+    free(items);
+    return *first;
+}
+```
+
+```
+error: cannot free `items` because `*items` is borrowed
+  --> borrow_bad.c:8:9
+   |
+ 8 |     free(items);
+   |         ^ `*items` is freed here while still borrowed
+
+note: `*items` is borrowed here
+  --> borrow_bad.c:7:24
+   |
+ 7 |     const int *first = items;   // shared borrow of *items
+   |                        ^^^^^ shared borrow occurs here
+
+note: borrow later used here
+  --> borrow_bad.c:9:5
+   |
+ 9 |     return *first;
+   |     ^^^^^^ borrow later used here
+
+error: aborting due to 1 previous error(s)
+```
+
+The fix is to finish with the borrow first. Parameters declared `const T *` borrow rather than take ownership, so the same pointer can be lent any number of times:
+
+```c
+void *malloc(int size);
+void free(void *p);
+
+int sum(const int *xs, int n) {     // borrows, does not take ownership
+    int total = 0;
+    for (int i = 0; i < n; i++) {
+        total += xs[i];
+    }
+    return total;
+}
+
+int main() {
+    int *items = malloc(8);
+    items[0] = 7;
+    items[1] = 8;
+    int a = sum(items, 2);   // lends items...
+    int b = sum(items, 2);   // ...so it can be lent again
+    free(items);
+    return a + b;
+}
+```
+
+### Variadic functions and floating point
+
+`va_list` uses the System V layout, and `double` values travel in SSE registers. The output matches gcc's: `2.67`.
+
+```c
+#include <stdarg.h>
+int printf(const char *fmt, ...);
+
+double average(int count, ...) {
+    va_list ap;
+    va_start(ap, count);
+    double total = 0.0;
+    for (int i = 0; i < count; i++) {
+        total += va_arg(ap, double);
+    }
+    va_end(ap);
+    return total / count;
+}
+
+int main() {
+    printf("%.2f\n", average(3, 1.5, 2.5, 4.0));
+    return 0;
+}
+```
