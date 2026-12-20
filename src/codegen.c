@@ -109,6 +109,29 @@ static HirType *get_place_type(const MirBody *body, MirPlace place) {
     return base;
 }
 
+// Copies `size` bytes from the address in `%rsi` to the address in `%rcx` (uses `%rax`)
+static void emit_copy_bytes(CodegenCtx *cg, size_t size) {
+    size_t off = 0;
+    for (; off + 8 <= size; off += 8) {
+        fprintf(cg->out, "    movq %zu(%%rsi), %%rax\n", off);
+        fprintf(cg->out, "    movq %%rax, %zu(%%rcx)\n", off);
+    }
+    if (off + 4 <= size) {
+        fprintf(cg->out, "    movl %zu(%%rsi), %%eax\n", off);
+        fprintf(cg->out, "    movl %%eax, %zu(%%rcx)\n", off);
+        off += 4;
+    }
+    if (off + 2 <= size) {
+        fprintf(cg->out, "    movw %zu(%%rsi), %%ax\n", off);
+        fprintf(cg->out, "    movw %%ax, %zu(%%rcx)\n", off);
+        off += 2;
+    }
+    if (off < size) {
+        fprintf(cg->out, "    movb %zu(%%rsi), %%al\n", off);
+        fprintf(cg->out, "    movb %%al, %zu(%%rcx)\n", off);
+    }
+}
+
 static void emit_stmt(CodegenCtx *cg, MirStmt stmt) {
     if (stmt.kind == MIR_STMT_STORAGE_DEAD) return;
     if (stmt.kind != MIR_STMT_ASSIGN) return;
@@ -119,6 +142,14 @@ static void emit_stmt(CodegenCtx *cg, MirStmt stmt) {
 
     switch (rhs.kind) {
         case MIR_RV_USE:
+            if (lhs_ty && lhs_ty->kind == HIR_TY_STRUCT && rhs.use.kind == MIR_OP_COPY) {
+                // Aggregate copy: move the whole struct, not just one 8-byte word
+                emit_place_addr(cg, rhs.use.place);
+                fprintf(cg->out, "    movq %%rcx, %%rsi\n");
+                emit_place_addr(cg, lhs);
+                emit_copy_bytes(cg, lhs_ty->size);
+                break;
+            }
             emit_load_operand(cg, rhs.use);
             emit_store_place(cg, lhs, lhs_ty);
             break;
@@ -232,19 +263,26 @@ static void emit_stmt(CodegenCtx *cg, MirStmt stmt) {
         }
 
         case MIR_RV_CALL: {
+            // System V AMD64: first 6 integer args in registers, the rest on the stack
+            // (args[6] at the lowest address). %rsp must be 16-byte aligned at `call`.
             int argc = rhs.call.arg_count;
-            if (argc > 6) argc = 6; // First 6 args via System V AMD64 registers
-
-            // Evaluate arguments in reverse order and push onto stack, then pop into ABI registers
-            bool needs_pad = (argc % 2) != 0;
+            int reg_argc = argc < 6 ? argc : 6;
+            int stack_argc = argc - reg_argc;
+            bool needs_pad = (stack_argc % 2) != 0;
             if (needs_pad) {
-                fprintf(cg->out, "    subq $8, %%rsp\n"); // Keep 16-byte stack alignment
+                fprintf(cg->out, "    subq $8, %%rsp\n");
             }
-            for (int i = argc - 1; i >= 0; i--) {
+            // Stack args stay pushed through the call, pushed right-to-left
+            for (int i = argc - 1; i >= reg_argc; i--) {
                 emit_load_operand(cg, rhs.call.args[i]);
                 fprintf(cg->out, "    pushq %%rax\n");
             }
-            for (int i = 0; i < argc; i++) {
+            // Register args: evaluate all first (loads clobber %rcx), then pop into ABI registers
+            for (int i = reg_argc - 1; i >= 0; i--) {
+                emit_load_operand(cg, rhs.call.args[i]);
+                fprintf(cg->out, "    pushq %%rax\n");
+            }
+            for (int i = 0; i < reg_argc; i++) {
                 fprintf(cg->out, "    popq %s\n", ARG_REGS_64[i]);
             }
 
@@ -252,8 +290,9 @@ static void emit_stmt(CodegenCtx *cg, MirStmt stmt) {
             fprintf(cg->out, "    xorl %%eax, %%eax\n");
             fprintf(cg->out, "    call %s@PLT\n", rhs.call.func_name);
 
-            if (needs_pad) {
-                fprintf(cg->out, "    addq $8, %%rsp\n");
+            int cleanup = 8 * stack_argc + (needs_pad ? 8 : 0);
+            if (cleanup > 0) {
+                fprintf(cg->out, "    addq $%d, %%rsp\n", cleanup);
             }
 
             if (lhs_ty && lhs_ty->kind != HIR_TY_VOID) {
@@ -327,6 +366,22 @@ static void emit_function(CodegenCtx *cg, const MirBody *body) {
             fprintf(cg->out, "    movl %s, %d(%%rbp)\n", ARG_REGS_32[p], off);
         } else {
             fprintf(cg->out, "    movq %s, %d(%%rbp)\n", ARG_REGS_64[p], off);
+        }
+    }
+    // Copy stack-passed parameters (7th onward) from the caller's frame: 16(%rbp), 24(%rbp), ...
+    for (int p = 6; p < body->param_count; p++) {
+        HirType *pty = body->locals[p].type;
+        int off = cg->local_offsets[p];
+        int src = 16 + 8 * (p - 6);
+        if (pty && pty->kind == HIR_TY_CHAR) {
+            fprintf(cg->out, "    movb %d(%%rbp), %%al\n", src);
+            fprintf(cg->out, "    movb %%al, %d(%%rbp)\n", off);
+        } else if (pty && pty->kind == HIR_TY_INT) {
+            fprintf(cg->out, "    movl %d(%%rbp), %%eax\n", src);
+            fprintf(cg->out, "    movl %%eax, %d(%%rbp)\n", off);
+        } else {
+            fprintf(cg->out, "    movq %d(%%rbp), %%rax\n", src);
+            fprintf(cg->out, "    movq %%rax, %d(%%rbp)\n", off);
         }
     }
 

@@ -170,6 +170,67 @@ static MirOperand lower_expr_to_operand(MirBuilder *b, const HirExpr *expr) {
             return (MirOperand){ .kind = MIR_OP_COPY, .type = expr->type, .place = lhs };
         }
         case HIR_EXPR_BINARY: {
+            if (expr->binary.op == TOKEN_AMP_AMP || expr->binary.op == TOKEN_PIPE_PIPE) {
+                // Short-circuit: `a && b` only evaluates `b` when `a != 0`,
+                // `a || b` only evaluates `b` when `a == 0`.
+                bool is_and = expr->binary.op == TOKEN_AMP_AMP;
+                MirLocalId tmp = mir_new_temp(b, expr->type, expr->span);
+                MirPlace res = { .local = tmp };
+                MirOperand lhs_op = lower_expr_to_operand(b, expr->binary.lhs);
+
+                MirBlockId rhs_bb = mir_new_block(b);
+                MirBlockId short_bb = mir_new_block(b);
+                MirBlockId join_bb = mir_new_block(b);
+
+                mir_terminate(b, (MirTerminator){
+                    .kind = MIR_TERM_SWITCH_INT,
+                    .span = expr->span,
+                    .switch_int = {
+                        .cond = lhs_op,
+                        .then_bb = is_and ? rhs_bb : short_bb,
+                        .else_bb = is_and ? short_bb : rhs_bb
+                    }
+                });
+
+                // Short path: result is known from the lhs alone
+                b->current_bb = short_bb;
+                mir_push_stmt(b, (MirStmt){
+                    .kind = MIR_STMT_ASSIGN,
+                    .span = expr->span,
+                    .assign = {
+                        .lhs = res,
+                        .rhs = {
+                            .kind = MIR_RV_USE,
+                            .use = { .kind = MIR_OP_CONST_INT, .type = expr->type, .int_val = is_and ? 0 : 1 }
+                        }
+                    }
+                });
+                mir_terminate(b, (MirTerminator){ .kind = MIR_TERM_GOTO, .span = expr->span, .goto_target = join_bb });
+
+                // Long path: result is `rhs != 0`
+                b->current_bb = rhs_bb;
+                MirOperand rhs_op = lower_expr_to_operand(b, expr->binary.rhs);
+                mir_push_stmt(b, (MirStmt){
+                    .kind = MIR_STMT_ASSIGN,
+                    .span = expr->span,
+                    .assign = {
+                        .lhs = res,
+                        .rhs = {
+                            .kind = MIR_RV_BINARY,
+                            .binary = {
+                                .op = TOKEN_BANG_EQUAL,
+                                .lhs = rhs_op,
+                                .rhs = { .kind = MIR_OP_CONST_INT, .type = expr->type, .int_val = 0 }
+                            }
+                        }
+                    }
+                });
+                mir_terminate(b, (MirTerminator){ .kind = MIR_TERM_GOTO, .span = expr->span, .goto_target = join_bb });
+
+                b->current_bb = join_bb;
+                return (MirOperand){ .kind = MIR_OP_COPY, .type = expr->type, .place = res };
+            }
+
             MirOperand lhs_op = lower_expr_to_operand(b, expr->binary.lhs);
             MirOperand rhs_op = lower_expr_to_operand(b, expr->binary.rhs);
             MirLocalId tmp = mir_new_temp(b, expr->type, expr->span);

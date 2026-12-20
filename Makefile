@@ -45,6 +45,14 @@ test: $(TARGET) | $(OBJ_DIR)
 	@out=$$(./$(OBJ_DIR)/control_str_test); \
 	echo "  control_str_test -> $$out"; \
 	[ "$$out" = "Vowels = 1, Digits = 4" ]
+	./$(TARGET) $(TEST_DIR)/codegen_regress_test.c -o $(OBJ_DIR)/codegen_regress_test
+	@out=$$(./$(OBJ_DIR)/codegen_regress_test); \
+	echo "  codegen_regress_test -> $$out"; \
+	[ "$$out" = "sc=3/2 copied=154 many=8721" ]
+	./$(TARGET) $(TEST_DIR)/align_test.c -S -o $(OBJ_DIR)/align_test.s
+	$(CC) -O0 $(OBJ_DIR)/align_test.s $(TEST_DIR)/align_check.c -o $(OBJ_DIR)/align_test
+	@./$(OBJ_DIR)/align_test || { echo "FAIL: call-site %rsp not 16-byte aligned"; exit 1; }
+	@echo "  align_test -> all call sites 16-byte aligned"
 	@echo "=== Running Negative Compile-Time Safety Tests ==="
 	@if ./$(TARGET) $(TEST_DIR)/use_after_move.c --no-color -o $(OBJ_DIR)/use_after_move 2> $(OBJ_DIR)/move_err.txt; then \
 		echo "FAIL: use_after_move.c should have been rejected!"; exit 1; \
