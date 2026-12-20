@@ -1,5 +1,7 @@
 # cc_rust
 
+[![CI](https://github.com)](https://github.com)
+
 A Rust-inspired C compiler written in pure C11, featuring a multi-stage IR pipeline (`AST` -> `HIR` -> `MIR`), `rustc`-style span diagnostics, compile-time ownership/borrow safety checks, automatic drop elaboration (`free()` insertion), and System V AMD64 (`x86_64`) assembly code generation.
 
 ## Architecture
