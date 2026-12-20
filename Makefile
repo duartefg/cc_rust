@@ -11,7 +11,13 @@ SRCS     := $(wildcard $(SRC_DIR)/*.c)
 OBJS     := $(patsubst $(SRC_DIR)/%.c,$(OBJ_DIR)/%.o,$(SRCS))
 DEPS     := $(OBJS:.o=.d)
 
-.PHONY: all clean run test
+.PHONY: all clean run test difftest fuzz
+
+# Differential testing against gcc: `make test` runs a fixed seed range so CI is
+# reproducible; `make fuzz` explores new seeds (override with SEED=... N=...).
+FUZZ_CI_SEEDS := 40
+SEED ?= $(shell date +%s)
+N    ?= 200
 
 all: $(TARGET)
 
@@ -119,7 +125,16 @@ test: $(TARGET) | $(OBJ_DIR)
 		if [ "$$want" != "$$got" ]; then echo "FAIL: $$f exited $$got, expected $$want"; exit 1; fi; \
 		echo "  accept/$$name.c -> exit $$got"; \
 	done
+	@$(MAKE) --no-print-directory difftest
 	@echo "=== All tests passed! ==="
+
+difftest: $(TARGET)
+	@echo "=== Running Differential Tests vs gcc ==="
+	@$(TEST_DIR)/difftest.sh $(TEST_DIR)/diff/*.c $(TEST_DIR)/float_test.c $(TEST_DIR)/variadic_test.c
+	@$(TEST_DIR)/fuzz/fuzz.sh 1 $(FUZZ_CI_SEEDS)
+
+fuzz: $(TARGET)
+	@$(TEST_DIR)/fuzz/fuzz.sh $(SEED) $(N)
 
 clean:
 	rm -rf $(OBJ_DIR) $(TARGET)

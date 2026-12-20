@@ -1,6 +1,6 @@
 // Floating-point codegen: SSE arithmetic, comparisons (incl. NaN), conversions,
 // and System V argument/return passing in %xmm registers.
-int printf(const char *fmt, double a, double b, double c);
+int printf(const char *fmt, ...);
 
 struct Point {
     double x;
@@ -41,7 +41,7 @@ int main() {
     double nan = zero / zero;
     int cmp = (a < b) + 2 * (a > b) + 4 * (a <= 1.5) + 8 * (b >= 3) + 16 * (a == 1.5) + 32 * (a != a);
     int ncmp = (nan < 1) + (nan > 1) + (nan == nan) + 2 * (nan != nan);
-    printf("cmp %g %g %g\n", cmp, ncmp, 0);
+    printf("cmp %d %d %d\n", cmp, ncmp, 0);
 
     // Negation, logical not, truthiness of a double condition
     double neg = -a;
@@ -51,14 +51,14 @@ int main() {
     if (zero) { truthy = truthy + 10; }
     if (a > 1 && b < 3) { truthy = truthy + 100; }
     if (zero || nan) { truthy = truthy + 1000; }
-    printf("unary %g %g %g\n", neg, nots, truthy);
+    printf("unary %g %d %d\n", neg, nots, truthy);
 
     // Conversions truncate toward zero
     int t1 = to_int(-2.7);
     int t2 = 9.99;
     char c = 65.9;
     double from_int = t1;
-    printf("conv %g %g %g\n", t1 * 10 + t2, c, from_int);
+    printf("conv %d %d %g\n", t1 * 10 + t2, c, from_int);
 
     // Compound assignment and increment
     int i = 3;
@@ -72,7 +72,7 @@ int main() {
     d++;
     float g = 1.25f;
     g += 2;
-    printf("compound %g %g %g\n", i, d, g);
+    printf("compound %d %g %g\n", i, d, g);
 
     // Arguments and returns in xmm registers, including stack-passed doubles
     double s = sum10(1, 2, 100, 3, 4, 5, 6, 7, 1000, 8, 9, 10);
@@ -83,13 +83,13 @@ int main() {
     p.x = 3.5;
     p.y = 0.5f;
     p.tag = 7;
-    printf("struct %g %g %g\n", p.x * 2, p.y + p.x, p.tag);
+    printf("struct %g %g %d\n", p.x * 2, p.y + p.x, p.tag);
 
     // Loop accumulating a float sum
     double acc = 0;
     for (int k = 1; k <= 4; k++) {
         acc += 1.0 / k;
     }
-    printf("loop %.6f %g %g\n", acc, acc > 2.08, acc < 2.09);
+    printf("loop %.6f %d %d\n", acc, acc > 2.08, acc < 2.09);
     return 0;
 }

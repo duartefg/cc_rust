@@ -114,7 +114,15 @@ static MirPlace lower_lvalue_to_place(MirBuilder *b, const HirExpr *expr) {
     }
     if (expr->kind == HIR_EXPR_FIELD) {
         MirPlace base = lower_lvalue_to_place(b, expr->field.base);
-        base.field = expr->field.field;
+        if (base.field) {
+            // Nested `a.b.c`: a place holds one projection, so fold the offsets together
+            HirField *combined = ARENA_NEW(b->arena, HirField);
+            *combined = *expr->field.field;
+            combined->offset += base.field->offset;
+            base.field = combined;
+        } else {
+            base.field = expr->field.field;
+        }
         return base;
     }
     // Fallback for rvalue expressions

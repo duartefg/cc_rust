@@ -49,3 +49,16 @@ Safety checker tests are data-driven:
 - `tests/accept/*.c`: each program must compile cleanly and exit with the status in its `// expect-exit:` header, guarding against false positives. CI also runs these under Valgrind to verify that automatic drop insertion neither leaks nor double-frees.
 
 To add a case, drop a new file into either directory.
+
+### Differential testing against gcc
+
+`make test` also compiles every program in `tests/diff/` (plus `float_test.c` and `variadic_test.c`) with both cc_rust and gcc, and requires identical output and exit status. It then does the same for 40 randomly generated programs (`tests/fuzz/gen.py`, seeds 1–40). Random programs are first run under gcc's UndefinedBehaviorSanitizer and skipped if they hit undefined behavior, so only well-defined programs are compared.
+
+```bash
+tests/difftest.sh path/to/program.c   # compare one program against gcc
+make fuzz                             # 200 programs from a fresh random seed
+make fuzz SEED=1000 N=500             # a specific, reproducible range
+python3 tests/fuzz/gen.py 1234        # print the program for a failing seed
+```
+
+Failing fuzz programs are kept in `build/fuzz/fail_SEED.c`.
