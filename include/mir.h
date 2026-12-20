@@ -131,6 +131,7 @@ typedef struct {
     HirType *type;
     bool is_param;
     bool is_temp;
+    bool is_borrow;   // Temp holding a pointer only to dereference it (`*s.p`): never owns
     Span span;
 } MirLocalDecl;
 

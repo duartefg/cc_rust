@@ -103,7 +103,9 @@ static MirPlace lower_lvalue_to_place(MirBuilder *b, const HirExpr *expr) {
         if (ptr_op.kind == MIR_OP_COPY && !ptr_op.place.deref && !ptr_op.place.field) {
             return (MirPlace){ .local = ptr_op.place.local, .deref = true, .field = NULL };
         }
+        // `*s.p` / `**pp`: copy the pointer into a borrow temp, which reads it without moving it
         MirLocalId tmp = mir_new_temp(b, expr->unary.operand->type, expr->span);
+        b->body->locals[tmp].is_borrow = true;
         MirPlace lhs = { .local = tmp };
         mir_push_stmt(b, (MirStmt){
             .kind = MIR_STMT_ASSIGN,
@@ -822,7 +824,118 @@ MirModule *mir_lower_hir(const HirModule *hir, Arena *mir_arena,
 }
 
 // ============================================================================
-// 3. RUST-STYLE DATAFLOW BORROW & SAFETY CHECKER
+// 3. OWNERSHIP SLOTS (Whole Locals Plus the Pointer Fields of Struct Locals)
+// ============================================================================
+//
+// Both the safety checker and drop elaboration track state per *slot*. Slot `l`
+// for `l < local_count` is the local itself; after those come one slot per
+// pointer-typed field of every struct local (nested structs flattened), so
+// `s.buf = malloc(n)` is owned by `s.buf` exactly like a pointer local would be.
+
+#define NO_SLOT UINT32_MAX
+
+typedef struct {
+    uint32_t n_locals;
+    uint32_t n_slots;
+    uint32_t cap;
+    HirField *field;      // Field slots: the pointer field, offset from the start of the local
+    char **name;          // Field slots: "s.inner.buf"; NULL for whole-local slots
+    uint32_t *first;      // Per local: its first field slot
+    uint32_t *count;      // Per local: how many field slots it has
+} SlotTable;
+
+static void slot_table_add_fields(SlotTable *t, const HirType *ty, size_t base, const char *prefix) {
+    if (!ty || ty->kind != HIR_TY_STRUCT || !ty->struct_def) return;
+    const HirStructDef *def = ty->struct_def;
+    for (int i = 0; i < def->field_count; i++) {
+        const HirField *f = &def->fields[i];
+        size_t len = strlen(prefix) + strlen(f->name) + 2;
+        char *path = malloc(len);
+        snprintf(path, len, "%s.%s", prefix, f->name);
+        if (f->type && f->type->kind == HIR_TY_POINTER) {
+            if (t->n_slots == t->cap) {
+                t->cap *= 2;
+                t->field = realloc(t->field, sizeof(HirField) * t->cap);
+                t->name = realloc(t->name, sizeof(char *) * t->cap);
+            }
+            uint32_t s = t->n_slots++;
+            t->field[s] = *f;
+            t->field[s].offset = base + f->offset;
+            t->name[s] = path;
+        } else {
+            slot_table_add_fields(t, f->type, base + f->offset, path);
+            free(path);
+        }
+    }
+}
+
+static SlotTable slot_table_build(const MirBody *body) {
+    SlotTable t = {0};
+    t.n_locals = body->local_count;
+    t.n_slots = t.n_locals;
+    t.cap = t.n_locals + 8;
+    t.field = calloc(t.cap, sizeof(HirField));
+    t.name = calloc(t.cap, sizeof(char *));
+    t.first = calloc(t.n_locals ? t.n_locals : 1, sizeof(uint32_t));
+    t.count = calloc(t.n_locals ? t.n_locals : 1, sizeof(uint32_t));
+    for (uint32_t l = 0; l < t.n_locals; l++) {
+        t.first[l] = t.n_slots;
+        slot_table_add_fields(&t, body->locals[l].type, 0, body->locals[l].name);
+        t.count[l] = t.n_slots - t.first[l];
+    }
+    return t;
+}
+
+static void slot_table_free(SlotTable *t) {
+    for (uint32_t s = t->n_locals; s < t->n_slots; s++) free(t->name[s]);
+    free(t->field);
+    free(t->name);
+    free(t->first);
+    free(t->count);
+}
+
+static const char *slot_name(const MirBody *body, const SlotTable *t, uint32_t s) {
+    return s < t->n_locals ? body->locals[s].name : t->name[s];
+}
+
+static HirType *mir_place_type(const MirBody *body, MirPlace place) {
+    if (place.field) return place.field->type;
+    HirType *base = body->locals[place.local].type;
+    if (place.deref) return base && base->kind == HIR_TY_POINTER ? base->pointee : NULL;
+    return base;
+}
+
+// The slot a place names: a whole local, or a pointer field of a struct local.
+// Places behind a pointer (`*p`, `p->f`) belong to someone else: NO_SLOT.
+static uint32_t slot_of_place(const SlotTable *t, MirPlace p) {
+    if (p.deref || p.local >= t->n_locals) return NO_SLOT;
+    if (!p.field) return p.local;
+    if (!p.field->type || p.field->type->kind != HIR_TY_POINTER) return NO_SLOT;
+    for (uint32_t i = 0; i < t->count[p.local]; i++) {
+        uint32_t s = t->first[p.local] + i;
+        if (t->field[s].offset == p.field->offset) return s;
+    }
+    return NO_SLOT;
+}
+
+// The field slots inside a struct-typed place, as the range [*lo, *hi)
+static bool place_field_slots(const SlotTable *t, MirPlace p, const HirType *ty,
+                              uint32_t *lo, uint32_t *hi) {
+    if (p.deref || p.local >= t->n_locals || !ty || ty->kind != HIR_TY_STRUCT) return false;
+    size_t base = p.field ? p.field->offset : 0;
+    *lo = *hi = t->first[p.local];
+    for (uint32_t i = 0; i < t->count[p.local]; i++) {
+        uint32_t s = t->first[p.local] + i;
+        size_t off = t->field[s].offset;
+        if (off < base) { *lo = *hi = s + 1; continue; }
+        if (off >= base + ty->size) break;
+        *hi = s + 1;
+    }
+    return true;
+}
+
+// ============================================================================
+// 4. RUST-STYLE DATAFLOW BORROW & SAFETY CHECKER
 // ============================================================================
 
 typedef enum {
@@ -850,6 +963,14 @@ typedef struct {
     MirLocalId target_local; // If prov == PROV_LOCAL_STACK, which local it borrows
     Span move_span;          // Exact source location where ownership was moved
 } SlotInfo;
+
+typedef struct {
+    const MirBody *body;
+    const SlotTable *t;
+    DiagEngine *diag;
+    bool *reported;          // Per slot: report each slot's first error only
+    bool emit_errors;
+} CheckCtx;
 
 static SlotInfo join_slot(SlotInfo a, SlotInfo b) {
     if (a.state == STATE_BOTTOM) return b;
@@ -882,14 +1003,13 @@ static SlotInfo join_slot(SlotInfo a, SlotInfo b) {
     return out;
 }
 
-static void check_place_read(const MirBody *body, const SlotInfo *slots,
-                             MirPlace place, Span span, DiagEngine *diag,
-                             bool *reported) {
-    MirLocalId id = place.local;
-    if (id >= body->local_count || reported[id]) return;
+static void check_slot_read(const CheckCtx *cx, const SlotInfo *slots, uint32_t id,
+                            bool deref, Span span) {
+    if (!cx->emit_errors || id == NO_SLOT || cx->reported[id]) return;
 
     SlotInfo info = slots[id];
-    const MirLocalDecl *decl = &body->locals[id];
+    const char *name = slot_name(cx->body, cx->t, id);
+    DiagEngine *diag = cx->diag;
 
     if (info.state == STATE_UNINIT || info.state == STATE_MAYBE_UNINIT) {
         char msg[256];
@@ -897,62 +1017,102 @@ static void check_place_read(const MirBody *body, const SlotInfo *slots,
                  info.state == STATE_UNINIT
                      ? "use of possibly-uninitialized variable `%s`"
                      : "use of variable `%s` which is uninitialized on some control-flow paths",
-                 decl->name);
+                 name);
         diag_emit(diag, DIAG_ERROR, span, msg, "used here before initialization");
-        reported[id] = true;
+        cx->reported[id] = true;
     } else if (info.state == STATE_MOVED || info.state == STATE_MAYBE_MOVED) {
         char msg[256];
         snprintf(msg, sizeof(msg),
                  info.state == STATE_MOVED
                      ? "use of moved pointer `%s`"
                      : "use of pointer `%s` which may have been moved on another branch",
-                 decl->name);
+                 name);
         diag_emit(diag, DIAG_ERROR, span, msg,
-                  place.deref ? "dereferenced after move" : "value used here after move");
+                  deref ? "dereferenced after move" : "value used here after move");
         if (info.move_span.file != NULL) {
             diag_emit(diag, DIAG_NOTE, info.move_span,
                       "value moved here", "ownership transferred here");
         }
-        reported[id] = true;
+        cx->reported[id] = true;
     } else if (info.state == STATE_FREED || info.state == STATE_MAYBE_FREED) {
         char msg[256];
         snprintf(msg, sizeof(msg),
                  info.state == STATE_FREED
                      ? "use of freed pointer `%s` (use-after-free)"
                      : "use of pointer `%s` which may already be freed on another branch",
-                 decl->name);
+                 name);
         diag_emit(diag, DIAG_ERROR, span, msg,
-                  place.deref ? "dereferenced after `free()`" : "read after `free()`");
-        reported[id] = true;
+                  deref ? "dereferenced after `free()`" : "read after `free()`");
+        cx->reported[id] = true;
     } else if (info.state == STATE_DANGLING || info.state == STATE_MAYBE_DANGLING) {
         char msg[256], label[160];
-        const char *target = body->locals[info.target_local].name;
+        const char *target = cx->body->locals[info.target_local].name;
         snprintf(msg, sizeof(msg),
                  info.state == STATE_DANGLING
                      ? "use of dangling pointer `%s`: `%s` is no longer in scope"
                      : "use of pointer `%s` which may dangle: `%s` is out of scope on some paths",
-                 decl->name, target);
+                 name, target);
         snprintf(label, sizeof(label), "%s after `%s` went out of scope",
-                 place.deref ? "dereferenced" : "read", target);
+                 deref ? "dereferenced" : "read", target);
         diag_emit(diag, DIAG_ERROR, span, msg, label);
-        reported[id] = true;
+        cx->reported[id] = true;
     }
 }
 
-static void check_operand_read(const MirBody *body, const SlotInfo *slots,
-                               MirOperand op, Span span, DiagEngine *diag,
-                               bool *reported) {
-    if (op.kind == MIR_OP_COPY) {
-        check_place_read(body, slots, op.place, span, diag, reported);
+// Reading a place reads its slot (the base pointer for `*p` / `p->f`), and reading a
+// whole struct reads every pointer field inside it.
+static void check_place_read(const CheckCtx *cx, const SlotInfo *slots, MirPlace place,
+                             const HirType *ty, Span span) {
+    uint32_t s = slot_of_place(cx->t, place);
+    check_slot_read(cx, slots, s != NO_SLOT ? s : place.local, place.deref, span);
+    uint32_t lo, hi;
+    if (place_field_slots(cx->t, place, ty, &lo, &hi)) {
+        for (uint32_t f = lo; f < hi; f++) check_slot_read(cx, slots, f, false, span);
     }
 }
 
-static void transfer_stmt(const MirBody *body, SlotInfo *slots, const MirStmt *stmt,
-                          DiagEngine *diag, bool *reported, bool emit_errors) {
+static void check_operand_read(const CheckCtx *cx, const SlotInfo *slots, MirOperand op, Span span) {
+    if (op.kind == MIR_OP_COPY) check_place_read(cx, slots, op.place, op.type, span);
+}
+
+static void slot_move_out(SlotInfo *slots, uint32_t s, Span span) {
+    if (s != NO_SLOT && slots[s].prov == PROV_HEAP) {
+        slots[s].state = STATE_MOVED;
+        slots[s].prov = PROV_UNKNOWN;
+        slots[s].move_span = span;
+    }
+}
+
+// Moving a value out of `op`: a heap pointer, or every heap pointer field of a struct
+static void check_move_operand(const CheckCtx *cx, SlotInfo *slots, MirOperand op, Span span) {
+    if (op.kind != MIR_OP_COPY) return;
+    slot_move_out(slots, slot_of_place(cx->t, op.place), span);
+    uint32_t lo, hi;
+    if (place_field_slots(cx->t, op.place, op.type, &lo, &hi)) {
+        for (uint32_t f = lo; f < hi; f++) slot_move_out(slots, f, span);
+    }
+}
+
+// `&x` lets code we cannot see free or replace the pointers in `x`: stop treating them as owned
+static void check_escape_place(const CheckCtx *cx, SlotInfo *slots, MirPlace place) {
+    uint32_t s = slot_of_place(cx->t, place);
+    if (s != NO_SLOT && slots[s].prov == PROV_HEAP) slots[s].prov = PROV_UNKNOWN;
+    uint32_t lo, hi;
+    if (place_field_slots(cx->t, place, mir_place_type(cx->body, place), &lo, &hi)) {
+        for (uint32_t f = lo; f < hi; f++) {
+            if (slots[f].prov == PROV_HEAP) slots[f].prov = PROV_UNKNOWN;
+        }
+    }
+}
+
+static void transfer_stmt(const CheckCtx *cx, SlotInfo *slots, const MirStmt *stmt) {
+    const MirBody *body = cx->body;
+    const SlotTable *t = cx->t;
+
     if (stmt->kind == MIR_STMT_STORAGE_DEAD) {
         MirLocalId dead = stmt->dead_local;
-        // Invalidate any pointer borrowing this dying stack local!
-        for (uint32_t i = 0; i < body->local_count; i++) {
+        // Invalidate any pointer (local or struct field) borrowing this dying stack local!
+        for (uint32_t i = 0; i < t->n_slots; i++) {
             if (slots[i].prov == PROV_LOCAL_STACK && slots[i].target_local == dead) {
                 slots[i].state = STATE_DANGLING;
             }
@@ -964,62 +1124,63 @@ static void transfer_stmt(const MirBody *body, SlotInfo *slots, const MirStmt *s
 
     MirPlace lhs = stmt->assign.lhs;
     MirRvalue rhs = stmt->assign.rhs;
+    Span span = stmt->span;
 
     // If writing through a dereference `*ptr = val`, `ptr` itself is being read/dereferenced!
-    if (lhs.deref && emit_errors) {
-        check_place_read(body, slots, lhs, stmt->span, diag, reported);
+    if (lhs.deref) {
+        check_slot_read(cx, slots, lhs.local, true, span);
     }
 
     // Check operands read on the RHS
-    if (emit_errors) {
-        switch (rhs.kind) {
-            case MIR_RV_USE:
-                check_operand_read(body, slots, rhs.use, stmt->span, diag, reported);
-                break;
-            case MIR_RV_REF:
-                if (rhs.ref_place.deref) {
-                    check_place_read(body, slots, rhs.ref_place, stmt->span, diag, reported);
-                }
-                break;
-            case MIR_RV_UNARY:
-                check_operand_read(body, slots, rhs.unary.operand, stmt->span, diag, reported);
-                break;
-            case MIR_RV_CAST:
-                check_operand_read(body, slots, rhs.cast_from, stmt->span, diag, reported);
-                break;
-            case MIR_RV_VA_START:
-            case MIR_RV_VA_ARG:
-                check_operand_read(body, slots, rhs.va_ap, stmt->span, diag, reported);
-                break;
-            case MIR_RV_BINARY:
-                check_operand_read(body, slots, rhs.binary.lhs, stmt->span, diag, reported);
-                check_operand_read(body, slots, rhs.binary.rhs, stmt->span, diag, reported);
-                break;
-            case MIR_RV_CALL:
-                for (int a = 0; a < rhs.call.arg_count; a++) {
-                    // `free(p)` on a freed `p` is reported below as a double free
-                    if (a == 0 && strcmp(rhs.call.func_name, "free") == 0 &&
-                        rhs.call.args[0].kind == MIR_OP_COPY && !rhs.call.args[0].place.deref &&
-                        (slots[rhs.call.args[0].place.local].state == STATE_FREED ||
-                         slots[rhs.call.args[0].place.local].state == STATE_MAYBE_FREED)) {
+    switch (rhs.kind) {
+        case MIR_RV_USE:
+            check_operand_read(cx, slots, rhs.use, span);
+            break;
+        case MIR_RV_REF:
+            if (rhs.ref_place.deref) {
+                check_slot_read(cx, slots, rhs.ref_place.local, true, span);
+            }
+            break;
+        case MIR_RV_UNARY:
+            check_operand_read(cx, slots, rhs.unary.operand, span);
+            break;
+        case MIR_RV_CAST:
+            check_operand_read(cx, slots, rhs.cast_from, span);
+            break;
+        case MIR_RV_VA_START:
+        case MIR_RV_VA_ARG:
+            check_operand_read(cx, slots, rhs.va_ap, span);
+            break;
+        case MIR_RV_BINARY:
+            check_operand_read(cx, slots, rhs.binary.lhs, span);
+            check_operand_read(cx, slots, rhs.binary.rhs, span);
+            break;
+        case MIR_RV_CALL:
+            for (int a = 0; a < rhs.call.arg_count; a++) {
+                // `free(p)` on a freed `p` is reported below as a double free
+                if (a == 0 && strcmp(rhs.call.func_name, "free") == 0 &&
+                    rhs.call.args[0].kind == MIR_OP_COPY) {
+                    uint32_t s = slot_of_place(t, rhs.call.args[0].place);
+                    if (s != NO_SLOT &&
+                        (slots[s].state == STATE_FREED || slots[s].state == STATE_MAYBE_FREED)) {
                         continue;
                     }
-                    check_operand_read(body, slots, rhs.call.args[a], stmt->span, diag, reported);
                 }
-                break;
-        }
+                check_operand_read(cx, slots, rhs.call.args[a], span);
+            }
+            break;
     }
 
     // Catch storing a stack-local borrow into an outliving pointer parameter (`*out_ptr = &local`)
-    if (lhs.deref && body->locals[lhs.local].is_param && rhs.kind == MIR_RV_USE &&
-        rhs.use.kind == MIR_OP_COPY) {
-        SlotInfo src = slots[rhs.use.place.local];
-        if (src.prov == PROV_LOCAL_STACK && emit_errors) {
+    if (cx->emit_errors && lhs.deref && body->locals[lhs.local].is_param &&
+        rhs.kind == MIR_RV_USE && rhs.use.kind == MIR_OP_COPY) {
+        uint32_t s = slot_of_place(t, rhs.use.place);
+        if (s != NO_SLOT && slots[s].prov == PROV_LOCAL_STACK) {
             char msg[256];
             snprintf(msg, sizeof(msg),
                      "dangling pointer: cannot store address of stack variable `%s` into outliving pointer `%s`",
-                     body->locals[src.target_local].name, body->locals[lhs.local].name);
-            diag_emit(diag, DIAG_ERROR, stmt->span, msg,
+                     body->locals[slots[s].target_local].name, body->locals[lhs.local].name);
+            diag_emit(cx->diag, DIAG_ERROR, span, msg,
                       "borrowed local does not live long enough");
         }
     }
@@ -1027,119 +1188,135 @@ static void transfer_stmt(const MirBody *body, SlotInfo *slots, const MirStmt *s
     // Handle `free(ptr)` ownership transition & double-free detection
     if (rhs.kind == MIR_RV_CALL && strcmp(rhs.call.func_name, "free") == 0 &&
         rhs.call.arg_count >= 1 && rhs.call.args[0].kind == MIR_OP_COPY) {
-        MirLocalId arg_id = rhs.call.args[0].place.local;
-        if (emit_errors && !reported[arg_id] &&
-            (slots[arg_id].state == STATE_FREED || slots[arg_id].state == STATE_MAYBE_FREED)) {
-            char msg[256];
-            snprintf(msg, sizeof(msg),
-                     "double free of pointer `%s` (value already freed)",
-                     body->locals[arg_id].name);
-            diag_emit(diag, DIAG_ERROR, stmt->span, msg, "freed a second time here");
-            reported[arg_id] = true;
-        }
-        slots[arg_id].state = STATE_FREED;
-    }
-
-    // Record ownership moves when passing a heap pointer to a non-free function
-    if (rhs.kind == MIR_RV_CALL && strcmp(rhs.call.func_name, "free") != 0) {
-        for (int a = 0; a < call_owning_arg_count(rhs); a++) {
-            if (rhs.call.args[a].kind == MIR_OP_COPY &&
-                !rhs.call.args[a].place.deref && !rhs.call.args[a].place.field) {
-                MirLocalId arg_id = rhs.call.args[a].place.local;
-                if (slots[arg_id].prov == PROV_HEAP) {
-                    slots[arg_id].state = STATE_MOVED;
-                    slots[arg_id].prov = PROV_UNKNOWN;
-                    slots[arg_id].move_span = stmt->span;
-                }
-            }
-        }
-    }
-
-    // Storing an owned heap pointer through `*p` or into a field moves ownership there
-    if ((lhs.deref || lhs.field) && rhs.kind == MIR_RV_USE && rhs.use.kind == MIR_OP_COPY &&
-        !rhs.use.place.deref && !rhs.use.place.field) {
-        MirLocalId src_id = rhs.use.place.local;
-        if (slots[src_id].prov == PROV_HEAP) {
-            slots[src_id].state = STATE_MOVED;
-            slots[src_id].prov = PROV_UNKNOWN;
-            slots[src_id].move_span = stmt->span;
-        }
-    }
-
-    // Update destination slot state when assigning directly to a local (`local = ...`)
-    if (!lhs.deref && !lhs.field) {
-        MirLocalId dst = lhs.local;
-        memset(&slots[dst], 0, sizeof(SlotInfo));
-        slots[dst].state = STATE_INIT;
-
-        if (rhs.kind == MIR_RV_REF && !rhs.ref_place.deref) {
-            MirLocalId borrowed = rhs.ref_place.local;
-            if (!body->locals[borrowed].is_param) {
-                slots[dst].prov = PROV_LOCAL_STACK;
-                slots[dst].target_local = borrowed;
-            }
-        } else if (rhs.kind == MIR_RV_USE && rhs.use.kind == MIR_OP_COPY &&
-                   !rhs.use.place.deref && !rhs.use.place.field) {
-            MirLocalId src_id = rhs.use.place.local;
-            SlotInfo src_info = slots[src_id];
-            slots[dst] = src_info;
-
-            if (src_info.prov == PROV_HEAP && src_id != dst) {
-                slots[src_id].state = STATE_MOVED; // Ownership moved to `dst`!
-                slots[src_id].prov = PROV_UNKNOWN;
-                slots[src_id].move_span = stmt->span;
-            }
-        } else if (rhs.kind == MIR_RV_CALL &&
-                   (strcmp(rhs.call.func_name, "malloc") == 0 ||
-                    strcmp(rhs.call.func_name, "calloc") == 0)) {
-            slots[dst].prov = PROV_HEAP;
-        }
-    }
-}
-
-static void check_terminator(const MirBody *body, const SlotInfo *slots,
-                             const MirTerminator *term, DiagEngine *diag,
-                             bool *reported) {
-    if (term->kind == MIR_TERM_SWITCH_INT) {
-        check_operand_read(body, slots, term->switch_int.cond, term->span, diag, reported);
-    } else if (term->kind == MIR_TERM_RETURN && term->has_return_val) {
-        MirOperand rv = term->return_val;
-        bool returns_local_ptr = rv.kind == MIR_OP_COPY && !rv.place.deref && !rv.place.field &&
-                                 slots[rv.place.local].prov == PROV_LOCAL_STACK;
-        if (!returns_local_ptr) {
-            check_operand_read(body, slots, rv, term->span, diag, reported);
-        }
-
-        // Reject returning a pointer to a local stack variable (`return &local;`)!
-        if (returns_local_ptr) {
-            MirLocalId ret_id = rv.place.local;
-            SlotInfo info = slots[ret_id];
-            {
+        uint32_t s = slot_of_place(t, rhs.call.args[0].place);
+        if (s != NO_SLOT) {
+            if (cx->emit_errors && !cx->reported[s] &&
+                (slots[s].state == STATE_FREED || slots[s].state == STATE_MAYBE_FREED)) {
                 char msg[256];
                 snprintf(msg, sizeof(msg),
-                         "cannot return reference to local variable `%s` (dangling stack pointer)",
-                         body->locals[info.target_local].name);
-                diag_emit(diag, DIAG_ERROR, term->span, msg,
-                          "returns a pointer to data owned by the current function");
+                         "double free of pointer `%s` (value already freed)",
+                         slot_name(body, t, s));
+                diag_emit(cx->diag, DIAG_ERROR, span, msg, "freed a second time here");
+                cx->reported[s] = true;
             }
+            slots[s].state = STATE_FREED;
+        }
+    }
+
+    // Passing an owned heap pointer (or a struct holding some) to a function moves it there
+    if (rhs.kind == MIR_RV_CALL && strcmp(rhs.call.func_name, "free") != 0) {
+        for (int a = 0; a < call_owning_arg_count(rhs); a++) {
+            check_move_operand(cx, slots, rhs.call.args[a], span);
+        }
+    }
+
+    if (rhs.kind == MIR_RV_REF && !rhs.ref_place.deref) {
+        check_escape_place(cx, slots, rhs.ref_place);
+    }
+
+    // Whole-struct assignment: each pointer field moves into the matching destination field
+    HirType *lhs_ty = mir_place_type(body, lhs);
+    uint32_t dlo, dhi, slo, shi;
+    if (place_field_slots(t, lhs, lhs_ty, &dlo, &dhi)) {
+        if (rhs.kind == MIR_RV_USE && rhs.use.kind == MIR_OP_COPY &&
+            place_field_slots(t, rhs.use.place, rhs.use.type, &slo, &shi) &&
+            shi - slo == dhi - dlo) {
+            if (slo != dlo) {
+                for (uint32_t i = 0; i < dhi - dlo; i++) {
+                    SlotInfo v = slots[slo + i];
+                    slot_move_out(slots, slo + i, span);
+                    slots[dlo + i] = v;
+                }
+            }
+        } else {
+            if (rhs.kind == MIR_RV_USE) check_move_operand(cx, slots, rhs.use, span);
+            for (uint32_t i = dlo; i < dhi; i++) slots[i] = (SlotInfo){ .state = STATE_INIT };
+        }
+        if (!lhs.field) slots[lhs.local] = (SlotInfo){ .state = STATE_INIT };
+        return;
+    }
+
+    uint32_t dst = slot_of_place(t, lhs);
+    if (dst == NO_SLOT) {
+        // Storing through `*p` / `p->f` hands ownership to memory we do not track
+        if (rhs.kind == MIR_RV_USE) check_move_operand(cx, slots, rhs.use, span);
+        return;
+    }
+
+    SlotInfo fresh = { .state = STATE_INIT };
+    if (rhs.kind == MIR_RV_REF && !rhs.ref_place.deref) {
+        MirLocalId borrowed = rhs.ref_place.local;
+        if (!body->locals[borrowed].is_param) {
+            fresh.prov = PROV_LOCAL_STACK;
+            fresh.target_local = borrowed;
+        }
+    } else if (rhs.kind == MIR_RV_USE && rhs.use.kind == MIR_OP_COPY) {
+        uint32_t src = slot_of_place(t, rhs.use.place);
+        if (src != NO_SLOT) {
+            fresh = slots[src];
+            if (dst < t->n_locals && body->locals[dst].is_borrow) {
+                // Borrowed, not moved; a bad `src` was already reported by the read above
+                fresh.state = STATE_INIT;
+                if (fresh.prov == PROV_HEAP) fresh.prov = PROV_UNKNOWN;
+            } else if (src != dst) {
+                slot_move_out(slots, src, span);  // Ownership moved to `dst`!
+            }
+        }
+    } else if (rhs.kind == MIR_RV_CALL &&
+               (strcmp(rhs.call.func_name, "malloc") == 0 ||
+                strcmp(rhs.call.func_name, "calloc") == 0)) {
+        fresh.prov = PROV_HEAP;
+    }
+    slots[dst] = fresh;
+}
+
+static void check_terminator(const CheckCtx *cx, const SlotInfo *slots, const MirTerminator *term) {
+    if (term->kind == MIR_TERM_SWITCH_INT) {
+        check_operand_read(cx, slots, term->switch_int.cond, term->span);
+    } else if (term->kind == MIR_TERM_RETURN && term->has_return_val) {
+        MirOperand rv = term->return_val;
+        uint32_t s = rv.kind == MIR_OP_COPY ? slot_of_place(cx->t, rv.place) : NO_SLOT;
+        bool returns_local_ptr = s != NO_SLOT && slots[s].prov == PROV_LOCAL_STACK;
+        if (!returns_local_ptr) {
+            check_operand_read(cx, slots, rv, term->span);
+        } else {
+            // Reject returning a pointer to a local stack variable (`return &local;`)!
+            char msg[256];
+            snprintf(msg, sizeof(msg),
+                     "cannot return reference to local variable `%s` (dangling stack pointer)",
+                     cx->body->locals[slots[s].target_local].name);
+            diag_emit(cx->diag, DIAG_ERROR, term->span, msg,
+                      "returns a pointer to data owned by the current function");
         }
     }
 }
 
 static void mir_check_body(const MirBody *body, DiagEngine *diag) {
     uint32_t n_blocks = body->block_count;
-    uint32_t n_locals = body->local_count;
-    if (n_blocks == 0 || n_locals == 0) return;
+    if (n_blocks == 0 || body->local_count == 0) return;
 
-    SlotInfo (*in_state)[n_locals]  = calloc(n_blocks, sizeof(*in_state));
-    SlotInfo (*out_state)[n_locals] = calloc(n_blocks, sizeof(*out_state));
-    bool *reported = calloc(n_locals, sizeof(bool));
+    SlotTable table = slot_table_build(body);
+    uint32_t n_slots = table.n_slots;
 
-    // Entry block `bb0` starts with parameters and aggregate arrays/structs INIT, scalars UNINIT
-    for (uint32_t l = 0; l < n_locals; l++) {
-        HirType *ty = body->locals[l].type;
-        bool is_aggregate = ty && (ty->kind == HIR_TY_ARRAY || ty->kind == HIR_TY_STRUCT);
-        in_state[0][l].state = (body->locals[l].is_param || is_aggregate) ? STATE_INIT : STATE_UNINIT;
+    SlotInfo (*in_state)[n_slots]  = calloc(n_blocks, sizeof(*in_state));
+    SlotInfo (*out_state)[n_slots] = calloc(n_blocks, sizeof(*out_state));
+    CheckCtx cx = {
+        .body = body,
+        .t = &table,
+        .diag = diag,
+        .reported = calloc(n_slots, sizeof(bool)),
+        .emit_errors = false
+    };
+
+    // Entry block `bb0`: parameters, aggregates and struct fields start INIT, scalars UNINIT
+    for (uint32_t l = 0; l < n_slots; l++) {
+        bool init = true;
+        if (l < table.n_locals) {
+            HirType *ty = body->locals[l].type;
+            bool is_aggregate = ty && (ty->kind == HIR_TY_ARRAY || ty->kind == HIR_TY_STRUCT);
+            init = body->locals[l].is_param || is_aggregate;
+        }
+        in_state[0][l].state = init ? STATE_INIT : STATE_UNINIT;
     }
 
     // Iterate forward dataflow until fixed point across all loops & branches
@@ -1148,12 +1325,12 @@ static void mir_check_body(const MirBody *body, DiagEngine *diag) {
         changed = false;
 
         for (uint32_t b = 0; b < n_blocks; b++) {
-            SlotInfo cur[n_locals];
+            SlotInfo cur[n_slots];
             memcpy(cur, in_state[b], sizeof(cur));
 
             const MirBasicBlock *bb = &body->blocks[b];
             for (int s = 0; s < bb->stmt_count; s++) {
-                transfer_stmt(body, cur, &bb->stmts[s], diag, reported, false);
+                transfer_stmt(&cx, cur, &bb->stmts[s]);
             }
 
             if (memcmp(cur, out_state[b], sizeof(cur)) != 0) {
@@ -1173,34 +1350,34 @@ static void mir_check_body(const MirBody *body, DiagEngine *diag) {
 
             for (int k = 0; k < succ_count; k++) {
                 MirBlockId dst = succs[k];
-                bool dst_changed = false;
-                for (uint32_t l = 0; l < n_locals; l++) {
+                for (uint32_t l = 0; l < n_slots; l++) {
                     SlotInfo joined = join_slot(in_state[dst][l], out_state[b][l]);
                     if (memcmp(&joined, &in_state[dst][l], sizeof(SlotInfo)) != 0) {
                         in_state[dst][l] = joined;
-                        dst_changed = true;
+                        changed = true;
                     }
                 }
-                if (dst_changed) changed = true;
             }
         }
     }
 
     // Final diagnostic pass using converged fixed-point states
+    cx.emit_errors = true;
     for (uint32_t b = 0; b < n_blocks; b++) {
-        SlotInfo cur[n_locals];
+        SlotInfo cur[n_slots];
         memcpy(cur, in_state[b], sizeof(cur));
 
         const MirBasicBlock *bb = &body->blocks[b];
         for (int s = 0; s < bb->stmt_count; s++) {
-            transfer_stmt(body, cur, &bb->stmts[s], diag, reported, true);
+            transfer_stmt(&cx, cur, &bb->stmts[s]);
         }
-        check_terminator(body, cur, &bb->terminator, diag, reported);
+        check_terminator(&cx, cur, &bb->terminator);
     }
 
     free(in_state);
     free(out_state);
-    free(reported);
+    free(cx.reported);
+    slot_table_free(&table);
 }
 
 void mir_check_safety(const MirModule *mir, DiagEngine *diag) {
@@ -1210,7 +1387,7 @@ void mir_check_safety(const MirModule *mir, DiagEngine *diag) {
 }
 
 // ============================================================================
-// 4. MIR CFG PRETTY-PRINTER
+// 5. MIR CFG PRETTY-PRINTER
 // ============================================================================
 
 static void mir_print_place(const MirBody *body, MirPlace p) {
@@ -1318,22 +1495,30 @@ void mir_print(const MirModule *mir) {
 }
 
 // ============================================================================
-// 5. DROP ELABORATION (Rust-Style Automatic `free()` Insertion in MIR)
+// 6. DROP ELABORATION (Rust-Style Automatic `free()` Insertion in MIR)
 // ============================================================================
 
 typedef enum {
-    OWN_NONE = 0,     // Non-owning value (int, stack borrow, parameter)
+    OWN_BOTTOM = 0,   // Unreachable path (dataflow identity)
+    OWN_NONE,         // Non-owning value (int, stack borrow, parameter, never assigned)
     OWN_LIVE,         // Owns a live heap allocation from malloc()
     OWN_MOVED,        // Ownership transferred to another variable, callee, or return
     OWN_FREED,        // Explicitly freed via free()
+    OWN_ESCAPED,      // Its address was taken: code we cannot see may free it, so never drop
     OWN_MAYBE         // Live on some paths, moved/freed on others (needs drop flag!)
 } OwnershipState;
 
 static OwnershipState join_ownership(OwnershipState a, OwnershipState b) {
-    if (a == OWN_NONE) return b;
-    if (b == OWN_NONE) return a;
+    if (a == OWN_BOTTOM) return b;
+    if (b == OWN_BOTTOM) return a;
     if (a == b) return a;
-    return OWN_MAYBE;
+    if (a == OWN_ESCAPED || b == OWN_ESCAPED) return OWN_ESCAPED;
+    if (a == OWN_LIVE || b == OWN_LIVE || a == OWN_MAYBE || b == OWN_MAYBE) return OWN_MAYBE;
+    return OWN_NONE;  // Mixed non-owning states: nothing to drop either way
+}
+
+static bool own_is_owning(OwnershipState s) {
+    return s == OWN_LIVE || s == OWN_MAYBE;
 }
 
 static bool is_malloc_call(MirRvalue rhs) {
@@ -1346,73 +1531,142 @@ static bool is_free_call(MirRvalue rhs) {
     return rhs.kind == MIR_RV_CALL && strcmp(rhs.call.func_name, "free") == 0;
 }
 
-static void drop_transfer_stmt(uint32_t max_locals, OwnershipState *own, MirStmt stmt) {
-    if (stmt.kind != MIR_STMT_ASSIGN) return;
+// Ownership transfer function. With a builder, it also emits the drop-flag updates
+// that keep each flagged slot's runtime flag equal to "this slot owns a live allocation".
+typedef struct {
+    const MirBody *body;
+    const SlotTable *t;
+    MirBuilder *b;           // NULL: update states only
+    const MirLocalId *flags; // Drop flag local per slot (UINT32_MAX = none)
+    HirType *int_ty;
+    Span span;
+} DropCtx;
 
-    MirPlace lhs = stmt.assign.lhs;
-    MirRvalue rhs = stmt.assign.rhs;
-
-    // 1. Manual `free(ptr)` marks ptr as OWN_FREED
-    if (is_free_call(rhs) && rhs.call.arg_count >= 1 && rhs.call.args[0].kind == MIR_OP_COPY) {
-        MirLocalId arg = rhs.call.args[0].place.local;
-        if (arg < max_locals && (own[arg] == OWN_LIVE || own[arg] == OWN_MAYBE)) {
-            own[arg] = OWN_FREED;
+static void emit_flag_assign(DropCtx *dc, uint32_t s, MirOperand value) {
+    if (!dc->b || dc->flags[s] == UINT32_MAX) return;
+    mir_push_stmt(dc->b, (MirStmt){
+        .kind = MIR_STMT_ASSIGN,
+        .span = dc->span,
+        .assign = {
+            .lhs = { .local = dc->flags[s] },
+            .rhs = { .kind = MIR_RV_USE, .use = value }
         }
+    });
+}
+
+static void own_set(DropCtx *dc, OwnershipState *own, uint32_t s, OwnershipState v) {
+    own[s] = v;
+    emit_flag_assign(dc, s, (MirOperand){
+        .kind = MIR_OP_CONST_INT, .type = dc->int_ty, .int_val = v == OWN_LIVE
+    });
+}
+
+// `dst = src`: dst takes over whatever src owned
+static void own_transfer(DropCtx *dc, OwnershipState *own, uint32_t dst, uint32_t src) {
+    if (src == dst) return;
+    if (!own_is_owning(own[src])) {
+        own_set(dc, own, dst, OWN_NONE);
+        return;
     }
-
-    // 2. Passing an owned heap pointer to another function moves ownership
-    if (rhs.kind == MIR_RV_CALL && !is_free_call(rhs)) {
-        for (int i = 0; i < call_owning_arg_count(rhs); i++) {
-            if (rhs.call.args[i].kind == MIR_OP_COPY &&
-                !rhs.call.args[i].place.deref && !rhs.call.args[i].place.field) {
-                MirLocalId arg = rhs.call.args[i].place.local;
-                if (arg < max_locals && (own[arg] == OWN_LIVE || own[arg] == OWN_MAYBE)) {
-                    own[arg] = OWN_MOVED;
-                }
-            }
-        }
+    own[dst] = own[src];
+    if (own[src] == OWN_MAYBE && dc->flags[src] != UINT32_MAX) {
+        emit_flag_assign(dc, dst, (MirOperand){
+            .kind = MIR_OP_COPY, .type = dc->int_ty, .place = { .local = dc->flags[src] }
+        });
+    } else {
+        emit_flag_assign(dc, dst, (MirOperand){
+            .kind = MIR_OP_CONST_INT, .type = dc->int_ty, .int_val = own[src] == OWN_LIVE
+        });
     }
+    own_set(dc, own, src, OWN_MOVED);
+}
 
-    // 3. Storing an owned pointer through `*p` or into a field moves ownership out
-    if ((lhs.deref || lhs.field) && rhs.kind == MIR_RV_USE && rhs.use.kind == MIR_OP_COPY &&
-        !rhs.use.place.deref && !rhs.use.place.field) {
-        MirLocalId src = rhs.use.place.local;
-        if (src < max_locals && (own[src] == OWN_LIVE || own[src] == OWN_MAYBE)) {
-            own[src] = OWN_MOVED;
-        }
-    }
+static void own_move_out(DropCtx *dc, OwnershipState *own, uint32_t s) {
+    if (s != NO_SLOT && own_is_owning(own[s])) own_set(dc, own, s, OWN_MOVED);
+}
 
-    // 4. Direct assignment to a local variable (`dst = ...`)
-    if (!lhs.deref && !lhs.field && lhs.local < max_locals) {
-        MirLocalId dst = lhs.local;
-        if (is_malloc_call(rhs)) {
-            own[dst] = OWN_LIVE;
-        } else if (rhs.kind == MIR_RV_USE && rhs.use.kind == MIR_OP_COPY &&
-                   !rhs.use.place.deref && !rhs.use.place.field) {
-            MirLocalId src = rhs.use.place.local;
-            if (src < max_locals && (own[src] == OWN_LIVE || own[src] == OWN_MAYBE)) {
-                own[dst] = own[src];
-                own[src] = OWN_MOVED;
-            } else {
-                own[dst] = OWN_NONE;
-            }
-        } else {
-            own[dst] = OWN_NONE;
-        }
+static void own_move_operand(DropCtx *dc, OwnershipState *own, MirOperand op) {
+    if (op.kind != MIR_OP_COPY) return;
+    own_move_out(dc, own, slot_of_place(dc->t, op.place));
+    uint32_t lo, hi;
+    if (place_field_slots(dc->t, op.place, op.type, &lo, &hi)) {
+        for (uint32_t f = lo; f < hi; f++) own_move_out(dc, own, f);
     }
 }
 
-static MirStmt make_free_call_stmt(MirBuilder *b, MirLocalId target_local, Span span) {
+static void drop_transfer_stmt(DropCtx *dc, OwnershipState *own, MirStmt stmt) {
+    if (stmt.kind != MIR_STMT_ASSIGN) return;
+
+    const SlotTable *t = dc->t;
+    MirPlace lhs = stmt.assign.lhs;
+    MirRvalue rhs = stmt.assign.rhs;
+    dc->span = stmt.span;
+
+    // 1. Manual `free(ptr)` marks ptr as OWN_FREED
+    if (is_free_call(rhs) && rhs.call.arg_count >= 1 && rhs.call.args[0].kind == MIR_OP_COPY) {
+        uint32_t s = slot_of_place(t, rhs.call.args[0].place);
+        if (s != NO_SLOT && own_is_owning(own[s])) own_set(dc, own, s, OWN_FREED);
+    }
+
+    // 2. Passing an owned heap pointer (or a struct holding some) to a function moves it
+    if (rhs.kind == MIR_RV_CALL && !is_free_call(rhs)) {
+        for (int i = 0; i < call_owning_arg_count(rhs); i++) {
+            own_move_operand(dc, own, rhs.call.args[i]);
+        }
+    }
+
+    // 3. `&x` escapes every pointer stored in `x`
+    if (rhs.kind == MIR_RV_REF && !rhs.ref_place.deref) {
+        uint32_t s = slot_of_place(t, rhs.ref_place);
+        if (s != NO_SLOT) own_set(dc, own, s, OWN_ESCAPED);
+        uint32_t lo, hi;
+        if (place_field_slots(t, rhs.ref_place, mir_place_type(dc->body, rhs.ref_place), &lo, &hi)) {
+            for (uint32_t f = lo; f < hi; f++) own_set(dc, own, f, OWN_ESCAPED);
+        }
+    }
+
+    // 4. Whole-struct assignment moves each pointer field into the matching destination field
+    uint32_t dlo, dhi, slo, shi;
+    if (place_field_slots(t, lhs, mir_place_type(dc->body, lhs), &dlo, &dhi)) {
+        if (rhs.kind == MIR_RV_USE && rhs.use.kind == MIR_OP_COPY &&
+            place_field_slots(t, rhs.use.place, rhs.use.type, &slo, &shi) &&
+            shi - slo == dhi - dlo) {
+            if (slo != dlo) {
+                for (uint32_t i = 0; i < dhi - dlo; i++) own_transfer(dc, own, dlo + i, slo + i);
+            }
+        } else {
+            if (rhs.kind == MIR_RV_USE) own_move_operand(dc, own, rhs.use);
+            for (uint32_t i = dlo; i < dhi; i++) own_set(dc, own, i, OWN_NONE);
+        }
+        return;
+    }
+
+    // 5. Assignment to a pointer local or pointer field (`dst = ...`)
+    uint32_t dst = slot_of_place(t, lhs);
+    if (dst == NO_SLOT) {
+        // Storing through `*p` / `p->f` hands ownership to memory we do not track
+        if (rhs.kind == MIR_RV_USE) own_move_operand(dc, own, rhs.use);
+        return;
+    }
+    if (is_malloc_call(rhs)) {
+        own_set(dc, own, dst, OWN_LIVE);
+    } else if (rhs.kind == MIR_RV_USE && rhs.use.kind == MIR_OP_COPY &&
+               slot_of_place(t, rhs.use.place) != NO_SLOT &&
+               !(dst < t->n_locals && dc->body->locals[dst].is_borrow)) {
+        own_transfer(dc, own, dst, slot_of_place(t, rhs.use.place));
+    } else {
+        own_set(dc, own, dst, OWN_NONE);
+    }
+}
+
+// `free(place)` as a MIR statement
+static MirStmt make_free_call_stmt(MirBuilder *b, MirPlace target, HirType *target_ty, Span span) {
     HirType *void_ty = ARENA_NEW(b->arena, HirType);
     void_ty->kind = HIR_TY_VOID;
 
     MirLocalId tmp = mir_new_temp(b, void_ty, span);
     MirOperand *args = ARENA_ARRAY(b->arena, MirOperand, 1);
-    args[0] = (MirOperand){
-        .kind = MIR_OP_COPY,
-        .type = b->body->locals[target_local].type,
-        .place = { .local = target_local, .deref = false, .field = NULL }
-    };
+    args[0] = (MirOperand){ .kind = MIR_OP_COPY, .type = target_ty, .place = target };
 
     return (MirStmt){
         .kind = MIR_STMT_ASSIGN,
@@ -1424,32 +1678,84 @@ static MirStmt make_free_call_stmt(MirBuilder *b, MirLocalId target_local, Span 
                 .call = {
                     .func_name = intern_cstr(b->interner, "free"),
                     .args = args,
-                    .arg_count = 1
+                    .arg_count = 1,
+                    .fixed_arg_count = 1
                 }
             }
         }
     };
 }
 
+// Drop slot `s` at scope exit: `free()` if it owns, `if (flag) free()` if it may own
+static void emit_slot_drop(MirBuilder *b, const SlotTable *t, const MirLocalId *flags,
+                           const OwnershipState *own, MirLocalId owner, uint32_t s,
+                           HirType *int_ty, Span span) {
+    if (own[s] != OWN_LIVE && !(own[s] == OWN_MAYBE && flags[s] != UINT32_MAX)) return;
+    MirPlace place = { .local = owner };
+    HirType *ty = b->body->locals[owner].type;
+    if (s >= t->n_locals) {
+        HirField *field = ARENA_NEW(b->arena, HirField);
+        *field = t->field[s];
+        place.field = field;
+        ty = field->type;
+    }
+
+    if (own[s] == OWN_LIVE) {
+        mir_push_stmt(b, make_free_call_stmt(b, place, ty, span));
+    } else if (own[s] == OWN_MAYBE && flags[s] != UINT32_MAX) {
+        MirBlockId drop_bb = mir_new_block(b);
+        MirBlockId cont_bb = mir_new_block(b);
+        mir_terminate(b, (MirTerminator){
+            .kind = MIR_TERM_SWITCH_INT,
+            .span = span,
+            .switch_int = {
+                .cond = { .kind = MIR_OP_COPY, .type = int_ty, .place = { .local = flags[s] } },
+                .then_bb = drop_bb,
+                .else_bb = cont_bb
+            }
+        });
+        b->current_bb = drop_bb;
+        mir_push_stmt(b, make_free_call_stmt(b, place, ty, span));
+        mir_terminate(b, (MirTerminator){ .kind = MIR_TERM_GOTO, .span = span, .goto_target = cont_bb });
+        b->current_bb = cont_bb;
+    }
+}
+
 static void elaborate_drops_body(MirBody *body, Arena *arena, StringInterner *interner) {
     uint32_t orig_blocks = body->block_count;
-    uint32_t n_locals = body->local_count;
-    if (orig_blocks == 0 || n_locals == 0) return;
+    if (orig_blocks == 0 || body->local_count == 0) return;
 
-    OwnershipState (*in_own)[n_locals]  = calloc(orig_blocks, sizeof(*in_own));
-    OwnershipState (*out_own)[n_locals] = calloc(orig_blocks, sizeof(*out_own));
+    SlotTable table = slot_table_build(body);
+    const SlotTable *t = &table;
+    uint32_t n_slots = table.n_slots;
+
+    OwnershipState (*in_own)[n_slots]  = calloc(orig_blocks, sizeof(*in_own));
+    OwnershipState (*out_own)[n_slots] = calloc(orig_blocks, sizeof(*out_own));
+    MirLocalId *drop_flags = malloc(sizeof(MirLocalId) * n_slots);
+    for (uint32_t s = 0; s < n_slots; s++) {
+        drop_flags[s] = UINT32_MAX;
+        in_own[0][s] = OWN_NONE;
+    }
+
+    HirType *int_ty = ARENA_NEW(arena, HirType);
+    int_ty->kind = HIR_TY_INT;
+    int_ty->size = 4;
+    int_ty->align = 4;
+
+    DropCtx dc = { .body = body, .t = t, .b = NULL, .flags = drop_flags, .int_ty = int_ty };
 
     // Step 1: Forward dataflow to compute ownership state at every basic block
     bool changed = true;
     while (changed) {
         changed = false;
         for (uint32_t b = 0; b < orig_blocks; b++) {
-            OwnershipState cur[n_locals];
+            if (in_own[b][0] == OWN_BOTTOM) continue;  // Not (yet) reachable
+            OwnershipState cur[n_slots];
             memcpy(cur, in_own[b], sizeof(cur));
 
             const MirBasicBlock *bb = &body->blocks[b];
             for (int s = 0; s < bb->stmt_count; s++) {
-                drop_transfer_stmt(n_locals, cur, bb->stmts[s]);
+                drop_transfer_stmt(&dc, cur, bb->stmts[s]);
             }
 
             if (memcmp(cur, out_own[b], sizeof(cur)) != 0) {
@@ -1468,20 +1774,16 @@ static void elaborate_drops_body(MirBody *body, Arena *arena, StringInterner *in
 
             for (int k = 0; k < sc; k++) {
                 MirBlockId dst = succs[k];
-                for (uint32_t l = 0; l < n_locals; l++) {
-                    OwnershipState joined = join_ownership(in_own[dst][l], out_own[b][l]);
-                    if (joined != in_own[dst][l]) {
-                        in_own[dst][l] = joined;
+                for (uint32_t s = 0; s < n_slots; s++) {
+                    OwnershipState joined = join_ownership(in_own[dst][s], out_own[b][s]);
+                    if (joined != in_own[dst][s]) {
+                        in_own[dst][s] = joined;
                         changed = true;
                     }
                 }
             }
         }
     }
-
-    // Step 2: Allocate boolean drop flags for any local that reaches OWN_MAYBE at StorageDead
-    MirLocalId *drop_flags = malloc(sizeof(MirLocalId) * n_locals);
-    for (uint32_t l = 0; l < n_locals; l++) drop_flags[l] = UINT32_MAX;
 
     MirBuilder builder = {
         .arena = arena,
@@ -1490,29 +1792,30 @@ static void elaborate_drops_body(MirBody *body, Arena *arena, StringInterner *in
         .current_bb = 0
     };
 
-    HirType *int_ty = ARENA_NEW(arena, HirType);
-    int_ty->kind = HIR_TY_INT;
-    int_ty->size = 4;
-    int_ty->align = 4;
-
+    // Step 2: Allocate a drop flag for every slot that may own an allocation at its StorageDead
     for (uint32_t b = 0; b < orig_blocks; b++) {
-        OwnershipState cur[n_locals];
+        if (in_own[b][0] == OWN_BOTTOM) continue;
+        OwnershipState cur[n_slots];
         memcpy(cur, in_own[b], sizeof(cur));
         const MirBasicBlock *bb = &body->blocks[b];
         for (int s = 0; s < bb->stmt_count; s++) {
             MirStmt st = bb->stmts[s];
-            if (st.kind == MIR_STMT_STORAGE_DEAD && cur[st.dead_local] == OWN_MAYBE) {
-                if (drop_flags[st.dead_local] == UINT32_MAX) {
-                    drop_flags[st.dead_local] = mir_new_temp(&builder, int_ty, st.span);
+            if (st.kind == MIR_STMT_STORAGE_DEAD && st.dead_local < t->n_locals) {
+                MirLocalId dead = st.dead_local;
+                for (uint32_t i = 0; i <= t->count[dead]; i++) {
+                    uint32_t slot = i == 0 ? dead : t->first[dead] + i - 1;
+                    if (cur[slot] == OWN_MAYBE && drop_flags[slot] == UINT32_MAX) {
+                        drop_flags[slot] = mir_new_temp(&builder, int_ty, st.span);
+                    }
                 }
             }
-            drop_transfer_stmt(n_locals, cur, st);
+            drop_transfer_stmt(&dc, cur, st);
         }
     }
 
-    // Step 3: Rewrite statements in each original block to maintain drop flags & inject free()
+    // Step 3: Rewrite each original block to maintain drop flags & inject free()
     for (uint32_t b = 0; b < orig_blocks; b++) {
-        OwnershipState cur[n_locals];
+        OwnershipState cur[n_slots];
         memcpy(cur, in_own[b], sizeof(cur));
 
         MirBasicBlock *bb = &body->blocks[b];
@@ -1527,156 +1830,39 @@ static void elaborate_drops_body(MirBody *body, Arena *arena, StringInterner *in
         bb->terminator.kind = MIR_TERM_NONE;
         builder.current_bb = b;
 
-
-        // Reset block statements so we can rebuild them cleanly
-        bb->stmt_count = 0;
-        bb->terminator.kind = MIR_TERM_NONE;
-        builder.current_bb = b;
-
         // Initialize drop flags to 0 in entry block bb0
         if (b == 0) {
-            for (uint32_t l = 0; l < n_locals; l++) {
-                if (drop_flags[l] != UINT32_MAX) {
-                    mir_push_stmt(&builder, (MirStmt){
-                        .kind = MIR_STMT_ASSIGN,
-                        .span = body->span,
-                        .assign = {
-                            .lhs = { .local = drop_flags[l] },
-                            .rhs = {
-                                .kind = MIR_RV_USE,
-                                .use = { .kind = MIR_OP_CONST_INT, .type = int_ty, .int_val = 0 }
-                            }
-                        }
+            for (uint32_t s = 0; s < n_slots; s++) {
+                if (drop_flags[s] != UINT32_MAX) {
+                    dc.b = &builder;
+                    dc.span = body->span;
+                    emit_flag_assign(&dc, s, (MirOperand){
+                        .kind = MIR_OP_CONST_INT, .type = int_ty, .int_val = 0
                     });
                 }
             }
+            dc.b = NULL;
         }
 
+        bool reachable = in_own[b][0] != OWN_BOTTOM;
         for (int s = 0; s < old_count; s++) {
             MirStmt st = old_stmts[s];
 
             if (st.kind == MIR_STMT_ASSIGN) {
-                MirPlace lhs = st.assign.lhs;
-                MirRvalue rhs = st.assign.rhs;
-
-                // Update drop flags when a tracked local is allocated, moved, or manually freed
-                if (is_free_call(rhs) && rhs.call.arg_count >= 1 && rhs.call.args[0].kind == MIR_OP_COPY) {
-                    MirLocalId arg = rhs.call.args[0].place.local;
-                    if (arg < n_locals && drop_flags[arg] != UINT32_MAX) {
-                        mir_push_stmt(&builder, (MirStmt){
-                            .kind = MIR_STMT_ASSIGN,
-                            .span = st.span,
-                            .assign = {
-                                .lhs = { .local = drop_flags[arg] },
-                                .rhs = { .kind = MIR_RV_USE, .use = { .kind = MIR_OP_CONST_INT, .type = int_ty, .int_val = 0 } }
-                            }
-                        });
-                    }
+                if (reachable) {
+                    dc.b = &builder;  // Emits the flag updates for this statement first
+                    drop_transfer_stmt(&dc, cur, st);
+                    dc.b = NULL;
                 }
-                if (rhs.kind == MIR_RV_CALL && !is_free_call(rhs)) {
-                    for (int i = 0; i < call_owning_arg_count(rhs); i++) {
-                        if (rhs.call.args[i].kind == MIR_OP_COPY &&
-                            !rhs.call.args[i].place.deref && !rhs.call.args[i].place.field) {
-                            MirLocalId arg = rhs.call.args[i].place.local;
-                            if (arg < n_locals && drop_flags[arg] != UINT32_MAX) {
-                                mir_push_stmt(&builder, (MirStmt){
-                                    .kind = MIR_STMT_ASSIGN,
-                                    .span = st.span,
-                                    .assign = {
-                                        .lhs = { .local = drop_flags[arg] },
-                                        .rhs = { .kind = MIR_RV_USE, .use = { .kind = MIR_OP_CONST_INT, .type = int_ty, .int_val = 0 } }
-                                    }
-                                });
-                            }
-                        }
-                    }
-                }
-                if ((lhs.deref || lhs.field) && rhs.kind == MIR_RV_USE &&
-                    rhs.use.kind == MIR_OP_COPY && !rhs.use.place.deref && !rhs.use.place.field) {
-                    MirLocalId src = rhs.use.place.local;
-                    if (src < n_locals && drop_flags[src] != UINT32_MAX) {
-                        mir_push_stmt(&builder, (MirStmt){
-                            .kind = MIR_STMT_ASSIGN,
-                            .span = st.span,
-                            .assign = {
-                                .lhs = { .local = drop_flags[src] },
-                                .rhs = { .kind = MIR_RV_USE, .use = { .kind = MIR_OP_CONST_INT, .type = int_ty, .int_val = 0 } }
-                            }
-                        });
-                    }
-                }
-                if (!lhs.deref && !lhs.field && lhs.local < n_locals) {
-                    if (is_malloc_call(rhs) && drop_flags[lhs.local] != UINT32_MAX) {
-                        mir_push_stmt(&builder, (MirStmt){
-                            .kind = MIR_STMT_ASSIGN,
-                            .span = st.span,
-                            .assign = {
-                                .lhs = { .local = drop_flags[lhs.local] },
-                                .rhs = { .kind = MIR_RV_USE, .use = { .kind = MIR_OP_CONST_INT, .type = int_ty, .int_val = 1 } }
-                            }
-                        });
-                    } else if (rhs.kind == MIR_RV_USE && rhs.use.kind == MIR_OP_COPY &&
-                               !rhs.use.place.deref && !rhs.use.place.field) {
-                        MirLocalId src = rhs.use.place.local;
-                        if (src < n_locals && drop_flags[src] != UINT32_MAX) {
-                            mir_push_stmt(&builder, (MirStmt){
-                                .kind = MIR_STMT_ASSIGN,
-                                .span = st.span,
-                                .assign = {
-                                    .lhs = { .local = drop_flags[src] },
-                                    .rhs = { .kind = MIR_RV_USE, .use = { .kind = MIR_OP_CONST_INT, .type = int_ty, .int_val = 0 } }
-                                }
-                            });
-                        }
-                        if (drop_flags[lhs.local] != UINT32_MAX &&
-                            (cur[src] == OWN_LIVE || cur[src] == OWN_MAYBE)) {
-                            mir_push_stmt(&builder, (MirStmt){
-                                .kind = MIR_STMT_ASSIGN,
-                                .span = st.span,
-                                .assign = {
-                                    .lhs = { .local = drop_flags[lhs.local] },
-                                    .rhs = { .kind = MIR_RV_USE, .use = { .kind = MIR_OP_CONST_INT, .type = int_ty, .int_val = 1 } }
-                                }
-                            });
-                        }
-                    }
-                }
-
                 mir_push_stmt(&builder, st);
-                drop_transfer_stmt(n_locals, cur, st);
             } else if (st.kind == MIR_STMT_STORAGE_DEAD) {
                 MirLocalId dead = st.dead_local;
-                if (dead < n_locals && cur[dead] == OWN_LIVE) {
-                    // Unconditional Rust-style Drop: insert `free(dead)` right before StorageDead!
-                    mir_push_stmt(&builder, make_free_call_stmt(&builder, dead, st.span));
-                } else if (dead < n_locals && cur[dead] == OWN_MAYBE && drop_flags[dead] != UINT32_MAX) {
-                    // Conditional Drop via drop flag: split block into `if (_drop_flag) free(dead);`
-                    MirBlockId drop_bb = mir_new_block(&builder);
-                    MirBlockId cont_bb = mir_new_block(&builder);
-
-                    mir_terminate(&builder, (MirTerminator){
-                        .kind = MIR_TERM_SWITCH_INT,
-                        .span = st.span,
-                        .switch_int = {
-                            .cond = {
-                                .kind = MIR_OP_COPY,
-                                .type = int_ty,
-                                .place = { .local = drop_flags[dead] }
-                            },
-                            .then_bb = drop_bb,
-                            .else_bb = cont_bb
-                        }
-                    });
-
-                    builder.current_bb = drop_bb;
-                    mir_push_stmt(&builder, make_free_call_stmt(&builder, dead, st.span));
-                    mir_terminate(&builder, (MirTerminator){
-                        .kind = MIR_TERM_GOTO,
-                        .span = st.span,
-                        .goto_target = cont_bb
-                    });
-
-                    builder.current_bb = cont_bb;
+                if (reachable && dead < t->n_locals) {
+                    // Rust-style Drop: the pointer fields, then the local itself
+                    for (uint32_t i = 0; i < t->count[dead]; i++) {
+                        emit_slot_drop(&builder, t, drop_flags, cur, dead, t->first[dead] + i, int_ty, st.span);
+                    }
+                    emit_slot_drop(&builder, t, drop_flags, cur, dead, dead, int_ty, st.span);
                 }
                 mir_push_stmt(&builder, st);
             }
@@ -1688,6 +1874,7 @@ static void elaborate_drops_body(MirBody *body, Arena *arena, StringInterner *in
     free(in_own);
     free(out_own);
     free(drop_flags);
+    slot_table_free(&table);
 }
 
 void mir_elaborate_drops(MirModule *mir, Arena *mir_arena, StringInterner *interner) {

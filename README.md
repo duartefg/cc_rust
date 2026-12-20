@@ -17,6 +17,8 @@ A Rust-inspired C compiler written in pure C11, featuring a multi-stage IR pipel
   - Use-after-free & double-free
   - Use-after-move (`note: value moved here`); a heap pointer passed through `...` (e.g. to `printf`) is borrowed, not moved
   - Automatic `free()` insertion & conditional drop flags at scope exit
+  - Per-field ownership: a heap pointer stored in a struct field (`s.buf`, or nested `o.in.buf`) is tracked like a local, so it is auto-freed when the struct goes out of scope, and use-after-free, double-free and use-after-move are caught on the field. Copying a struct (`b = a`), passing it by value, or returning it moves its owned fields; using the source afterwards is an error.
+  - Address escape: once `&x` is taken, code the checker cannot see may free the pointers in `x`, so they are no longer auto-freed (this prevents a double free with cleanup functions like `release(&s)`)
 - **x86_64 Code Generator (`codegen.c`):** Emits System V AMD64 assembly (`.s`) and links native Linux binaries via `gcc`. Keeps `%rsp` 16-byte aligned at every call, passes the 7th and later arguments on the stack, and copies structs across their full size. `float`/`double` arithmetic uses SSE instructions, with NaN-correct comparisons and truncating conversions, and floating arguments and return values travel in `%xmm` registers per the ABI. Variadic functions save the argument registers to a register save area, and `va_list` uses the System V layout, so it can be passed straight to libc's `vprintf` family.
 
 ## Build & Usage
