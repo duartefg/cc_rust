@@ -73,7 +73,11 @@ typedef enum {
     HIR_EXPR_ASSIGN,      // target = value
     HIR_EXPR_CALL,        // fn(args...)
     HIR_EXPR_FIELD,       // base.field (after lowering ptr->field to (*ptr).field)
-    HIR_EXPR_CAST         // Implicit numeric conversion of `unary.operand` to `type`
+    HIR_EXPR_CAST,        // Implicit numeric conversion of `unary.operand` to `type`
+    HIR_EXPR_VA_START,    // va_start(unary.operand): initialize a `va_list`
+    HIR_EXPR_VA_ARG,      // va_arg(unary.operand, type): fetch the next variadic argument
+    HIR_EXPR_VA_END,      // va_end(unary.operand): no-op on x86_64
+    HIR_EXPR_VA_COPY      // va_copy(binary.lhs, binary.rhs)
 } HirExprKind;
 
 typedef struct HirExpr {
@@ -111,6 +115,8 @@ typedef struct HirExpr {
             InternedStr func_name;
             struct HirExpr **args;
             int arg_count;
+            int fixed_arg_count;   // Args past this index were passed through `...`
+            bool has_varargs;
         } call;
 
         struct {
@@ -195,6 +201,7 @@ typedef struct {
     HirType *return_type;
     HirParam *params;
     int param_count;
+    bool is_variadic;     // Declared with a trailing `...`
     uint32_t local_count; // Total locals + params in function (for MIR slots)
     HirStmt *body;
     Span span;

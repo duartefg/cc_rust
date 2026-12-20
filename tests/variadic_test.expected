@@ -1,0 +1,11 @@
+printf: 42 A 1.5 str ff
+many: 1 2 3 4 5 6 7 8
+doubles: 0.5 1.5 2.5 3.5 4.5 5.5 6.5 7.5 8.5 9.5
+sum_ints: 0 6 55
+avg: 1.5 11
+[i 7][s seven][d 7.25][i -3]
+[d 1.00][d 2.00][d 3.00][d 4.00][d 5.00][d 6.00][d 7.00][d 8.00][d 9.00][s after the save area]
+log: 2 + 3 = 5 (ok)
+max_minus_min: 11
+snprintf: 00042|3.142
+heap: 9 1

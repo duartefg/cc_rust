@@ -44,6 +44,7 @@ typedef struct {
     HirType *ty_int;
     HirType *ty_float;
     HirType *ty_double;
+    HirStructDef *va_tag;    // Built-in `struct __va_list_tag` (System V AMD64 layout)
 
     // Registered structs
     HirStructDef **structs;
@@ -150,6 +151,14 @@ static HirExpr *coerce_numeric(TypeChecker *tc, HirExpr *e, HirType *target) {
     cast->type = target;
     cast->unary.operand = e;
     return cast;
+}
+
+// `va_list` is `struct __va_list_tag[1]`; as a parameter it is adjusted to a pointer
+static bool is_va_list_type(const TypeChecker *tc, const HirType *t) {
+    if (!t) return false;
+    const HirType *elem = t->kind == HIR_TY_ARRAY ? t->array.elem
+                        : t->kind == HIR_TY_POINTER ? t->pointee : NULL;
+    return elem && elem->kind == HIR_TY_STRUCT && elem->struct_def == tc->va_tag;
 }
 
 // Operators defined only on integer operands: `%`, bitwise `& | ^`, and shifts
@@ -362,6 +371,80 @@ static bool is_assignable(const HirType *target, const AstExpr *rhs_ast, const H
 // ============================================================================
 // 4. EXPRESSION TYPE CHECKING & LOWERING
 // ============================================================================
+
+static HirExpr *check_expr(TypeChecker *tc, const AstExpr *expr);
+
+// Checks `va_start(ap, last)`, `va_end(ap)` and `va_copy(dst, src)`
+static HirExpr *check_va_builtin(TypeChecker *tc, const AstExpr *expr, HirExpr *out) {
+    InternedStr name = expr->call.callee->ident;
+    bool is_start = strcmp(name, "va_start") == 0;
+    bool is_copy = strcmp(name, "va_copy") == 0;
+    int want = (is_start || is_copy) ? 2 : 1;
+    out->type = tc->ty_void;
+
+    if (expr->call.arg_count != want) {
+        char msg[160];
+        snprintf(msg, sizeof(msg), "`%s` takes %d argument(s) but %d were supplied",
+                 name, want, expr->call.arg_count);
+        diag_emit(tc->diag, DIAG_ERROR, expr->span, msg, "wrong number of arguments");
+        out->type = tc->ty_error;
+        return out;
+    }
+
+    HirExpr *ap = check_expr(tc, expr->call.args[0]);
+    if (ap->type->kind == HIR_TY_ERROR) { out->type = tc->ty_error; return out; }
+    if (!is_va_list_type(tc, ap->type)) {
+        char msg[160];
+        snprintf(msg, sizeof(msg), "first argument of `%s` must be a `va_list`", name);
+        diag_emit(tc->diag, DIAG_ERROR, expr->call.args[0]->span, msg, "expected `va_list`");
+        out->type = tc->ty_error;
+        return out;
+    }
+
+    if (is_start) {
+        HirFunction *fn = tc->current_func;
+        if (!fn->is_variadic) {
+            diag_emit(tc->diag, DIAG_ERROR, expr->span,
+                      "`va_start` used in a function with fixed arguments",
+                      "function is not declared with `...`");
+            out->type = tc->ty_error;
+            return out;
+        }
+        const AstExpr *last = expr->call.args[1];
+        if (last->kind != EXPR_IDENT || fn->param_count == 0 ||
+            last->ident != fn->params[fn->param_count - 1].name) {
+            char msg[192];
+            snprintf(msg, sizeof(msg),
+                     "second argument of `va_start` must be the last named parameter `%s`",
+                     fn->param_count > 0 ? fn->params[fn->param_count - 1].name : "?");
+            diag_emit(tc->diag, DIAG_ERROR, last->span, msg, "not the last named parameter");
+            out->type = tc->ty_error;
+            return out;
+        }
+        out->kind = HIR_EXPR_VA_START;
+        out->unary.operand = ap;
+        return out;
+    }
+
+    if (is_copy) {
+        HirExpr *src = check_expr(tc, expr->call.args[1]);
+        if (src->type->kind == HIR_TY_ERROR) { out->type = tc->ty_error; return out; }
+        if (!is_va_list_type(tc, src->type)) {
+            diag_emit(tc->diag, DIAG_ERROR, expr->call.args[1]->span,
+                      "second argument of `va_copy` must be a `va_list`", "expected `va_list`");
+            out->type = tc->ty_error;
+            return out;
+        }
+        out->kind = HIR_EXPR_VA_COPY;
+        out->binary.lhs = ap;
+        out->binary.rhs = src;
+        return out;
+    }
+
+    out->kind = HIR_EXPR_VA_END;
+    out->unary.operand = ap;
+    return out;
+}
 
 static HirExpr *check_expr(TypeChecker *tc, const AstExpr *expr) {
     HirExpr *out = ARENA_NEW(tc->arena, HirExpr);
@@ -721,6 +804,11 @@ static HirExpr *check_expr(TypeChecker *tc, const AstExpr *expr) {
 
             InternedStr fn_name = expr->call.callee->ident;
             Symbol *sym = lookup_symbol(tc, fn_name);
+
+            if (!sym && (strcmp(fn_name, "va_start") == 0 || strcmp(fn_name, "va_end") == 0 ||
+                         strcmp(fn_name, "va_copy") == 0)) {
+                return check_va_builtin(tc, expr, out);
+            }
             if (!sym || sym->kind != SYM_FUNC) {
                 char msg[128];
                 snprintf(msg, sizeof(msg), "cannot find function `%s` in this scope", fn_name);
@@ -729,11 +817,12 @@ static HirExpr *check_expr(TypeChecker *tc, const AstExpr *expr) {
             }
 
             HirFunction *fn = sym->func_def;
-            if (expr->call.arg_count != fn->param_count) {
+            if (expr->call.arg_count != fn->param_count &&
+                !(fn->is_variadic && expr->call.arg_count > fn->param_count)) {
                 char msg[160];
                 snprintf(msg, sizeof(msg),
-                         "this function takes %d argument(s) but %d argument(s) were supplied",
-                         fn->param_count, expr->call.arg_count);
+                         "this function takes %s%d argument(s) but %d argument(s) were supplied",
+                         fn->is_variadic ? "at least " : "", fn->param_count, expr->call.arg_count);
                 diag_emit(tc->diag, DIAG_ERROR, expr->span, msg, "wrong number of arguments");
                 return out;
             }
@@ -743,6 +832,23 @@ static HirExpr *check_expr(TypeChecker *tc, const AstExpr *expr) {
                 args = ARENA_ARRAY(tc->arena, HirExpr *, (size_t)expr->call.arg_count);
                 for (int i = 0; i < expr->call.arg_count; i++) {
                     args[i] = check_expr(tc, expr->call.args[i]);
+                    if (i >= fn->param_count) {
+                        // Default argument promotions for `...`: float -> double, char -> int
+                        HirType *aty = args[i]->type;
+                        if (aty->kind == HIR_TY_STRUCT || aty->kind == HIR_TY_VOID) {
+                            char tbuf[128], msg[256];
+                            format_type_name(aty, tbuf, sizeof(tbuf));
+                            snprintf(msg, sizeof(msg),
+                                     "cannot pass a value of type `%s` through `...`", tbuf);
+                            diag_emit(tc->diag, DIAG_ERROR, expr->call.args[i]->span, msg,
+                                      "variadic arguments must be scalars or pointers");
+                        } else if (aty->kind == HIR_TY_FLOAT) {
+                            args[i] = coerce_numeric(tc, args[i], tc->ty_double);
+                        } else if (aty->kind == HIR_TY_CHAR) {
+                            args[i] = coerce_numeric(tc, args[i], tc->ty_int);
+                        }
+                        continue;
+                    }
                     if (!is_assignable(fn->params[i].type, expr->call.args[i], args[i]->type)) {
                         char ebuf[128], fbuf[128], msg[320];
                         format_type_name(fn->params[i].type, ebuf, sizeof(ebuf));
@@ -761,6 +867,41 @@ static HirExpr *check_expr(TypeChecker *tc, const AstExpr *expr) {
             out->call.func_name = fn_name;
             out->call.args = args;
             out->call.arg_count = expr->call.arg_count;
+            out->call.fixed_arg_count = fn->param_count;
+            out->call.has_varargs = fn->is_variadic;
+            return out;
+        }
+
+        case EXPR_VA_ARG: {
+            HirExpr *ap = check_expr(tc, expr->va_arg.ap);
+            HirType *ty = resolve_ast_type(tc, expr->va_arg.type, expr->span);
+            if (ap->type->kind == HIR_TY_ERROR || ty->kind == HIR_TY_ERROR) return out;
+            if (!is_va_list_type(tc, ap->type)) {
+                diag_emit(tc->diag, DIAG_ERROR, expr->va_arg.ap->span,
+                          "first operand of `va_arg` must be a `va_list`", "expected `va_list`");
+                return out;
+            }
+            if (ty->kind == HIR_TY_CHAR || ty->kind == HIR_TY_FLOAT) {
+                char msg[256];
+                snprintf(msg, sizeof(msg),
+                         "`%s` is promoted to `%s` when passed through `...`; use `va_arg(ap, %s)`",
+                         ty->kind == HIR_TY_CHAR ? "char" : "float",
+                         ty->kind == HIR_TY_CHAR ? "int" : "double",
+                         ty->kind == HIR_TY_CHAR ? "int" : "double");
+                diag_emit(tc->diag, DIAG_ERROR, expr->span, msg, "invalid `va_arg` type");
+                return out;
+            }
+            if (ty->kind != HIR_TY_INT && ty->kind != HIR_TY_DOUBLE && ty->kind != HIR_TY_POINTER) {
+                char tbuf[128], msg[256];
+                format_type_name(ty, tbuf, sizeof(tbuf));
+                snprintf(msg, sizeof(msg), "`va_arg` of type `%s` is not supported", tbuf);
+                diag_emit(tc->diag, DIAG_ERROR, expr->span, msg,
+                          "expected `int`, `double`, or a pointer type");
+                return out;
+            }
+            out->kind = HIR_EXPR_VA_ARG;
+            out->type = ty;
+            out->unary.operand = ap;
             return out;
         }
 
@@ -1091,6 +1232,33 @@ HirModule *typeck_lower_ast(const AstTranslationUnit *tu, Arena *hir_arena,
     tc.ty_float  = make_primitive_type(hir_arena, HIR_TY_FLOAT,  4, 4);
     tc.ty_double = make_primitive_type(hir_arena, HIR_TY_DOUBLE, 8, 8);
 
+    // Built-in `typedef struct __va_list_tag { ... } va_list[1];` with the System V layout,
+    // so a `va_list` can be handed to libc's `vprintf` family
+    {
+        HirStructDef *tag = ARENA_NEW(hir_arena, HirStructDef);
+        tag->name = intern_cstr(interner, "__va_list_tag");
+        HirType *void_ptr = make_pointer_type(hir_arena, tc.ty_void, false);
+        tag->field_count = 4;
+        tag->fields = ARENA_ARRAY(hir_arena, HirField, 4);
+        tag->fields[0] = (HirField){ .name = intern_cstr(interner, "gp_offset"), .type = tc.ty_int, .offset = 0 };
+        tag->fields[1] = (HirField){ .name = intern_cstr(interner, "fp_offset"), .type = tc.ty_int, .offset = 4 };
+        tag->fields[2] = (HirField){ .name = intern_cstr(interner, "overflow_arg_area"), .type = void_ptr, .offset = 8 };
+        tag->fields[3] = (HirField){ .name = intern_cstr(interner, "reg_save_area"), .type = void_ptr, .offset = 16 };
+        tag->size = 24;
+        tag->align = 8;
+        tag->is_complete = true;
+        tc.va_tag = tag;
+
+        HirType *tag_ty = ARENA_NEW(hir_arena, HirType);
+        tag_ty->kind = HIR_TY_STRUCT;
+        tag_ty->size = 24;
+        tag_ty->align = 8;
+        tag_ty->struct_def = tag;
+        tc.typedefs[tc.typedef_count++] = (TypedefEntry){
+            intern_cstr(interner, "va_list"), make_array_type(hir_arena, tag_ty, 1)
+        };
+    }
+
     tc.struct_cap = 32;
     tc.structs = ARENA_ARRAY(hir_arena, HirStructDef *, 32);
 
@@ -1177,12 +1345,18 @@ HirModule *typeck_lower_ast(const AstTranslationUnit *tu, Arena *hir_arena,
         fn->span = d->span;
         fn->return_type = resolve_ast_type(&tc, d->func.return_type, d->span);
         fn->param_count = d->func.param_count;
+        fn->is_variadic = d->func.is_variadic;
 
         if (fn->param_count > 0) {
             fn->params = ARENA_ARRAY(hir_arena, HirParam, (size_t)fn->param_count);
             for (int p = 0; p < fn->param_count; p++) {
                 fn->params[p].name = d->func.params[p].name;
-                fn->params[p].type = resolve_ast_type(&tc, d->func.params[p].type, d->func.params[p].span);
+                HirType *pty = resolve_ast_type(&tc, d->func.params[p].type, d->func.params[p].span);
+                // C adjusts array parameters (including `va_list`) to pointers
+                if (pty->kind == HIR_TY_ARRAY) {
+                    pty = make_pointer_type(hir_arena, pty->array.elem, false);
+                }
+                fn->params[p].type = pty;
                 fn->params[p].local_id = (uint32_t)p;
             }
         }
@@ -1265,6 +1439,15 @@ static void hir_print_expr(const HirExpr *e) {
             hir_print_expr(e->assign.value); printf("): %s", ty_buf); break;
         case HIR_EXPR_CAST:
             printf("(%s)", ty_buf); hir_print_expr(e->unary.operand); break;
+        case HIR_EXPR_VA_START:
+            printf("va_start("); hir_print_expr(e->unary.operand); printf(")"); break;
+        case HIR_EXPR_VA_ARG:
+            printf("va_arg("); hir_print_expr(e->unary.operand); printf("): %s", ty_buf); break;
+        case HIR_EXPR_VA_END:
+            printf("va_end("); hir_print_expr(e->unary.operand); printf(")"); break;
+        case HIR_EXPR_VA_COPY:
+            printf("va_copy("); hir_print_expr(e->binary.lhs); printf(", ");
+            hir_print_expr(e->binary.rhs); printf(")"); break;
         case HIR_EXPR_FIELD:
             printf("("); hir_print_expr(e->field.base);
             printf(".%s [offset +%zu]): %s", e->field.field->name, e->field.field->offset, ty_buf); break;

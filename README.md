@@ -9,15 +9,15 @@ A Rust-inspired C compiler written in pure C11, featuring a multi-stage IR pipel
 - **Lexer & Token-Stream Preprocessor (`lexer.c`, `pp.c`):** Handles `#include`, `#define` (object & function-like macros), `#ifdef`/`#ifndef`/`#else`/`#endif`, and tracks macro expansion `Span` origins.
 - **Arena Allocator & String Interner (`arena.c`):** Chunked bump-pointer memory management paired with FNV-1a string interning for $O(1)$ identifier equality.
 - **Diagnostic Engine (`diag.c`):** `rustc`-style ANSI terminal diagnostics with underlined source snippets and macro expansion traces.
-- **Recursive-Descent + Pratt Parser (`parser.c`):** Parses functions, structs, `typedef` aliases, fixed-size arrays, pointers, `for`/`while`/`if`/`else`/`switch`/`case` control flow with `break`/`continue`, char literals, hex literals, and full C operator precedence, including bitwise `& | ^ ~`, shifts `<< >>`, and every compound assignment (`+= -= *= /= %= &= |= ^= <<= >>=`).
+- **Recursive-Descent + Pratt Parser (`parser.c`):** Parses functions, structs, `typedef` aliases, fixed-size arrays, pointers, `for`/`while`/`if`/`else`/`switch`/`case` control flow with `break`/`continue`, char literals, hex literals, and full C operator precedence, including bitwise `& | ^ ~`, shifts `<< >>`, and every compound assignment (`+= -= *= /= %= &= |= ^= <<= >>=`). Variadic functions can be declared, defined, and called (`int printf(const char *fmt, ...)`), with built-in `va_list`, `va_start`, `va_arg`, `va_end`, and `va_copy`; `#include <stdarg.h>` is accepted but not required.
 - **HIR & Type Checker (`typeck.c`):** Resolves struct byte layouts and alignment, array-to-pointer decay, scoped symbol tables, and type safety, and rejects non-integer operands for `%`, bitwise operators, and shifts. C's implicit numeric conversions (mixed `int`/`float`/`double` arithmetic, assignments, arguments, and returns) become explicit cast nodes visible in `--emit-hir`.
 - **MIR CFG, Safety Checker & Drop Elaboration (`mir.c`):** Lowers functions into basic blocks (`BasicBlock`), turning `&&`/`||` into branches so they short-circuit, and runs forward dataflow analysis to catch:
   - Uninitialized variable reads
   - Dangling stack pointers (`return &local`)
   - Use-after-free & double-free
-  - Use-after-move (`note: value moved here`)
+  - Use-after-move (`note: value moved here`); a heap pointer passed through `...` (e.g. to `printf`) is borrowed, not moved
   - Automatic `free()` insertion & conditional drop flags at scope exit
-- **x86_64 Code Generator (`codegen.c`):** Emits System V AMD64 assembly (`.s`) and links native Linux binaries via `gcc`. Keeps `%rsp` 16-byte aligned at every call, passes the 7th and later arguments on the stack, and copies structs across their full size. `float`/`double` arithmetic uses SSE instructions, with NaN-correct comparisons and truncating conversions, and floating arguments and return values travel in `%xmm` registers per the ABI.
+- **x86_64 Code Generator (`codegen.c`):** Emits System V AMD64 assembly (`.s`) and links native Linux binaries via `gcc`. Keeps `%rsp` 16-byte aligned at every call, passes the 7th and later arguments on the stack, and copies structs across their full size. `float`/`double` arithmetic uses SSE instructions, with NaN-correct comparisons and truncating conversions, and floating arguments and return values travel in `%xmm` registers per the ABI. Variadic functions save the argument registers to a register save area, and `va_list` uses the System V layout, so it can be passed straight to libc's `vprintf` family.
 
 ## Build & Usage
 

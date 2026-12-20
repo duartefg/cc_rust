@@ -53,7 +53,8 @@ typedef enum {
     EXPR_ASSIGN,
     EXPR_CALL,
     EXPR_MEMBER,      // obj.field or ptr->field
-    EXPR_INDEX        // arr[idx]
+    EXPR_INDEX,       // arr[idx]
+    EXPR_VA_ARG       // va_arg(ap, T)
 } AstExprKind;
 
 typedef struct AstExpr {
@@ -104,6 +105,11 @@ typedef struct AstExpr {
             struct AstExpr *array;
             struct AstExpr *index;
         } index;
+
+        struct {
+            struct AstExpr *ap;
+            struct AstType *type;
+        } va_arg;
     };
 } AstExpr;
 
@@ -206,6 +212,7 @@ typedef struct AstDecl {
             AstType *return_type;
             AstField *params;
             int param_count;
+            bool is_variadic;  // Declared with a trailing `...`
             AstStmt *body;
         } func;
 

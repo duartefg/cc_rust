@@ -44,7 +44,9 @@ typedef enum {
     MIR_RV_UNARY,          // -op, !op
     MIR_RV_BINARY,         // lhs op rhs
     MIR_RV_CALL,           // func(args...)
-    MIR_RV_CAST            // Numeric conversion of `cast_from` to the destination's type
+    MIR_RV_CAST,           // Numeric conversion of `cast_from` to the destination's type
+    MIR_RV_VA_START,       // Initialize the `va_list` that `va_ap` points to
+    MIR_RV_VA_ARG          // Fetch the next variadic argument (destination's type) from `va_ap`
 } MirRvalueKind;
 
 typedef struct {
@@ -52,6 +54,7 @@ typedef struct {
     union {
         MirOperand use;
         MirOperand cast_from;
+        MirOperand va_ap;      // Address of a `va_list` (array decays to its address)
         MirPlace ref_place;
         struct {
             TokenType op;
@@ -66,6 +69,8 @@ typedef struct {
             InternedStr func_name;
             MirOperand *args;
             int arg_count;
+            int fixed_arg_count;   // With has_varargs, args from here on went through `...`
+            bool has_varargs;
         } call;
     };
 } MirRvalue;
@@ -133,6 +138,7 @@ typedef struct {
     InternedStr name;
     HirType *return_type;
     int param_count;
+    bool is_variadic;
 
     MirLocalDecl *locals;
     uint32_t local_count;

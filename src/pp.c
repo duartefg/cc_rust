@@ -208,6 +208,11 @@ static void pp_handle_include(Preprocessor *pp, Span include_span) {
 
     InternedStr path = intern_slice(pp->interner, path_start, path_len);
 
+    // `va_list` and `va_start`/`va_arg`/`va_end`/`va_copy` are compiler built-ins
+    if (delimiter == '<' && strcmp(path, "stdarg.h") == 0) {
+        return;
+    }
+
     char full_path[512];
     char *file_content = NULL;
 

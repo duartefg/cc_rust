@@ -75,7 +75,11 @@ test: $(TARGET) | $(OBJ_DIR)
 	./$(TARGET) $(TEST_DIR)/float_abi.c -S -o $(OBJ_DIR)/float_abi.s
 	$(CC) -O0 $(OBJ_DIR)/float_abi.s $(TEST_DIR)/float_abi_check.c -o $(OBJ_DIR)/float_abi
 	@./$(OBJ_DIR)/float_abi || { echo "FAIL: float/double ABI mismatch with gcc"; exit 1; }
-	@echo "  float_abi      -> xmm args/returns interoperate with gcc both ways"
+	@echo "  float_abi      -> xmm and variadic args/returns interoperate with gcc both ways"
+	./$(TARGET) $(TEST_DIR)/variadic_test.c -o $(OBJ_DIR)/variadic_test
+	@./$(OBJ_DIR)/variadic_test > $(OBJ_DIR)/variadic_out.txt
+	@diff $(OBJ_DIR)/variadic_out.txt $(TEST_DIR)/variadic_test.expected || { echo "FAIL: variadic_test output differs"; exit 1; }
+	@echo "  variadic_test  -> printf/vprintf calls and va_start/va_arg/va_copy match gcc"
 	@echo "=== Running Negative Compile-Time Safety Tests ==="
 	@if ./$(TARGET) $(TEST_DIR)/use_after_move.c --no-color -o $(OBJ_DIR)/use_after_move 2> $(OBJ_DIR)/move_err.txt; then \
 		echo "FAIL: use_after_move.c should have been rejected!"; exit 1; \

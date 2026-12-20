@@ -60,7 +60,17 @@ typedef struct {
     int *local_offsets;   // Negative byte offset from %rbp for each MirLocalId
     int frame_size;       // 16-byte aligned stack frame size
     int string_lit_count;
+    int label_count;      // For unique local labels (e.g. va_arg branches)
+
+    // Variadic functions only: register save area and va_start initial values
+    int va_save_off;      // %rbp offset of the 176-byte register save area
+    int va_gp_offset;     // Bytes of the GPR save area used by named params (8 each)
+    int va_fp_offset;     // 48 + 16 * SSE registers used by named params
+    int va_overflow_off;  // %rbp offset of the first stack-passed variadic argument
 } CodegenCtx;
+
+#define VA_GP_AREA 48     // 6 GPRs * 8 bytes
+#define VA_SAVE_AREA 176  // + 8 XMM registers * 16 bytes
 
 static size_t align_up_16(size_t n) {
     return (n + 15) & ~((size_t)15);
@@ -236,6 +246,45 @@ static void emit_stmt(CodegenCtx *cg, MirStmt stmt) {
             fprintf(cg->out, "    movq %%rcx, %%rax\n");
             emit_store_place(cg, lhs, lhs_ty);
             break;
+
+        case MIR_RV_VA_START:
+            // System V va_list: { gp_offset, fp_offset, overflow_arg_area, reg_save_area }
+            emit_load_operand(cg, rhs.va_ap);  // %rax = address of the va_list
+            fprintf(cg->out, "    movl $%d, (%%rax)\n", cg->va_gp_offset);
+            fprintf(cg->out, "    movl $%d, 4(%%rax)\n", cg->va_fp_offset);
+            fprintf(cg->out, "    leaq %d(%%rbp), %%rdx\n", cg->va_overflow_off);
+            fprintf(cg->out, "    movq %%rdx, 8(%%rax)\n");
+            fprintf(cg->out, "    leaq %d(%%rbp), %%rdx\n", cg->va_save_off);
+            fprintf(cg->out, "    movq %%rdx, 16(%%rax)\n");
+            break;
+
+        case MIR_RV_VA_ARG: {
+            // Take the next slot from the register save area while it lasts, else from the stack
+            bool fp = is_fp(lhs_ty);
+            int lbl = cg->label_count++;
+            const char *name = cg->body->name;
+            emit_load_operand(cg, rhs.va_ap);
+            fprintf(cg->out, "    movq %%rax, %%rsi\n");                       // %rsi = va_list*
+            fprintf(cg->out, "    movl %d(%%rsi), %%edx\n", fp ? 4 : 0);        // offset into save area
+            fprintf(cg->out, "    cmpl $%d, %%edx\n", fp ? VA_SAVE_AREA : VA_GP_AREA);
+            fprintf(cg->out, "    jae .L_%s_va_stack%d\n", name, lbl);
+            fprintf(cg->out, "    movq 16(%%rsi), %%rcx\n");
+            fprintf(cg->out, "    addq %%rdx, %%rcx\n");
+            fprintf(cg->out, "    addl $%d, %d(%%rsi)\n", fp ? 16 : 8, fp ? 4 : 0);
+            fprintf(cg->out, "    jmp .L_%s_va_load%d\n", name, lbl);
+            fprintf(cg->out, ".L_%s_va_stack%d:\n", name, lbl);
+            fprintf(cg->out, "    movq 8(%%rsi), %%rcx\n");
+            fprintf(cg->out, "    leaq 8(%%rcx), %%rdx\n");
+            fprintf(cg->out, "    movq %%rdx, 8(%%rsi)\n");
+            fprintf(cg->out, ".L_%s_va_load%d:\n", name, lbl);
+            if (lhs_ty && lhs_ty->kind == HIR_TY_INT) {
+                fprintf(cg->out, "    movslq (%%rcx), %%rax\n");
+            } else {
+                fprintf(cg->out, "    movq (%%rcx), %%rax\n");
+            }
+            emit_store_place(cg, lhs, lhs_ty);
+            break;
+        }
 
         case MIR_RV_CAST:
             emit_load_operand(cg, rhs.cast_from);
@@ -572,6 +621,10 @@ static void emit_function(CodegenCtx *cg, const MirBody *body) {
         current_offset += (int)sz;
         cg->local_offsets[i] = -current_offset;
     }
+    if (body->is_variadic) {
+        current_offset += VA_SAVE_AREA;
+        cg->va_save_off = -current_offset;
+    }
     cg->frame_size = (int)align_up_16((size_t)current_offset);
 
     fprintf(cg->out, "    .globl %s\n", body->name);
@@ -591,6 +644,23 @@ static void emit_function(CodegenCtx *cg, const MirBody *body) {
     for (int p = 0; p < pc; p++) ptypes[p] = body->locals[p].type;
     int pstack = 0, psse = 0;
     classify_args(pc, NULL, ptypes, plocs, &pstack, &psse);
+
+    if (body->is_variadic) {
+        // Save every argument register so va_arg can walk the unnamed ones
+        int pgpr = 0;
+        for (int p = 0; p < pc; p++) {
+            if (plocs[p].kind == ARG_GPR) pgpr++;
+        }
+        cg->va_gp_offset = 8 * pgpr;
+        cg->va_fp_offset = VA_GP_AREA + 16 * psse;
+        cg->va_overflow_off = 16 + 8 * pstack;
+        for (int r = 0; r < 6; r++) {
+            fprintf(cg->out, "    movq %s, %d(%%rbp)\n", ARG_REGS_64[r], cg->va_save_off + 8 * r);
+        }
+        for (int r = 0; r < MAX_SSE_ARG_REGS; r++) {
+            fprintf(cg->out, "    movsd %%xmm%d, %d(%%rbp)\n", r, cg->va_save_off + VA_GP_AREA + 16 * r);
+        }
+    }
     for (int p = 0; p < pc; p++) {
         HirType *pty = ptypes[p];
         int off = cg->local_offsets[p];

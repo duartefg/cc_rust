@@ -138,6 +138,12 @@ static MirOperand mir_zero_like(HirType *ty, HirType *int_ty) {
     return (MirOperand){ .kind = MIR_OP_CONST_INT, .type = int_ty, .int_val = 0 };
 }
 
+// Arguments that take ownership of a heap pointer: the named parameters only.
+// Arguments passed through `...` (e.g. `printf("%p", p)`) are borrows.
+static int call_owning_arg_count(MirRvalue rhs) {
+    return rhs.call.has_varargs ? rhs.call.fixed_arg_count : rhs.call.arg_count;
+}
+
 static MirOperand lower_expr_to_operand(MirBuilder *b, const HirExpr *expr) {
     switch (expr->kind) {
         case HIR_EXPR_INT_LIT:
@@ -162,6 +168,57 @@ static MirOperand lower_expr_to_operand(MirBuilder *b, const HirExpr *expr) {
                 .assign = { .lhs = lhs, .rhs = { .kind = MIR_RV_REF, .ref_place = target } }
             });
             return (MirOperand){ .kind = MIR_OP_COPY, .type = expr->type, .place = lhs };
+        }
+        case HIR_EXPR_VA_START:
+        case HIR_EXPR_VA_ARG: {
+            MirOperand ap = lower_expr_to_operand(b, expr->unary.operand);
+            MirLocalId tmp = mir_new_temp(b, expr->type, expr->span);
+            MirPlace lhs = { .local = tmp };
+            mir_push_stmt(b, (MirStmt){
+                .kind = MIR_STMT_ASSIGN,
+                .span = expr->span,
+                .assign = {
+                    .lhs = lhs,
+                    .rhs = {
+                        .kind = expr->kind == HIR_EXPR_VA_START ? MIR_RV_VA_START : MIR_RV_VA_ARG,
+                        .va_ap = ap
+                    }
+                }
+            });
+            return (MirOperand){ .kind = MIR_OP_COPY, .type = expr->type, .place = lhs };
+        }
+        case HIR_EXPR_VA_END:
+            // Nothing to release on x86_64; still evaluate the operand
+            lower_expr_to_operand(b, expr->unary.operand);
+            return (MirOperand){ .kind = MIR_OP_CONST_INT, .type = expr->type, .int_val = 0 };
+        case HIR_EXPR_VA_COPY: {
+            // A `va_list` is a plain 24-byte struct: copy it with memcpy(dst, src, 24)
+            MirOperand *args = ARENA_ARRAY(b->arena, MirOperand, 3);
+            args[0] = lower_expr_to_operand(b, expr->binary.lhs);
+            args[1] = lower_expr_to_operand(b, expr->binary.rhs);
+            HirType *int_ty = ARENA_NEW(b->arena, HirType);
+            int_ty->kind = HIR_TY_INT;
+            int_ty->size = 4;
+            int_ty->align = 4;
+            args[2] = (MirOperand){ .kind = MIR_OP_CONST_INT, .type = int_ty, .int_val = 24 };
+            MirLocalId tmp = mir_new_temp(b, expr->type, expr->span);
+            mir_push_stmt(b, (MirStmt){
+                .kind = MIR_STMT_ASSIGN,
+                .span = expr->span,
+                .assign = {
+                    .lhs = { .local = tmp },
+                    .rhs = {
+                        .kind = MIR_RV_CALL,
+                        .call = {
+                            .func_name = intern_cstr(b->interner, "memcpy"),
+                            .args = args,
+                            .arg_count = 3,
+                            .fixed_arg_count = 3
+                        }
+                    }
+                }
+            });
+            return (MirOperand){ .kind = MIR_OP_CONST_INT, .type = expr->type, .int_val = 0 };
         }
         case HIR_EXPR_CAST: {
             MirOperand inner = lower_expr_to_operand(b, expr->unary.operand);
@@ -374,7 +431,9 @@ static MirOperand lower_expr_to_operand(MirBuilder *b, const HirExpr *expr) {
                         .call = {
                             .func_name = expr->call.func_name,
                             .args = args,
-                            .arg_count = expr->call.arg_count
+                            .arg_count = expr->call.arg_count,
+                            .fixed_arg_count = expr->call.fixed_arg_count,
+                            .has_varargs = expr->call.has_varargs
                         }
                     }
                 }
@@ -705,6 +764,7 @@ MirModule *mir_lower_hir(const HirModule *hir, Arena *mir_arena,
         body->name = fn->name;
         body->return_type = fn->return_type;
         body->param_count = fn->param_count;
+        body->is_variadic = fn->is_variadic;
         body->span = fn->span;
 
         uint32_t init_locals = fn->local_count + 16;
@@ -919,6 +979,10 @@ static void transfer_stmt(const MirBody *body, SlotInfo *slots, const MirStmt *s
             case MIR_RV_CAST:
                 check_operand_read(body, slots, rhs.cast_from, stmt->span, diag, reported);
                 break;
+            case MIR_RV_VA_START:
+            case MIR_RV_VA_ARG:
+                check_operand_read(body, slots, rhs.va_ap, stmt->span, diag, reported);
+                break;
             case MIR_RV_BINARY:
                 check_operand_read(body, slots, rhs.binary.lhs, stmt->span, diag, reported);
                 check_operand_read(body, slots, rhs.binary.rhs, stmt->span, diag, reported);
@@ -970,7 +1034,7 @@ static void transfer_stmt(const MirBody *body, SlotInfo *slots, const MirStmt *s
 
     // Record ownership moves when passing a heap pointer to a non-free function
     if (rhs.kind == MIR_RV_CALL && strcmp(rhs.call.func_name, "free") != 0) {
-        for (int a = 0; a < rhs.call.arg_count; a++) {
+        for (int a = 0; a < call_owning_arg_count(rhs); a++) {
             if (rhs.call.args[a].kind == MIR_OP_COPY &&
                 !rhs.call.args[a].place.deref && !rhs.call.args[a].place.field) {
                 MirLocalId arg_id = rhs.call.args[a].place.local;
@@ -1187,6 +1251,12 @@ void mir_print(const MirModule *mir) {
                         mir_print_operand(body, rv.cast_from);
                         printf(")");
                         break;
+                    case MIR_RV_VA_START:
+                    case MIR_RV_VA_ARG:
+                        printf("%s(", rv.kind == MIR_RV_VA_START ? "va_start" : "va_arg");
+                        mir_print_operand(body, rv.va_ap);
+                        printf(")");
+                        break;
                     case MIR_RV_UNARY:
                         printf("%s", rv.unary.op == TOKEN_MINUS ? "-" :
                                      rv.unary.op == TOKEN_TILDE ? "~" : "!");
@@ -1284,7 +1354,7 @@ static void drop_transfer_stmt(uint32_t max_locals, OwnershipState *own, MirStmt
 
     // 2. Passing an owned heap pointer to another function moves ownership
     if (rhs.kind == MIR_RV_CALL && !is_free_call(rhs)) {
-        for (int i = 0; i < rhs.call.arg_count; i++) {
+        for (int i = 0; i < call_owning_arg_count(rhs); i++) {
             if (rhs.call.args[i].kind == MIR_OP_COPY &&
                 !rhs.call.args[i].place.deref && !rhs.call.args[i].place.field) {
                 MirLocalId arg = rhs.call.args[i].place.local;
@@ -1496,8 +1566,9 @@ static void elaborate_drops_body(MirBody *body, Arena *arena, StringInterner *in
                     }
                 }
                 if (rhs.kind == MIR_RV_CALL && !is_free_call(rhs)) {
-                    for (int i = 0; i < rhs.call.arg_count; i++) {
-                        if (rhs.call.args[i].kind == MIR_OP_COPY) {
+                    for (int i = 0; i < call_owning_arg_count(rhs); i++) {
+                        if (rhs.call.args[i].kind == MIR_OP_COPY &&
+                            !rhs.call.args[i].place.deref && !rhs.call.args[i].place.field) {
                             MirLocalId arg = rhs.call.args[i].place.local;
                             if (arg < n_locals && drop_flags[arg] != UINT32_MAX) {
                                 mir_push_stmt(&builder, (MirStmt){

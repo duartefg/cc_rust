@@ -82,6 +82,8 @@ void parser_init(Parser *p, Preprocessor *pp, Arena *arena,
     p->arena = arena;
     p->interner = interner;
     p->diag = diag;
+    // `va_list` is built in (see typeck), so `#include <stdarg.h>` is not required
+    p->typedefs[p->typedef_count++] = intern_slice(interner, "va_list", 7);
     advance(p);
 }
 
@@ -338,6 +340,20 @@ static AstExpr *parse_prefix(Parser *p) {
         }
         unescaped[out_len] = '\0';
         expr->str_val = intern_slice(p->interner, unescaped, (size_t)out_len);
+        return expr;
+    }
+
+    if (tok.type == TOKEN_IDENTIFIER && tok.length == 6 && memcmp(tok.start, "va_arg", 6) == 0) {
+        // `va_arg(ap, T)` takes a type operand, so it cannot be parsed as a call
+        advance(p);
+        consume(p, TOKEN_LPAREN, "expected `(` after `va_arg`", "expected `(`");
+        AstExpr *expr = ARENA_NEW(p->arena, AstExpr);
+        expr->kind = EXPR_VA_ARG;
+        expr->span = tok.span;
+        expr->va_arg.ap = parse_expression_prec(p, PREC_ASSIGN + 1);
+        consume(p, TOKEN_COMMA, "expected `,` between `va_arg` operands", "expected `,`");
+        expr->va_arg.type = parse_type(p);
+        consume(p, TOKEN_RPAREN, "expected `)` after `va_arg` type", "expected `)`");
         return expr;
     }
 
@@ -727,8 +743,9 @@ static AstStmt *parse_statement(Parser *p) {
 // 5. TOP-LEVEL DECLARATIONS (Typedefs, Structs & Functions)
 // ============================================================================
 
-static void parse_param_list(Parser *p, AstField *temp_params, int *out_count) {
+static void parse_param_list(Parser *p, AstField *temp_params, int *out_count, bool *out_variadic) {
     int pcount = 0;
+    *out_variadic = false;
     if (!check(p, TOKEN_RPAREN)) {
         if (check(p, TOKEN_VOID)) {
             AstType *vt = parse_type(p);
@@ -740,6 +757,15 @@ static void parse_param_list(Parser *p, AstField *temp_params, int *out_count) {
             }
         } else {
             do {
+                if (match(p, TOKEN_ELLIPSIS)) {
+                    if (pcount == 0) {
+                        parser_error_at(p, p->previous,
+                                        "a variadic function needs at least one named parameter before `...`",
+                                        "`...` cannot be the first parameter");
+                    }
+                    *out_variadic = true;
+                    break;
+                }
                 AstType *ptype = parse_type(p);
                 consume(p, TOKEN_IDENTIFIER, "expected parameter name", "expected identifier");
                 InternedStr pname = intern_slice(p->interner, p->previous.start, (size_t)p->previous.length);
@@ -816,7 +842,8 @@ static AstDecl *parse_top_level_decl(Parser *p) {
         consume(p, TOKEN_LPAREN, "expected `(` after function name", "expected `(`");
         AstField temp_params[32];
         int pcount = 0;
-        parse_param_list(p, temp_params, &pcount);
+        bool variadic = false;
+        parse_param_list(p, temp_params, &pcount, &variadic);
         consume(p, TOKEN_RPAREN, "expected `)` after function parameters", "expected `)`");
 
         AstStmt *body = NULL;
@@ -832,6 +859,7 @@ static AstDecl *parse_top_level_decl(Parser *p) {
         decl->span = fn_span;
         decl->func.return_type = type;
         decl->func.param_count = pcount;
+        decl->func.is_variadic = variadic;
         decl->func.body = body;
         if (pcount > 0) {
             decl->func.params = ARENA_ARRAY(p->arena, AstField, (size_t)pcount);
@@ -848,7 +876,8 @@ static AstDecl *parse_top_level_decl(Parser *p) {
     consume(p, TOKEN_LPAREN, "expected `(` after function name", "expected `(`");
     AstField temp_params[32];
     int pcount = 0;
-    parse_param_list(p, temp_params, &pcount);
+    bool variadic = false;
+    parse_param_list(p, temp_params, &pcount, &variadic);
     consume(p, TOKEN_RPAREN, "expected `)` after function parameters", "expected `)`");
 
     AstStmt *body = NULL;
@@ -864,6 +893,7 @@ static AstDecl *parse_top_level_decl(Parser *p) {
     decl->span = fn_span;
     decl->func.return_type = ret_type;
     decl->func.param_count = pcount;
+        decl->func.is_variadic = variadic;
     decl->func.body = body;
     if (pcount > 0) {
         decl->func.params = ARENA_ARRAY(p->arena, AstField, (size_t)pcount);
@@ -971,6 +1001,13 @@ static void print_expr(const AstExpr *e) {
             print_expr(e->index.index);
             printf("]");
             break;
+        case EXPR_VA_ARG:
+            printf("va_arg(");
+            print_expr(e->va_arg.ap);
+            printf(", ");
+            print_type(e->va_arg.type);
+            printf(")");
+            break;
     }
 }
 
@@ -1077,6 +1114,7 @@ void ast_print(const AstTranslationUnit *tu) {
                 print_type(d->func.params[p].type);
                 printf(" %s", d->func.params[p].name);
             }
+            if (d->func.is_variadic) printf(", ...");
             printf(") -> ");
             print_type(d->func.return_type);
             printf("\n");
