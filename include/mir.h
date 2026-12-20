@@ -1,0 +1,161 @@
+#ifndef COMPILER_MIR_H
+#define COMPILER_MIR_H
+
+#include "arena.h"
+#include "hir.h"
+#include "diag.h"
+#include <stdbool.h>
+#include <stdint.h>
+
+// ============================================================================
+// 1. MIR PLACES, OPERANDS & RVALUES (Three-Address Code)
+// ============================================================================
+
+typedef uint32_t MirLocalId;
+typedef uint32_t MirBlockId;
+
+typedef struct {
+    MirLocalId local;
+    bool deref;            // true if `(*local)`
+    HirField *field;       // non-NULL if `.field` projection applied
+} MirPlace;
+
+typedef enum {
+    MIR_OP_COPY,
+    MIR_OP_CONST_INT,
+    MIR_OP_CONST_FLOAT,
+    MIR_OP_CONST_STR
+} MirOperandKind;
+
+typedef struct {
+    MirOperandKind kind;
+    HirType *type;
+    union {
+        MirPlace place;
+        long long int_val;
+        double float_val;
+        InternedStr str_val;
+    };
+} MirOperand;
+
+typedef enum {
+    MIR_RV_USE,            // Direct operand copy/move
+    MIR_RV_REF,            // &place (borrow / address-of)
+    MIR_RV_UNARY,          // -op, !op
+    MIR_RV_BINARY,         // lhs op rhs
+    MIR_RV_CALL            // func(args...)
+} MirRvalueKind;
+
+typedef struct {
+    MirRvalueKind kind;
+    union {
+        MirOperand use;
+        MirPlace ref_place;
+        struct {
+            TokenType op;
+            MirOperand operand;
+        } unary;
+        struct {
+            TokenType op;
+            MirOperand lhs;
+            MirOperand rhs;
+        } binary;
+        struct {
+            InternedStr func_name;
+            MirOperand *args;
+            int arg_count;
+        } call;
+    };
+} MirRvalue;
+
+// ============================================================================
+// 2. MIR STATEMENTS & BASIC BLOCK TERMINATORS
+// ============================================================================
+
+typedef enum {
+    MIR_STMT_ASSIGN,       // place = rvalue
+    MIR_STMT_STORAGE_DEAD  // Scope exit marker for local slot
+} MirStmtKind;
+
+typedef struct {
+    MirStmtKind kind;
+    Span span;
+    union {
+        struct {
+            MirPlace lhs;
+            MirRvalue rhs;
+        } assign;
+        MirLocalId dead_local;
+    };
+} MirStmt;
+
+typedef enum {
+    MIR_TERM_NONE,
+    MIR_TERM_GOTO,         // Unconditional jump -> target
+    MIR_TERM_SWITCH_INT,   // If cond != 0 -> then_bb else -> else_bb
+    MIR_TERM_RETURN        // Return from function
+} MirTerminatorKind;
+
+typedef struct {
+    MirTerminatorKind kind;
+    Span span;
+    union {
+        MirBlockId goto_target;
+        struct {
+            MirOperand cond;
+            MirBlockId then_bb;
+            MirBlockId else_bb;
+        } switch_int;
+        MirOperand return_val; // Valid if has_return_val == true
+    };
+    bool has_return_val;
+} MirTerminator;
+
+typedef struct {
+    MirBlockId id;
+    MirStmt *stmts;
+    int stmt_count;
+    int stmt_cap;
+    MirTerminator terminator;
+} MirBasicBlock;
+
+typedef struct {
+    InternedStr name;
+    HirType *type;
+    bool is_param;
+    bool is_temp;
+    Span span;
+} MirLocalDecl;
+
+typedef struct {
+    InternedStr name;
+    HirType *return_type;
+    int param_count;
+
+    MirLocalDecl *locals;
+    uint32_t local_count;
+    uint32_t local_cap;
+
+    MirBasicBlock *blocks;
+    uint32_t block_count;
+    uint32_t block_cap;
+    Span span;
+} MirBody;
+
+typedef struct {
+    MirBody **bodies;
+    int body_count;
+} MirModule;
+
+// ============================================================================
+// 3. MIR LOWERING & BORROW / OWNERSHIP SAFETY CHECKER API
+// ============================================================================
+
+MirModule *mir_lower_hir(const HirModule *hir, Arena *mir_arena,
+                         StringInterner *interner, DiagEngine *diag);
+void mir_elaborate_drops(MirModule *mir, Arena *mir_arena,
+                         StringInterner *interner);
+void mir_check_safety(const MirModule *mir, DiagEngine *diag);
+void mir_print(const MirModule *mir);
+
+#endif // COMPILER_MIR_H

@@ -1,0 +1,187 @@
+#ifndef COMPILER_HIR_H
+#define COMPILER_HIR_H
+
+#include "arena.h"
+#include "ast.h"
+#include "diag.h"
+#include <stdbool.h>
+#include <stddef.h>
+
+typedef enum {
+    HIR_TY_ERROR,
+    HIR_TY_VOID,
+    HIR_TY_CHAR,
+    HIR_TY_INT,
+    HIR_TY_FLOAT,
+    HIR_TY_DOUBLE,
+    HIR_TY_POINTER,
+    HIR_TY_ARRAY,
+    HIR_TY_STRUCT
+} HirTypeKind;
+
+typedef struct HirType HirType;
+
+typedef struct {
+    InternedStr name;
+    HirType *type;
+    size_t offset;
+    Span span;
+} HirField;
+
+typedef struct {
+    InternedStr name;
+    HirField *fields;
+    int field_count;
+    size_t size;
+    size_t align;
+    bool is_complete;
+    Span span;
+} HirStructDef;
+
+struct HirType {
+    HirTypeKind kind;
+    bool is_const;
+    size_t size;
+    size_t align;
+    union {
+        HirType *pointee;          // HIR_TY_POINTER
+        HirStructDef *struct_def;  // HIR_TY_STRUCT
+        struct {
+            HirType *elem;
+            int length;
+        } array;                   // HIR_TY_ARRAY
+    };
+};
+
+typedef enum {
+    HIR_EXPR_INT_LIT,
+    HIR_EXPR_FLOAT_LIT,
+    HIR_EXPR_STRING_LIT,
+    HIR_EXPR_VAR,
+    HIR_EXPR_ADDR_OF,
+    HIR_EXPR_DEREF,
+    HIR_EXPR_UNARY,
+    HIR_EXPR_BINARY,
+    HIR_EXPR_ASSIGN,
+    HIR_EXPR_CALL,
+    HIR_EXPR_FIELD
+} HirExprKind;
+
+typedef struct HirExpr {
+    HirExprKind kind;
+    HirType *type;
+    Span span;
+    bool is_lvalue;
+    union {
+        long long int_val;
+        double float_val;
+        InternedStr str_val;
+        struct {
+            InternedStr name;
+            uint32_t local_id;
+        } var;
+
+        struct {
+            TokenType op;
+            struct HirExpr *operand;
+        } unary;
+
+        struct {
+            TokenType op;
+            struct HirExpr *lhs;
+            struct HirExpr *rhs;
+        } binary;
+
+        struct {
+            TokenType op;
+            struct HirExpr *target;
+            struct HirExpr *value;
+        } assign;
+
+        struct {
+            InternedStr func_name;
+            struct HirExpr **args;
+            int arg_count;
+        } call;
+
+        struct {
+            struct HirExpr *base;
+            HirField *field;
+        } field;
+    };
+} HirExpr;
+
+typedef enum {
+    HIR_STMT_BLOCK,
+    HIR_STMT_LOCAL_DECL,
+    HIR_STMT_IF,
+    HIR_STMT_WHILE,
+    HIR_STMT_RETURN,
+    HIR_STMT_EXPR
+} HirStmtKind;
+
+typedef struct HirStmt {
+    HirStmtKind kind;
+    Span span;
+    union {
+        struct {
+            struct HirStmt **stmts;
+            int stmt_count;
+        } block;
+
+        struct {
+            InternedStr name;
+            uint32_t local_id;
+            HirType *type;
+            HirExpr *init;
+        } local_decl;
+
+        struct {
+            HirExpr *cond;
+            struct HirStmt *then_branch;
+            struct HirStmt *else_branch;
+        } if_stmt;
+
+        struct {
+            HirExpr *cond;
+            struct HirStmt *body;
+        } while_stmt;
+
+        struct {
+            HirExpr *value;
+        } return_stmt;
+
+        struct {
+            HirExpr *expr;
+        } expr_stmt;
+    };
+} HirStmt;
+
+typedef struct {
+    InternedStr name;
+    uint32_t local_id;
+    HirType *type;
+} HirParam;
+
+typedef struct {
+    InternedStr name;
+    HirType *return_type;
+    HirParam *params;
+    int param_count;
+    uint32_t local_count;
+    HirStmt *body;
+    Span span;
+} HirFunction;
+
+typedef struct {
+    HirStructDef **structs;
+    int struct_count;
+    HirFunction **functions;
+    int function_count;
+} HirModule;
+
+HirModule *typeck_lower_ast(const AstTranslationUnit *tu, Arena *hir_arena,
+                            StringInterner *interner, DiagEngine *diag);
+void hir_print(const HirModule *mod);
+
+#endif // COMPILER_HIR_H

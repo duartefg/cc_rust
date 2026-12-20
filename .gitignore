@@ -1,0 +1,20 @@
+# Build outputs
+build/
+cc_rust
+a.out
+*.o
+*.d
+*.s
+
+# Compiled test binaries
+tests/test_prog
+tests/auto_drop_test
+tests/use_after_move
+tests/features_test
+
+# Editor / OS files
+.vscode/
+.idea/
+*.swp
+*~
+.DS_Store

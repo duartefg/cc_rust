@@ -1,0 +1,1148 @@
+#include "hir.h"
+#include <stdio.h>
+#include <string.h>
+
+// ============================================================================
+// 1. SCOPED SYMBOL TABLE, TYPEDEFS & TYPE CHECKER STATE
+// ============================================================================
+
+typedef enum {
+    SYM_VAR,
+    SYM_FUNC
+} SymbolKind;
+
+typedef struct {
+    InternedStr name;
+    SymbolKind kind;
+    HirType *type;
+    uint32_t local_id;
+    HirFunction *func_def; // For SYM_FUNC
+    Span span;
+} Symbol;
+
+typedef struct Scope {
+    struct Scope *parent;
+    Symbol *symbols;
+    int count;
+    int capacity;
+} Scope;
+
+typedef struct {
+    InternedStr alias;
+    HirType *target;
+} TypedefEntry;
+
+typedef struct {
+    Arena *arena;
+    StringInterner *interner;
+    DiagEngine *diag;
+
+    // Builtin singleton types
+    HirType *ty_error;
+    HirType *ty_void;
+    HirType *ty_char;
+    HirType *ty_int;
+    HirType *ty_float;
+    HirType *ty_double;
+
+    // Registered structs
+    HirStructDef **structs;
+    int struct_count;
+    int struct_cap;
+
+    // Registered typedefs
+    TypedefEntry typedefs[256];
+    int typedef_count;
+
+    // Lexical scopes
+    Scope *current_scope;
+
+    // Current function context
+    HirFunction *current_func;
+    uint32_t next_local_id;
+} TypeChecker;
+
+static size_t align_up_sz(size_t val, size_t align) {
+    if (align == 0) return val;
+    return (val + (align - 1)) & ~(align - 1);
+}
+
+static HirType *make_primitive_type(Arena *arena, HirTypeKind kind, size_t size, size_t align) {
+    HirType *t = ARENA_NEW(arena, HirType);
+    t->kind = kind;
+    t->size = size;
+    t->align = align;
+    return t;
+}
+
+static HirType *make_pointer_type(Arena *arena, HirType *pointee, bool is_const) {
+    HirType *t = ARENA_NEW(arena, HirType);
+    t->kind = HIR_TY_POINTER;
+    t->is_const = is_const;
+    t->size = 8; // 64-bit pointers
+    t->align = 8;
+    t->pointee = pointee;
+    return t;
+}
+
+static HirType *make_array_type(Arena *arena, HirType *elem, int length) {
+    HirType *t = ARENA_NEW(arena, HirType);
+    t->kind = HIR_TY_ARRAY;
+    t->size = elem->size * (size_t)(length > 0 ? length : 0);
+    t->align = elem->align;
+    t->array.elem = elem;
+    t->array.length = length;
+    return t;
+}
+
+static bool types_equal(const HirType *a, const HirType *b) {
+    if (!a || !b) return false;
+    if (a->kind == HIR_TY_ERROR || b->kind == HIR_TY_ERROR) return true;
+    if (a->kind != b->kind) return false;
+    if (a->kind == HIR_TY_POINTER) return types_equal(a->pointee, b->pointee);
+    if (a->kind == HIR_TY_STRUCT) return a->struct_def == b->struct_def;
+    if (a->kind == HIR_TY_ARRAY) {
+        return a->array.length == b->array.length && types_equal(a->array.elem, b->array.elem);
+    }
+    return true;
+}
+
+static bool is_numeric_type(const HirType *t) {
+    return t->kind == HIR_TY_CHAR || t->kind == HIR_TY_INT ||
+           t->kind == HIR_TY_FLOAT || t->kind == HIR_TY_DOUBLE;
+}
+
+static bool is_integer_type(const HirType *t) {
+    return t->kind == HIR_TY_CHAR || t->kind == HIR_TY_INT;
+}
+
+static void format_type_name(const HirType *t, char *buf, size_t cap) {
+    if (!t) { snprintf(buf, cap, "<unknown>"); return; }
+    switch (t->kind) {
+        case HIR_TY_ERROR:  snprintf(buf, cap, "<error>"); break;
+        case HIR_TY_VOID:   snprintf(buf, cap, "void"); break;
+        case HIR_TY_CHAR:   snprintf(buf, cap, "char"); break;
+        case HIR_TY_INT:    snprintf(buf, cap, "int"); break;
+        case HIR_TY_FLOAT:  snprintf(buf, cap, "float"); break;
+        case HIR_TY_DOUBLE: snprintf(buf, cap, "double"); break;
+        case HIR_TY_STRUCT: snprintf(buf, cap, "struct %s", t->struct_def->name); break;
+        case HIR_TY_POINTER: {
+            char inner[128];
+            format_type_name(t->pointee, inner, sizeof(inner));
+            snprintf(buf, cap, "%s*", inner);
+            break;
+        }
+        case HIR_TY_ARRAY: {
+            char inner[128];
+            format_type_name(t->array.elem, inner, sizeof(inner));
+            snprintf(buf, cap, "%s[%d]", inner, t->array.length);
+            break;
+        }
+    }
+}
+
+// ============================================================================
+// 2. SCOPE, SYMBOL & TYPEDEF MANAGEMENT
+// ============================================================================
+
+static void push_scope(TypeChecker *tc) {
+    Scope *s = ARENA_NEW(tc->arena, Scope);
+    s->parent = tc->current_scope;
+    s->capacity = 16;
+    s->symbols = ARENA_ARRAY(tc->arena, Symbol, 16);
+    tc->current_scope = s;
+}
+
+static void pop_scope(TypeChecker *tc) {
+    if (tc->current_scope) {
+        tc->current_scope = tc->current_scope->parent;
+    }
+}
+
+static Symbol *lookup_in_current_scope(TypeChecker *tc, InternedStr name) {
+    Scope *s = tc->current_scope;
+    if (!s) return NULL;
+    for (int i = 0; i < s->count; i++) {
+        if (s->symbols[i].name == name) return &s->symbols[i];
+    }
+    return NULL;
+}
+
+static Symbol *lookup_symbol(TypeChecker *tc, InternedStr name) {
+    for (Scope *s = tc->current_scope; s != NULL; s = s->parent) {
+        for (int i = 0; i < s->count; i++) {
+            if (s->symbols[i].name == name) return &s->symbols[i];
+        }
+    }
+    return NULL;
+}
+
+static Symbol *insert_symbol(TypeChecker *tc, Symbol sym) {
+    Scope *s = tc->current_scope;
+    if (s->count >= s->capacity) {
+        int new_cap = s->capacity * 2;
+        Symbol *next = ARENA_ARRAY(tc->arena, Symbol, (size_t)new_cap);
+        memcpy(next, s->symbols, sizeof(Symbol) * (size_t)s->count);
+        s->symbols = next;
+        s->capacity = new_cap;
+    }
+    s->symbols[s->count] = sym;
+    return &s->symbols[s->count++];
+}
+
+static HirStructDef *find_struct(TypeChecker *tc, InternedStr name) {
+    for (int i = 0; i < tc->struct_count; i++) {
+        if (tc->structs[i]->name == name) return tc->structs[i];
+    }
+    return NULL;
+}
+
+static HirType *find_typedef(const TypeChecker *tc, InternedStr alias) {
+    for (int i = 0; i < tc->typedef_count; i++) {
+        if (tc->typedefs[i].alias == alias) return tc->typedefs[i].target;
+    }
+    return NULL;
+}
+
+// ============================================================================
+// 3. AST TYPE -> CANONICAL HIR TYPE RESOLUTION
+// ============================================================================
+
+static HirType *resolve_ast_type(TypeChecker *tc, const AstType *ast_ty, Span span) {
+    if (!ast_ty) return tc->ty_error;
+
+    HirType *base = tc->ty_error;
+    switch (ast_ty->kind) {
+        case TYPE_VOID:   base = tc->ty_void; break;
+        case TYPE_CHAR:   base = tc->ty_char; break;
+        case TYPE_INT:    base = tc->ty_int; break;
+        case TYPE_FLOAT:  base = tc->ty_float; break;
+        case TYPE_DOUBLE: base = tc->ty_double; break;
+
+        case TYPE_POINTER: {
+            HirType *inner = resolve_ast_type(tc, ast_ty->pointee, span);
+            return make_pointer_type(tc->arena, inner, ast_ty->is_const);
+        }
+
+        case TYPE_ARRAY: {
+            HirType *elem = resolve_ast_type(tc, ast_ty->array.elem, span);
+            if (ast_ty->array.length <= 0) {
+                diag_emit(tc->diag, DIAG_ERROR, span,
+                          "array size must be greater than zero", "invalid array length");
+                return tc->ty_error;
+            }
+            return make_array_type(tc->arena, elem, ast_ty->array.length);
+        }
+
+        case TYPE_TYPEDEF_NAME: {
+            HirType *aliased = find_typedef(tc, ast_ty->typedef_name);
+            if (!aliased) {
+                char msg[128];
+                snprintf(msg, sizeof(msg), "use of undeclared type name `%s`", ast_ty->typedef_name);
+                diag_emit(tc->diag, DIAG_ERROR, span, msg, "unknown type alias");
+                return tc->ty_error;
+            }
+            base = aliased;
+            break;
+        }
+
+        case TYPE_STRUCT: {
+            HirStructDef *sdef = find_struct(tc, ast_ty->struct_name);
+            if (!sdef) {
+                char msg[128];
+                snprintf(msg, sizeof(msg), "use of undeclared struct `struct %s`", ast_ty->struct_name);
+                diag_emit(tc->diag, DIAG_ERROR, span, msg, "unknown struct type");
+                return tc->ty_error;
+            }
+            HirType *st = ARENA_NEW(tc->arena, HirType);
+            st->kind = HIR_TY_STRUCT;
+            st->is_const = ast_ty->is_const;
+            st->struct_def = sdef;
+            st->size = sdef->size;
+            st->align = sdef->align;
+            return st;
+        }
+    }
+
+    if (ast_ty->is_const && !base->is_const) {
+        HirType *copy = ARENA_NEW(tc->arena, HirType);
+        *copy = *base;
+        copy->is_const = true;
+        return copy;
+    }
+    return base;
+}
+
+// Allows assigning `0` (null), `void*`, or decaying `T[N]` arrays to `T*`
+static bool is_assignable(const HirType *target, const AstExpr *rhs_ast, const HirType *rhs_ty) {
+    if (target->kind == HIR_TY_ERROR || rhs_ty->kind == HIR_TY_ERROR) return true;
+    if (types_equal(target, rhs_ty)) return true;
+
+    // Numeric widening/coercion (int <-> float/double/char)
+    if (is_numeric_type(target) && is_numeric_type(rhs_ty)) return true;
+
+    if (target->kind == HIR_TY_POINTER) {
+        // C null pointer constant (`0`)
+        if (rhs_ast && rhs_ast->kind == EXPR_INT_LIT && rhs_ast->int_val == 0) return true;
+
+        // `void *` <-> `T *`
+        if (rhs_ty->kind == HIR_TY_POINTER &&
+            (rhs_ty->pointee->kind == HIR_TY_VOID || target->pointee->kind == HIR_TY_VOID)) {
+            return true;
+        }
+
+        // Fixed-size array `T[N]` decays to `T *`
+        if (rhs_ty->kind == HIR_TY_ARRAY &&
+            (types_equal(target->pointee, rhs_ty->array.elem) || target->pointee->kind == HIR_TY_VOID)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// ============================================================================
+// 4. EXPRESSION TYPE CHECKING & LOWERING
+// ============================================================================
+
+static HirExpr *check_expr(TypeChecker *tc, const AstExpr *expr) {
+    HirExpr *out = ARENA_NEW(tc->arena, HirExpr);
+    out->span = expr->span;
+    out->type = tc->ty_error;
+
+    switch (expr->kind) {
+        case EXPR_INT_LIT:
+            out->kind = HIR_EXPR_INT_LIT;
+            out->type = tc->ty_int;
+            out->int_val = expr->int_val;
+            return out;
+
+        case EXPR_FLOAT_LIT:
+            out->kind = HIR_EXPR_FLOAT_LIT;
+            out->type = tc->ty_float;
+            out->float_val = expr->float_val;
+            return out;
+
+        case EXPR_STRING_LIT:
+            out->kind = HIR_EXPR_STRING_LIT;
+            out->type = make_pointer_type(tc->arena, tc->ty_char, true);
+            out->str_val = expr->str_val;
+            return out;
+
+        case EXPR_IDENT: {
+            Symbol *sym = lookup_symbol(tc, expr->ident);
+            if (!sym) {
+                char msg[128];
+                snprintf(msg, sizeof(msg), "cannot find value `%s` in this scope", expr->ident);
+                diag_emit(tc->diag, DIAG_ERROR, expr->span, msg, "not found in this scope");
+                return out;
+            }
+            out->kind = HIR_EXPR_VAR;
+            out->type = sym->type;
+            out->is_lvalue = (sym->kind == SYM_VAR && sym->type->kind != HIR_TY_ARRAY);
+            out->var.name = sym->name;
+            out->var.local_id = sym->local_id;
+            return out;
+        }
+
+        case EXPR_UNARY: {
+            HirExpr *operand = check_expr(tc, expr->unary.operand);
+            if (operand->type->kind == HIR_TY_ERROR) return out;
+
+            if (expr->unary.op == TOKEN_AMPERSAND) {
+                if (!operand->is_lvalue && operand->type->kind != HIR_TY_ARRAY) {
+                    diag_emit(tc->diag, DIAG_ERROR, expr->span,
+                              "cannot take address of temporary rvalue expression",
+                              "not an lvalue");
+                    return out;
+                }
+                out->kind = HIR_EXPR_ADDR_OF;
+                out->type = make_pointer_type(tc->arena, operand->type, false);
+                out->unary.op = TOKEN_AMPERSAND;
+                out->unary.operand = operand;
+                return out;
+            }
+
+            if (expr->unary.op == TOKEN_STAR) {
+                if (operand->type->kind != HIR_TY_POINTER && operand->type->kind != HIR_TY_ARRAY) {
+                    char ty_buf[128], msg[256];
+                    format_type_name(operand->type, ty_buf, sizeof(ty_buf));
+                    snprintf(msg, sizeof(msg), "type `%s` cannot be dereferenced", ty_buf);
+                    diag_emit(tc->diag, DIAG_ERROR, expr->span, msg, "cannot dereference non-pointer");
+                    return out;
+                }
+                HirType *pointee = (operand->type->kind == HIR_TY_ARRAY)
+                                       ? operand->type->array.elem
+                                       : operand->type->pointee;
+                out->kind = HIR_EXPR_DEREF;
+                out->type = pointee;
+                out->is_lvalue = true;
+                out->unary.op = TOKEN_STAR;
+                out->unary.operand = operand;
+                return out;
+            }
+
+            if (!is_numeric_type(operand->type)) {
+                char ty_buf[128], msg[256];
+                format_type_name(operand->type, ty_buf, sizeof(ty_buf));
+                snprintf(msg, sizeof(msg), "cannot apply unary operator to type `%s`", ty_buf);
+                diag_emit(tc->diag, DIAG_ERROR, expr->span, msg, "invalid operand type");
+                return out;
+            }
+
+            out->kind = HIR_EXPR_UNARY;
+            out->type = (expr->unary.op == TOKEN_BANG) ? tc->ty_int : operand->type;
+            out->unary.op = expr->unary.op;
+            out->unary.operand = operand;
+            return out;
+        }
+
+        case EXPR_POST_INC: {
+            HirExpr *target = check_expr(tc, expr->post_inc.target);
+            if (target->type->kind == HIR_TY_ERROR) return out;
+            if (!target->is_lvalue) {
+                diag_emit(tc->diag, DIAG_ERROR, expr->post_inc.target->span,
+                          "cannot increment/decrement non-lvalue expression", "invalid target");
+                return out;
+            }
+            if (!is_numeric_type(target->type) && target->type->kind != HIR_TY_POINTER) {
+                diag_emit(tc->diag, DIAG_ERROR, expr->span,
+                          "cannot apply `++`/`--` to this type", "invalid operand type");
+                return out;
+            }
+            // Desugar `i++` / `i--` into `i += 1` / `i -= 1` in HIR
+            HirExpr *one = ARENA_NEW(tc->arena, HirExpr);
+            one->kind = HIR_EXPR_INT_LIT;
+            one->type = tc->ty_int;
+            one->span = expr->span;
+            one->int_val = 1;
+
+            out->kind = HIR_EXPR_ASSIGN;
+            out->type = target->type;
+            out->assign.op = (expr->post_inc.op == TOKEN_PLUS_PLUS) ? TOKEN_PLUS_EQUAL : TOKEN_MINUS_EQUAL;
+            out->assign.target = target;
+            out->assign.value = one;
+            return out;
+        }
+
+        case EXPR_BINARY: {
+            HirExpr *lhs = check_expr(tc, expr->binary.lhs);
+            HirExpr *rhs = check_expr(tc, expr->binary.rhs);
+            if (lhs->type->kind == HIR_TY_ERROR || rhs->type->kind == HIR_TY_ERROR) return out;
+
+            TokenType op = expr->binary.op;
+
+            if (op == TOKEN_EQUAL_EQUAL || op == TOKEN_BANG_EQUAL) {
+                if (!is_assignable(lhs->type, expr->binary.rhs, rhs->type) &&
+                    !is_assignable(rhs->type, expr->binary.lhs, lhs->type)) {
+                    char lbuf[128], rbuf[128], msg[320];
+                    format_type_name(lhs->type, lbuf, sizeof(lbuf));
+                    format_type_name(rhs->type, rbuf, sizeof(rbuf));
+                    snprintf(msg, sizeof(msg), "cannot compare `%s` with `%s`", lbuf, rbuf);
+                    diag_emit(tc->diag, DIAG_ERROR, expr->span, msg, "mismatched types in comparison");
+                    return out;
+                }
+                out->kind = HIR_EXPR_BINARY;
+                out->type = tc->ty_int;
+                out->binary.op = op;
+                out->binary.lhs = lhs;
+                out->binary.rhs = rhs;
+                return out;
+            }
+
+            // Pointer/array arithmetic: `ptr + int` or `arr + int`
+            if ((op == TOKEN_PLUS || op == TOKEN_MINUS) &&
+                (lhs->type->kind == HIR_TY_POINTER || lhs->type->kind == HIR_TY_ARRAY) &&
+                is_integer_type(rhs->type)) {
+                HirType *ptr_ty = (lhs->type->kind == HIR_TY_ARRAY)
+                                      ? make_pointer_type(tc->arena, lhs->type->array.elem, false)
+                                      : lhs->type;
+                out->kind = HIR_EXPR_BINARY;
+                out->type = ptr_ty;
+                out->binary.op = op;
+                out->binary.lhs = lhs;
+                out->binary.rhs = rhs;
+                return out;
+            }
+
+            if (!is_numeric_type(lhs->type) || !is_numeric_type(rhs->type)) {
+                char lbuf[128], rbuf[128], msg[320];
+                format_type_name(lhs->type, lbuf, sizeof(lbuf));
+                format_type_name(rhs->type, rbuf, sizeof(rbuf));
+                snprintf(msg, sizeof(msg), "cannot apply binary operator to `%s` and `%s`", lbuf, rbuf);
+                diag_emit(tc->diag, DIAG_ERROR, expr->span, msg, "invalid operand types");
+                return out;
+            }
+
+            out->kind = HIR_EXPR_BINARY;
+            if (op == TOKEN_LT || op == TOKEN_LT_EQUAL ||
+                op == TOKEN_GT || op == TOKEN_GT_EQUAL ||
+                op == TOKEN_AMP_AMP || op == TOKEN_PIPE_PIPE) {
+                out->type = tc->ty_int;
+            } else if (lhs->type->kind == HIR_TY_DOUBLE || rhs->type->kind == HIR_TY_DOUBLE) {
+                out->type = tc->ty_double;
+            } else if (lhs->type->kind == HIR_TY_FLOAT || rhs->type->kind == HIR_TY_FLOAT) {
+                out->type = tc->ty_float;
+            } else {
+                out->type = tc->ty_int;
+            }
+            out->binary.op = op;
+            out->binary.lhs = lhs;
+            out->binary.rhs = rhs;
+            return out;
+        }
+
+        case EXPR_ASSIGN: {
+            HirExpr *target = check_expr(tc, expr->assign.target);
+            HirExpr *val = check_expr(tc, expr->assign.value);
+            if (target->type->kind == HIR_TY_ERROR || val->type->kind == HIR_TY_ERROR) return out;
+
+            if (!target->is_lvalue) {
+                diag_emit(tc->diag, DIAG_ERROR, expr->assign.target->span,
+                          "cannot assign to non-lvalue expression", "invalid assignment target");
+                return out;
+            }
+
+            if (target->type->is_const) {
+                diag_emit(tc->diag, DIAG_ERROR, expr->assign.target->span,
+                          "cannot assign to `const`-qualified variable", "cannot mutate const");
+                return out;
+            }
+
+            if (!is_assignable(target->type, expr->assign.value, val->type)) {
+                char tbuf[128], vbuf[128], msg[320];
+                format_type_name(target->type, tbuf, sizeof(tbuf));
+                format_type_name(val->type, vbuf, sizeof(vbuf));
+                snprintf(msg, sizeof(msg), "mismatched types: expected `%s`, found `%s`", tbuf, vbuf);
+                diag_emit(tc->diag, DIAG_ERROR, expr->assign.value->span, msg, "incompatible type");
+                return out;
+            }
+
+            out->kind = HIR_EXPR_ASSIGN;
+            out->type = target->type;
+            out->assign.op = expr->assign.op;
+            out->assign.target = target;
+            out->assign.value = val;
+            return out;
+        }
+
+        case EXPR_MEMBER: {
+            HirExpr *obj = check_expr(tc, expr->member.object);
+            if (obj->type->kind == HIR_TY_ERROR) return out;
+
+            HirType *struct_ty = obj->type;
+
+            if (expr->member.is_arrow) {
+                if (obj->type->kind != HIR_TY_POINTER ||
+                    obj->type->pointee->kind != HIR_TY_STRUCT) {
+                    char tbuf[128], msg[256];
+                    format_type_name(obj->type, tbuf, sizeof(tbuf));
+                    snprintf(msg, sizeof(msg),
+                             "cannot apply `->` operator to type `%s` (expected pointer to struct)", tbuf);
+                    diag_emit(tc->diag, DIAG_ERROR, expr->member.object->span, msg, "not a struct pointer");
+                    return out;
+                }
+                HirExpr *deref = ARENA_NEW(tc->arena, HirExpr);
+                deref->kind = HIR_EXPR_DEREF;
+                deref->span = expr->member.object->span;
+                deref->type = obj->type->pointee;
+                deref->is_lvalue = true;
+                deref->unary.op = TOKEN_STAR;
+                deref->unary.operand = obj;
+                obj = deref;
+                struct_ty = deref->type;
+            } else if (obj->type->kind != HIR_TY_STRUCT) {
+                char tbuf[128], msg[256];
+                format_type_name(obj->type, tbuf, sizeof(tbuf));
+                snprintf(msg, sizeof(msg),
+                         "request for member `%s` in something not a structure (`%s`)",
+                         expr->member.field, tbuf);
+                diag_emit(tc->diag, DIAG_ERROR, expr->span, msg, "not a struct");
+                return out;
+            }
+
+            HirStructDef *sdef = struct_ty->struct_def;
+            HirField *matched_field = NULL;
+            for (int i = 0; i < sdef->field_count; i++) {
+                if (sdef->fields[i].name == expr->member.field) {
+                    matched_field = &sdef->fields[i];
+                    break;
+                }
+            }
+
+            if (!matched_field) {
+                char msg[256];
+                snprintf(msg, sizeof(msg), "no field `%s` on type `struct %s`",
+                         expr->member.field, sdef->name);
+                diag_emit(tc->diag, DIAG_ERROR, expr->span, msg, "unknown field");
+                return out;
+            }
+
+            out->kind = HIR_EXPR_FIELD;
+            out->type = matched_field->type;
+            out->is_lvalue = obj->is_lvalue;
+            out->field.base = obj;
+            out->field.field = matched_field;
+            return out;
+        }
+
+        case EXPR_CALL: {
+            if (expr->call.callee->kind != EXPR_IDENT) {
+                diag_emit(tc->diag, DIAG_ERROR, expr->call.callee->span,
+                          "indirect function pointer calls are not yet supported", "expected function name");
+                return out;
+            }
+
+            InternedStr fn_name = expr->call.callee->ident;
+            Symbol *sym = lookup_symbol(tc, fn_name);
+            if (!sym || sym->kind != SYM_FUNC) {
+                char msg[128];
+                snprintf(msg, sizeof(msg), "cannot find function `%s` in this scope", fn_name);
+                diag_emit(tc->diag, DIAG_ERROR, expr->call.callee->span, msg, "undeclared function");
+                return out;
+            }
+
+            HirFunction *fn = sym->func_def;
+            if (expr->call.arg_count != fn->param_count) {
+                char msg[160];
+                snprintf(msg, sizeof(msg),
+                         "this function takes %d argument(s) but %d argument(s) were supplied",
+                         fn->param_count, expr->call.arg_count);
+                diag_emit(tc->diag, DIAG_ERROR, expr->span, msg, "wrong number of arguments");
+                return out;
+            }
+
+            HirExpr **args = NULL;
+            if (expr->call.arg_count > 0) {
+                args = ARENA_ARRAY(tc->arena, HirExpr *, (size_t)expr->call.arg_count);
+                for (int i = 0; i < expr->call.arg_count; i++) {
+                    args[i] = check_expr(tc, expr->call.args[i]);
+                    if (!is_assignable(fn->params[i].type, expr->call.args[i], args[i]->type)) {
+                        char ebuf[128], fbuf[128], msg[320];
+                        format_type_name(fn->params[i].type, ebuf, sizeof(ebuf));
+                        format_type_name(args[i]->type, fbuf, sizeof(fbuf));
+                        snprintf(msg, sizeof(msg),
+                                 "mismatched argument type: expected `%s`, found `%s`", ebuf, fbuf);
+                        diag_emit(tc->diag, DIAG_ERROR, expr->call.args[i]->span, msg, "wrong argument type");
+                    }
+                }
+            }
+
+            out->kind = HIR_EXPR_CALL;
+            out->type = fn->return_type;
+            out->call.func_name = fn_name;
+            out->call.args = args;
+            out->call.arg_count = expr->call.arg_count;
+            return out;
+        }
+
+        case EXPR_INDEX: {
+            HirExpr *arr = check_expr(tc, expr->index.array);
+            HirExpr *idx = check_expr(tc, expr->index.index);
+            if (arr->type->kind != HIR_TY_POINTER && arr->type->kind != HIR_TY_ARRAY) {
+                diag_emit(tc->diag, DIAG_ERROR, expr->index.array->span,
+                          "cannot index into non-pointer/non-array value", "expected pointer or array");
+                return out;
+            }
+            if (!is_integer_type(idx->type)) {
+                diag_emit(tc->diag, DIAG_ERROR, expr->index.index->span,
+                          "array index must be an integer", "expected integer index");
+                return out;
+            }
+
+            // Decay `T[N]` array into `T*` pointer for `*(arr + idx)` lowering
+            HirType *ptr_ty = (arr->type->kind == HIR_TY_ARRAY)
+                                  ? make_pointer_type(tc->arena, arr->type->array.elem, false)
+                                  : arr->type;
+
+            HirExpr *add = ARENA_NEW(tc->arena, HirExpr);
+            add->kind = HIR_EXPR_BINARY;
+            add->span = expr->span;
+            add->type = ptr_ty;
+            add->binary.op = TOKEN_PLUS;
+            add->binary.lhs = arr;
+            add->binary.rhs = idx;
+
+            out->kind = HIR_EXPR_DEREF;
+            out->type = ptr_ty->pointee;
+            out->is_lvalue = (ptr_ty->pointee->kind != HIR_TY_ARRAY);
+            out->unary.op = TOKEN_STAR;
+            out->unary.operand = add;
+            return out;
+        }
+    }
+    return out;
+}
+
+// ============================================================================
+// 5. STATEMENT TYPE CHECKING & LOWERING (Including `for` Loop Desugaring)
+// ============================================================================
+
+static HirStmt *check_stmt(TypeChecker *tc, const AstStmt *stmt) {
+    HirStmt *out = ARENA_NEW(tc->arena, HirStmt);
+    out->span = stmt->span;
+
+    switch (stmt->kind) {
+        case STMT_BLOCK: {
+            push_scope(tc);
+            out->kind = HIR_STMT_BLOCK;
+            out->block.stmt_count = stmt->block.stmt_count;
+            if (stmt->block.stmt_count > 0) {
+                out->block.stmts = ARENA_ARRAY(tc->arena, HirStmt *, (size_t)stmt->block.stmt_count);
+                for (int i = 0; i < stmt->block.stmt_count; i++) {
+                    out->block.stmts[i] = check_stmt(tc, stmt->block.stmts[i]);
+                }
+            }
+            pop_scope(tc);
+            return out;
+        }
+
+        case STMT_VAR_DECL: {
+            HirType *var_ty = resolve_ast_type(tc, stmt->var_decl.type, stmt->span);
+            if (var_ty->kind == HIR_TY_VOID) {
+                diag_emit(tc->diag, DIAG_ERROR, stmt->span,
+                          "variable declared with incomplete type `void`", "cannot have type `void`");
+                var_ty = tc->ty_error;
+            }
+
+            if (lookup_in_current_scope(tc, stmt->var_decl.name)) {
+                char msg[128];
+                snprintf(msg, sizeof(msg), "redefinition of variable `%s` in the same scope",
+                         stmt->var_decl.name);
+                diag_emit(tc->diag, DIAG_ERROR, stmt->span, msg, "redefined here");
+            }
+
+            HirExpr *init_hir = NULL;
+            if (stmt->var_decl.init) {
+                init_hir = check_expr(tc, stmt->var_decl.init);
+                if (!is_assignable(var_ty, stmt->var_decl.init, init_hir->type)) {
+                    char tbuf[128], ibuf[128], msg[320];
+                    format_type_name(var_ty, tbuf, sizeof(tbuf));
+                    format_type_name(init_hir->type, ibuf, sizeof(ibuf));
+                    snprintf(msg, sizeof(msg),
+                             "mismatched types in variable initializer: expected `%s`, found `%s`",
+                             tbuf, ibuf);
+                    diag_emit(tc->diag, DIAG_ERROR, stmt->var_decl.init->span, msg, "incompatible initializer");
+                }
+            }
+
+            uint32_t id = tc->next_local_id++;
+            insert_symbol(tc, (Symbol){
+                .name = stmt->var_decl.name,
+                .kind = SYM_VAR,
+                .type = var_ty,
+                .local_id = id,
+                .span = stmt->span
+            });
+
+            out->kind = HIR_STMT_LOCAL_DECL;
+            out->local_decl.name = stmt->var_decl.name;
+            out->local_decl.local_id = id;
+            out->local_decl.type = var_ty;
+            out->local_decl.init = init_hir;
+            return out;
+        }
+
+        case STMT_IF: {
+            HirExpr *cond = check_expr(tc, stmt->if_stmt.cond);
+            if (cond->type->kind == HIR_TY_STRUCT || cond->type->kind == HIR_TY_VOID) {
+                diag_emit(tc->diag, DIAG_ERROR, stmt->if_stmt.cond->span,
+                          "`if` condition must be a scalar (integer, float, or pointer)",
+                          "invalid condition type");
+            }
+            out->kind = HIR_STMT_IF;
+            out->if_stmt.cond = cond;
+            out->if_stmt.then_branch = check_stmt(tc, stmt->if_stmt.then_branch);
+            out->if_stmt.else_branch = stmt->if_stmt.else_branch
+                                           ? check_stmt(tc, stmt->if_stmt.else_branch)
+                                           : NULL;
+            return out;
+        }
+
+        case STMT_WHILE: {
+            HirExpr *cond = check_expr(tc, stmt->while_stmt.cond);
+            if (cond->type->kind == HIR_TY_STRUCT || cond->type->kind == HIR_TY_VOID) {
+                diag_emit(tc->diag, DIAG_ERROR, stmt->while_stmt.cond->span,
+                          "`while` condition must be a scalar (integer, float, or pointer)",
+                          "invalid condition type");
+            }
+            out->kind = HIR_STMT_WHILE;
+            out->while_stmt.cond = cond;
+            out->while_stmt.body = check_stmt(tc, stmt->while_stmt.body);
+            return out;
+        }
+
+        case STMT_FOR: {
+            // Rust-style HIR desugaring:
+            // `for (init; cond; step) body`  ==>  `{ init; while (cond) { body; step; } }`
+            push_scope(tc);
+
+            HirStmt *init_hir = stmt->for_stmt.init ? check_stmt(tc, stmt->for_stmt.init) : NULL;
+
+            HirExpr *cond_hir = NULL;
+            if (stmt->for_stmt.cond) {
+                cond_hir = check_expr(tc, stmt->for_stmt.cond);
+                if (cond_hir->type->kind == HIR_TY_STRUCT || cond_hir->type->kind == HIR_TY_VOID) {
+                    diag_emit(tc->diag, DIAG_ERROR, stmt->for_stmt.cond->span,
+                              "`for` condition must be a scalar", "invalid condition type");
+                }
+            } else {
+                cond_hir = ARENA_NEW(tc->arena, HirExpr);
+                cond_hir->kind = HIR_EXPR_INT_LIT;
+                cond_hir->type = tc->ty_int;
+                cond_hir->span = stmt->span;
+                cond_hir->int_val = 1;
+            }
+
+            HirStmt *body_hir = check_stmt(tc, stmt->for_stmt.body);
+
+            HirStmt *step_hir = NULL;
+            if (stmt->for_stmt.step) {
+                step_hir = ARENA_NEW(tc->arena, HirStmt);
+                step_hir->kind = HIR_STMT_EXPR;
+                step_hir->span = stmt->for_stmt.step->span;
+                step_hir->expr_stmt.expr = check_expr(tc, stmt->for_stmt.step);
+            }
+
+            pop_scope(tc);
+
+            // Build inner loop block `{ body; step; }`
+            HirStmt *loop_body = body_hir;
+            if (step_hir) {
+                loop_body = ARENA_NEW(tc->arena, HirStmt);
+                loop_body->kind = HIR_STMT_BLOCK;
+                loop_body->span = stmt->span;
+                loop_body->block.stmt_count = 2;
+                loop_body->block.stmts = ARENA_ARRAY(tc->arena, HirStmt *, 2);
+                loop_body->block.stmts[0] = body_hir;
+                loop_body->block.stmts[1] = step_hir;
+            }
+
+            HirStmt *while_hir = ARENA_NEW(tc->arena, HirStmt);
+            while_hir->kind = HIR_STMT_WHILE;
+            while_hir->span = stmt->span;
+            while_hir->while_stmt.cond = cond_hir;
+            while_hir->while_stmt.body = loop_body;
+
+            out->kind = HIR_STMT_BLOCK;
+            if (init_hir) {
+                out->block.stmt_count = 2;
+                out->block.stmts = ARENA_ARRAY(tc->arena, HirStmt *, 2);
+                out->block.stmts[0] = init_hir;
+                out->block.stmts[1] = while_hir;
+            } else {
+                out->block.stmt_count = 1;
+                out->block.stmts = ARENA_ARRAY(tc->arena, HirStmt *, 1);
+                out->block.stmts[0] = while_hir;
+            }
+            return out;
+        }
+
+        case STMT_RETURN: {
+            HirType *expected = tc->current_func->return_type;
+            HirExpr *val = NULL;
+
+            if (stmt->return_stmt.value) {
+                val = check_expr(tc, stmt->return_stmt.value);
+                if (expected->kind == HIR_TY_VOID) {
+                    diag_emit(tc->diag, DIAG_ERROR, stmt->return_stmt.value->span,
+                              "`return` with a value in function returning `void`",
+                              "unexpected return value");
+                } else if (!is_assignable(expected, stmt->return_stmt.value, val->type)) {
+                    char ebuf[128], fbuf[128], msg[320];
+                    format_type_name(expected, ebuf, sizeof(ebuf));
+                    format_type_name(val->type, fbuf, sizeof(fbuf));
+                    snprintf(msg, sizeof(msg),
+                             "mismatched return type: expected `%s`, found `%s`", ebuf, fbuf);
+                    diag_emit(tc->diag, DIAG_ERROR, stmt->return_stmt.value->span, msg, "wrong return type");
+                }
+            } else if (expected->kind != HIR_TY_VOID && expected->kind != HIR_TY_ERROR) {
+                char ebuf[128], msg[256];
+                format_type_name(expected, ebuf, sizeof(ebuf));
+                snprintf(msg, sizeof(msg), "non-void function must return a value of type `%s`", ebuf);
+                diag_emit(tc->diag, DIAG_ERROR, stmt->span, msg, "missing return value");
+            }
+
+            out->kind = HIR_STMT_RETURN;
+            out->return_stmt.value = val;
+            return out;
+        }
+
+        case STMT_EXPR:
+            out->kind = HIR_STMT_EXPR;
+            out->expr_stmt.expr = check_expr(tc, stmt->expr_stmt.expr);
+            return out;
+    }
+    return out;
+}
+
+// ============================================================================
+// 6. TOP-LEVEL TRANSLATION UNIT PASSES
+// ============================================================================
+
+HirModule *typeck_lower_ast(const AstTranslationUnit *tu, Arena *hir_arena,
+                            StringInterner *interner, DiagEngine *diag) {
+    TypeChecker tc;
+    memset(&tc, 0, sizeof(TypeChecker));
+    tc.arena = hir_arena;
+    tc.interner = interner;
+    tc.diag = diag;
+
+    tc.ty_error  = make_primitive_type(hir_arena, HIR_TY_ERROR,  0, 1);
+    tc.ty_void   = make_primitive_type(hir_arena, HIR_TY_VOID,   0, 1);
+    tc.ty_char   = make_primitive_type(hir_arena, HIR_TY_CHAR,   1, 1);
+    tc.ty_int    = make_primitive_type(hir_arena, HIR_TY_INT,    4, 4);
+    tc.ty_float  = make_primitive_type(hir_arena, HIR_TY_FLOAT,  4, 4);
+    tc.ty_double = make_primitive_type(hir_arena, HIR_TY_DOUBLE, 8, 8);
+
+    tc.struct_cap = 32;
+    tc.structs = ARENA_ARRAY(hir_arena, HirStructDef *, 32);
+
+    push_scope(&tc); // Global scope
+
+    // Pass 1: Pre-register all struct tags & top-level typedefs
+    for (int i = 0; i < tu->decl_count; i++) {
+        const AstDecl *d = tu->decls[i];
+        if (d->kind == DECL_STRUCT) {
+            if (find_struct(&tc, d->name)) {
+                char msg[128];
+                snprintf(msg, sizeof(msg), "redefinition of `struct %s`", d->name);
+                diag_emit(diag, DIAG_ERROR, d->span, msg, "redefined here");
+                continue;
+            }
+            HirStructDef *sdef = ARENA_NEW(hir_arena, HirStructDef);
+            sdef->name = d->name;
+            sdef->span = d->span;
+            tc.structs[tc.struct_count++] = sdef;
+        } else if (d->kind == DECL_TYPEDEF) {
+            HirType *target = resolve_ast_type(&tc, d->typedef_target, d->span);
+            if (tc.typedef_count < 256) {
+                tc.typedefs[tc.typedef_count++] = (TypedefEntry){ d->name, target };
+            }
+        }
+    }
+
+    // Pass 2: Resolve struct fields and compute x86_64 byte offsets, size, and alignment
+    for (int i = 0; i < tu->decl_count; i++) {
+        const AstDecl *d = tu->decls[i];
+        if (d->kind != DECL_STRUCT) continue;
+
+        HirStructDef *sdef = find_struct(&tc, d->name);
+        if (!sdef || sdef->is_complete) continue;
+
+        int fcount = d->struct_decl.field_count;
+        sdef->field_count = fcount;
+        if (fcount > 0) {
+            sdef->fields = ARENA_ARRAY(hir_arena, HirField, (size_t)fcount);
+        }
+
+        size_t offset = 0;
+        size_t max_align = 1;
+
+        for (int f = 0; f < fcount; f++) {
+            AstField af = d->struct_decl.fields[f];
+            HirType *fty = resolve_ast_type(&tc, af.type, af.span);
+
+            if (fty->kind == HIR_TY_STRUCT && !fty->struct_def->is_complete) {
+                char msg[160];
+                snprintf(msg, sizeof(msg),
+                         "field `%s` has incomplete type `struct %s` (infinite size)",
+                         af.name, fty->struct_def->name);
+                diag_emit(diag, DIAG_ERROR, af.span, msg, "incomplete type");
+                fty = tc.ty_error;
+            }
+
+            offset = align_up_sz(offset, fty->align);
+            sdef->fields[f] = (HirField){
+                .name = af.name,
+                .type = fty,
+                .offset = offset,
+                .span = af.span
+            };
+            offset += fty->size;
+            if (fty->align > max_align) max_align = fty->align;
+        }
+
+        sdef->align = max_align;
+        sdef->size = align_up_sz(offset, max_align);
+        sdef->is_complete = true;
+    }
+
+    // Pass 3: Register all function signatures in global scope
+    HirFunction **funcs = ARENA_ARRAY(hir_arena, HirFunction *, (size_t)(tu->decl_count > 0 ? tu->decl_count : 1));
+    int fn_count = 0;
+
+    for (int i = 0; i < tu->decl_count; i++) {
+        const AstDecl *d = tu->decls[i];
+        if (d->kind != DECL_FUNCTION) continue;
+
+        HirFunction *fn = ARENA_NEW(hir_arena, HirFunction);
+        fn->name = d->name;
+        fn->span = d->span;
+        fn->return_type = resolve_ast_type(&tc, d->func.return_type, d->span);
+        fn->param_count = d->func.param_count;
+
+        if (fn->param_count > 0) {
+            fn->params = ARENA_ARRAY(hir_arena, HirParam, (size_t)fn->param_count);
+            for (int p = 0; p < fn->param_count; p++) {
+                fn->params[p].name = d->func.params[p].name;
+                fn->params[p].type = resolve_ast_type(&tc, d->func.params[p].type, d->func.params[p].span);
+                fn->params[p].local_id = (uint32_t)p;
+            }
+        }
+
+        insert_symbol(&tc, (Symbol){
+            .name = fn->name,
+            .kind = SYM_FUNC,
+            .type = fn->return_type,
+            .func_def = fn,
+            .span = fn->span
+        });
+
+        funcs[fn_count++] = fn;
+    }
+
+    // Pass 4: Type-check function bodies and lower AST statements/expressions to HIR
+    int fn_idx = 0;
+    for (int i = 0; i < tu->decl_count; i++) {
+        const AstDecl *d = tu->decls[i];
+        if (d->kind != DECL_FUNCTION) continue;
+
+        HirFunction *fn = funcs[fn_idx++];
+        if (!d->func.body) continue;
+
+        tc.current_func = fn;
+        tc.next_local_id = (uint32_t)fn->param_count;
+
+        push_scope(&tc);
+        for (int p = 0; p < fn->param_count; p++) {
+            insert_symbol(&tc, (Symbol){
+                .name = fn->params[p].name,
+                .kind = SYM_VAR,
+                .type = fn->params[p].type,
+                .local_id = fn->params[p].local_id,
+                .span = d->func.params[p].span
+            });
+        }
+
+        fn->body = check_stmt(&tc, d->func.body);
+        fn->local_count = tc.next_local_id;
+        pop_scope(&tc);
+    }
+
+    pop_scope(&tc);
+
+    HirModule *mod = ARENA_NEW(hir_arena, HirModule);
+    mod->structs = tc.structs;
+    mod->struct_count = tc.struct_count;
+    mod->functions = funcs;
+    mod->function_count = fn_count;
+    return mod;
+}
+
+// ============================================================================
+// 7. HIR PRETTY-PRINTER
+// ============================================================================
+
+static void hir_print_expr(const HirExpr *e) {
+    char ty_buf[128];
+    format_type_name(e->type, ty_buf, sizeof(ty_buf));
+
+    switch (e->kind) {
+        case HIR_EXPR_INT_LIT:    printf("%lld: %s", e->int_val, ty_buf); break;
+        case HIR_EXPR_FLOAT_LIT:  printf("%g: %s", e->float_val, ty_buf); break;
+        case HIR_EXPR_STRING_LIT: printf("\"%s\": %s", e->str_val, ty_buf); break;
+        case HIR_EXPR_VAR:        printf("%s#%u: %s", e->var.name, e->var.local_id, ty_buf); break;
+        case HIR_EXPR_ADDR_OF:
+            printf("(&"); hir_print_expr(e->unary.operand); printf("): %s", ty_buf); break;
+        case HIR_EXPR_DEREF:
+            printf("(*"); hir_print_expr(e->unary.operand); printf("): %s", ty_buf); break;
+        case HIR_EXPR_UNARY:
+            printf("(%.*s", e->span.length, e->span.start); hir_print_expr(e->unary.operand); printf("): %s", ty_buf); break;
+        case HIR_EXPR_BINARY:
+            printf("("); hir_print_expr(e->binary.lhs);
+            printf(" %.*s ", e->span.length, e->span.start);
+            hir_print_expr(e->binary.rhs); printf("): %s", ty_buf); break;
+        case HIR_EXPR_ASSIGN:
+            printf("("); hir_print_expr(e->assign.target);
+            printf(" %.*s ", e->span.length, e->span.start);
+            hir_print_expr(e->assign.value); printf("): %s", ty_buf); break;
+        case HIR_EXPR_FIELD:
+            printf("("); hir_print_expr(e->field.base);
+            printf(".%s [offset +%zu]): %s", e->field.field->name, e->field.field->offset, ty_buf); break;
+        case HIR_EXPR_CALL:
+            printf("%s(", e->call.func_name);
+            for (int i = 0; i < e->call.arg_count; i++) {
+                if (i > 0) printf(", ");
+                hir_print_expr(e->call.args[i]);
+            }
+            printf("): %s", ty_buf);
+            break;
+    }
+}
+
+static void hir_print_stmt(const HirStmt *s, int depth) {
+    if (!s) return;
+    for (int i = 0; i < depth; i++) printf("  ");
+
+    switch (s->kind) {
+        case HIR_STMT_BLOCK:
+            printf("HirBlock {\n");
+            for (int i = 0; i < s->block.stmt_count; i++) hir_print_stmt(s->block.stmts[i], depth + 1);
+            for (int i = 0; i < depth; i++) printf("  ");
+            printf("}\n");
+            break;
+        case HIR_STMT_LOCAL_DECL: {
+            char ty_buf[128];
+            format_type_name(s->local_decl.type, ty_buf, sizeof(ty_buf));
+            printf("LocalDecl %s#%u: %s", s->local_decl.name, s->local_decl.local_id, ty_buf);
+            if (s->local_decl.init) { printf(" = "); hir_print_expr(s->local_decl.init); }
+            printf("\n");
+            break;
+        }
+        case HIR_STMT_IF:
+            printf("HirIf ("); hir_print_expr(s->if_stmt.cond); printf(")\n");
+            hir_print_stmt(s->if_stmt.then_branch, depth + 1);
+            if (s->if_stmt.else_branch) {
+                for (int i = 0; i < depth; i++) printf("  ");
+                printf("Else\n");
+                hir_print_stmt(s->if_stmt.else_branch, depth + 1);
+            }
+            break;
+        case HIR_STMT_WHILE:
+            printf("HirWhile ("); hir_print_expr(s->while_stmt.cond); printf(")\n");
+            hir_print_stmt(s->while_stmt.body, depth + 1);
+            break;
+        case HIR_STMT_RETURN:
+            printf("HirReturn");
+            if (s->return_stmt.value) { printf(" "); hir_print_expr(s->return_stmt.value); }
+            printf("\n");
+            break;
+        case HIR_STMT_EXPR:
+            printf("HirExpr: "); hir_print_expr(s->expr_stmt.expr); printf("\n");
+            break;
+    }
+}
+
+void hir_print(const HirModule *mod) {
+    for (int i = 0; i < mod->struct_count; i++) {
+        const HirStructDef *s = mod->structs[i];
+        printf("HirStruct `struct %s` (size = %zu bytes, align = %zu bytes) {\n",
+               s->name, s->size, s->align);
+        for (int f = 0; f < s->field_count; f++) {
+            char ty_buf[128];
+            format_type_name(s->fields[f].type, ty_buf, sizeof(ty_buf));
+            printf("  +%02zu: %s %s (size %zu)\n",
+                   s->fields[f].offset, ty_buf, s->fields[f].name, s->fields[f].type->size);
+        }
+        printf("}\n\n");
+    }
+
+    for (int i = 0; i < mod->function_count; i++) {
+        const HirFunction *fn = mod->functions[i];
+        char rbuf[128];
+        format_type_name(fn->return_type, rbuf, sizeof(rbuf));
+        printf("HirFunc `%s` (locals = %u) -> %s\n", fn->name, fn->local_count, rbuf);
+        if (fn->body) hir_print_stmt(fn->body, 1);
+        printf("\n");
+    }
+}

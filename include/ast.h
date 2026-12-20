@@ -1,0 +1,230 @@
+#ifndef COMPILER_AST_H
+#define COMPILER_AST_H
+
+#include "arena.h"
+#include "lexer.h"
+#include "pp.h"
+#include "diag.h"
+#include <stdbool.h>
+
+// ============================================================================
+// 1. C TYPES (int, char, void, struct T, pointers T*, arrays T[N], typedefs)
+// ============================================================================
+
+typedef enum {
+    TYPE_VOID,
+    TYPE_CHAR,
+    TYPE_INT,
+    TYPE_FLOAT,
+    TYPE_DOUBLE,
+    TYPE_STRUCT,
+    TYPE_POINTER,
+    TYPE_ARRAY,
+    TYPE_TYPEDEF_NAME
+} AstTypeKind;
+
+typedef struct AstType {
+    AstTypeKind kind;
+    bool is_const;
+    union {
+        InternedStr struct_name;   // TYPE_STRUCT
+        InternedStr typedef_name;  // TYPE_TYPEDEF_NAME
+        struct AstType *pointee;   // TYPE_POINTER
+        struct {
+            struct AstType *elem;
+            int length;            // Fixed array length (e.g. 10 in `int arr[10]`)
+        } array;
+    };
+} AstType;
+
+// ============================================================================
+// 2. EXPRESSIONS
+// ============================================================================
+
+typedef enum {
+    EXPR_INT_LIT,
+    EXPR_FLOAT_LIT,
+    EXPR_STRING_LIT,
+    EXPR_IDENT,
+    EXPR_UNARY,
+    EXPR_POST_INC,    // i++ or i--
+    EXPR_BINARY,
+    EXPR_ASSIGN,
+    EXPR_CALL,
+    EXPR_MEMBER,      // obj.field or ptr->field
+    EXPR_INDEX        // arr[idx]
+} AstExprKind;
+
+typedef struct AstExpr {
+    AstExprKind kind;
+    Span span;
+    union {
+        long long int_val;
+        double float_val;
+        InternedStr str_val;
+        InternedStr ident;
+
+        struct {
+            TokenType op;      // TOKEN_MINUS, TOKEN_BANG, TOKEN_STAR, TOKEN_AMPERSAND
+            struct AstExpr *operand;
+        } unary;
+
+        struct {
+            TokenType op;      // TOKEN_PLUS_PLUS or TOKEN_MINUS_MINUS
+            struct AstExpr *target;
+        } post_inc;
+
+        struct {
+            TokenType op;      // +, -, *, /, ==, !=, <, <=, >, >=, &&, ||
+            struct AstExpr *lhs;
+            struct AstExpr *rhs;
+        } binary;
+
+        struct {
+            TokenType op;      // =, +=, -=, *=, /=
+            struct AstExpr *target;
+            struct AstExpr *value;
+        } assign;
+
+        struct {
+            struct AstExpr *callee;
+            struct AstExpr **args;
+            int arg_count;
+        } call;
+
+        struct {
+            struct AstExpr *object;
+            InternedStr field;
+            bool is_arrow;     // true for '->', false for '.'
+        } member;
+
+        struct {
+            struct AstExpr *array;
+            struct AstExpr *index;
+        } index;
+    };
+} AstExpr;
+
+// ============================================================================
+// 3. STATEMENTS
+// ============================================================================
+
+typedef enum {
+    STMT_BLOCK,
+    STMT_VAR_DECL,
+    STMT_IF,
+    STMT_WHILE,
+    STMT_FOR,
+    STMT_RETURN,
+    STMT_EXPR
+} AstStmtKind;
+
+typedef struct AstStmt {
+    AstStmtKind kind;
+    Span span;
+    union {
+        struct {
+            struct AstStmt **stmts;
+            int stmt_count;
+        } block;
+
+        struct {
+            AstType *type;
+            InternedStr name;
+            AstExpr *init;
+        } var_decl;
+
+        struct {
+            AstExpr *cond;
+            struct AstStmt *then_branch;
+            struct AstStmt *else_branch;
+        } if_stmt;
+
+        struct {
+            AstExpr *cond;
+            struct AstStmt *body;
+        } while_stmt;
+
+        struct {
+            struct AstStmt *init;
+            AstExpr *cond;
+            AstExpr *step;
+            struct AstStmt *body;
+        } for_stmt;
+
+        struct {
+            AstExpr *value;
+        } return_stmt;
+
+        struct {
+            AstExpr *expr;
+        } expr_stmt;
+    };
+} AstStmt;
+
+// ============================================================================
+// 4. TOP-LEVEL DECLARATIONS (Functions, Structs & Typedefs)
+// ============================================================================
+
+typedef struct {
+    AstType *type;
+    InternedStr name;
+    Span span;
+} AstField;
+
+typedef enum {
+    DECL_FUNCTION,
+    DECL_STRUCT,
+    DECL_TYPEDEF
+} AstDeclKind;
+
+typedef struct AstDecl {
+    AstDeclKind kind;
+    InternedStr name;
+    Span span;
+    union {
+        struct {
+            AstType *return_type;
+            AstField *params;
+            int param_count;
+            AstStmt *body;
+        } func;
+
+        struct {
+            AstField *fields;
+            int field_count;
+        } struct_decl;
+
+        AstType *typedef_target;
+    };
+} AstDecl;
+
+typedef struct {
+    AstDecl **decls;
+    int decl_count;
+} AstTranslationUnit;
+
+// ============================================================================
+// 5. PARSER API
+// ============================================================================
+
+typedef struct {
+    Preprocessor *pp;
+    Arena *arena;
+    StringInterner *interner;
+    DiagEngine *diag;
+    Token current;
+    Token previous;
+    bool had_error;
+    bool panic_mode;
+
+    InternedStr typedefs[256];
+    int typedef_count;
+} Parser;
+
+void parser_init(Parser *p, Preprocessor *pp, Arena *arena,
+                 StringInterner *interner, DiagEngine *diag);
+AstTranslationUnit *parse_translation_unit(Parser *p);
+void ast_print(const AstTranslationUnit *tu);
+
+#endif // COMPILER_AST_H
