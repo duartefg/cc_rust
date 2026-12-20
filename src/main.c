@@ -166,14 +166,7 @@ int main(int argc, char **argv) {
         if (diag.error_count > 0) goto finish;
     }
 
-    mir_elaborate_drops(mir, &mir_arena, &interner);
-
-    if (opts.emit_mir) {
-        mir_print(mir);
-        goto finish;
-    }
-
-    // Step 3b: Synthesize Rust-style `free()` calls and drop flags AFTER safety passes
+    // Synthesize Rust-style `free()` calls and drop flags, after the safety checks
     mir_elaborate_drops(mir, &mir_arena, &interner);
 
     if (opts.emit_mir) {
