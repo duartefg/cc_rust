@@ -144,6 +144,7 @@ typedef struct AstStmt {
         struct {
             AstType *type;
             InternedStr name;
+            Span name_span;    // The identifier being declared
             AstExpr *init;
         } var_decl;
 

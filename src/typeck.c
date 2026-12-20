@@ -264,7 +264,7 @@ static HirType *resolve_ast_type(TypeChecker *tc, const AstType *ast_ty, Span sp
             if (!aliased) {
                 char msg[128];
                 snprintf(msg, sizeof(msg), "use of undeclared type name `%s`", ast_ty->typedef_name);
-                diag_emit(tc->diag, DIAG_ERROR, span, msg, "unknown type alias");
+                diag_emit_full(tc->diag, DIAG_ERROR, "E0412", span, msg, "unknown type alias", NULL, NULL);
                 return tc->ty_error;
             }
             base = aliased;
@@ -276,7 +276,7 @@ static HirType *resolve_ast_type(TypeChecker *tc, const AstType *ast_ty, Span sp
             if (!sdef) {
                 char msg[128];
                 snprintf(msg, sizeof(msg), "use of undeclared struct `struct %s`", ast_ty->struct_name);
-                diag_emit(tc->diag, DIAG_ERROR, span, msg, "unknown struct type");
+                diag_emit_full(tc->diag, DIAG_ERROR, "E0412", span, msg, "unknown struct type", NULL, NULL);
                 return tc->ty_error;
             }
             HirType *st = ARENA_NEW(tc->arena, HirType);
@@ -364,7 +364,7 @@ static HirExpr *check_expr(TypeChecker *tc, const AstExpr *expr) {
             if (!sym) {
                 char msg[128];
                 snprintf(msg, sizeof(msg), "cannot find value `%s` in this scope", expr->ident);
-                diag_emit(tc->diag, DIAG_ERROR, expr->span, msg, "not found in this scope");
+                diag_emit_full(tc->diag, DIAG_ERROR, "E0425", expr->span, msg, "not found in this scope", NULL, NULL);
                 return out;
             }
             out->kind = HIR_EXPR_VAR;
@@ -381,9 +381,9 @@ static HirExpr *check_expr(TypeChecker *tc, const AstExpr *expr) {
 
             if (expr->unary.op == TOKEN_AMPERSAND) {
                 if (!operand->is_lvalue && operand->type->kind != HIR_TY_ARRAY) {
-                    diag_emit(tc->diag, DIAG_ERROR, expr->span,
+                    diag_emit_full(tc->diag, DIAG_ERROR, "E0745", expr->span,
                               "cannot take address of temporary rvalue expression",
-                              "not an lvalue");
+                              "not an lvalue", NULL, NULL);
                     return out;
                 }
                 out->kind = HIR_EXPR_ADDR_OF;
@@ -398,7 +398,7 @@ static HirExpr *check_expr(TypeChecker *tc, const AstExpr *expr) {
                     char ty_buf[128], msg[256];
                     format_type_name(operand->type, ty_buf, sizeof(ty_buf));
                     snprintf(msg, sizeof(msg), "type `%s` cannot be dereferenced", ty_buf);
-                    diag_emit(tc->diag, DIAG_ERROR, expr->span, msg, "cannot dereference non-pointer");
+                    diag_emit_full(tc->diag, DIAG_ERROR, "E0614", expr->span, msg, "cannot dereference non-pointer", NULL, NULL);
                     return out;
                 }
                 HirType *pointee = (operand->type->kind == HIR_TY_ARRAY)
@@ -417,7 +417,7 @@ static HirExpr *check_expr(TypeChecker *tc, const AstExpr *expr) {
                     char ty_buf[128], msg[256];
                     format_type_name(operand->type, ty_buf, sizeof(ty_buf));
                     snprintf(msg, sizeof(msg), "cannot apply `~` to type `%s`", ty_buf);
-                    diag_emit(tc->diag, DIAG_ERROR, expr->span, msg, "operand must be an integer");
+                    diag_emit_full(tc->diag, DIAG_ERROR, "E0600", expr->span, msg, "operand must be an integer", NULL, NULL);
                     return out;
                 }
                 out->kind = HIR_EXPR_UNARY;
@@ -431,7 +431,7 @@ static HirExpr *check_expr(TypeChecker *tc, const AstExpr *expr) {
                 char ty_buf[128], msg[256];
                 format_type_name(operand->type, ty_buf, sizeof(ty_buf));
                 snprintf(msg, sizeof(msg), "cannot apply unary operator to type `%s`", ty_buf);
-                diag_emit(tc->diag, DIAG_ERROR, expr->span, msg, "invalid operand type");
+                diag_emit_full(tc->diag, DIAG_ERROR, "E0600", expr->span, msg, "invalid operand type", NULL, NULL);
                 return out;
             }
 
@@ -446,13 +446,13 @@ static HirExpr *check_expr(TypeChecker *tc, const AstExpr *expr) {
             HirExpr *target = check_expr(tc, expr->post_inc.target);
             if (target->type->kind == HIR_TY_ERROR) return out;
             if (!target->is_lvalue) {
-                diag_emit(tc->diag, DIAG_ERROR, expr->post_inc.target->span,
-                          "cannot increment/decrement non-lvalue expression", "invalid target");
+                diag_emit_full(tc->diag, DIAG_ERROR, "E0070", expr->post_inc.target->span,
+                          "cannot increment/decrement non-lvalue expression", "invalid target", NULL, NULL);
                 return out;
             }
             if (!is_numeric_type(target->type) && target->type->kind != HIR_TY_POINTER) {
-                diag_emit(tc->diag, DIAG_ERROR, expr->span,
-                          "cannot apply `++`/`--` to this type", "invalid operand type");
+                diag_emit_full(tc->diag, DIAG_ERROR, "E0600", expr->span,
+                          "cannot apply `++`/`--` to this type", "invalid operand type", NULL, NULL);
                 return out;
             }
             HirExpr *one = ARENA_NEW(tc->arena, HirExpr);
@@ -483,7 +483,7 @@ static HirExpr *check_expr(TypeChecker *tc, const AstExpr *expr) {
                     format_type_name(lhs->type, lbuf, sizeof(lbuf));
                     format_type_name(rhs->type, rbuf, sizeof(rbuf));
                     snprintf(msg, sizeof(msg), "cannot compare `%s` with `%s`", lbuf, rbuf);
-                    diag_emit(tc->diag, DIAG_ERROR, expr->span, msg, "mismatched types in comparison");
+                    diag_emit_full(tc->diag, DIAG_ERROR, "E0308", expr->span, msg, "mismatched types in comparison", NULL, NULL);
                     return out;
                 }
                 out->kind = HIR_EXPR_BINARY;
@@ -516,7 +516,7 @@ static HirExpr *check_expr(TypeChecker *tc, const AstExpr *expr) {
                 format_type_name(rhs->type, rbuf, sizeof(rbuf));
                 snprintf(msg, sizeof(msg), "cannot apply `%.*s` to `%s` and `%s`",
                          expr->span.length, expr->span.start, lbuf, rbuf);
-                diag_emit(tc->diag, DIAG_ERROR, expr->span, msg, "operands must be integers");
+                diag_emit_full(tc->diag, DIAG_ERROR, "E0369", expr->span, msg, "operands must be integers", NULL, NULL);
                 return out;
             }
 
@@ -525,7 +525,7 @@ static HirExpr *check_expr(TypeChecker *tc, const AstExpr *expr) {
                 format_type_name(lhs->type, lbuf, sizeof(lbuf));
                 format_type_name(rhs->type, rbuf, sizeof(rbuf));
                 snprintf(msg, sizeof(msg), "cannot apply binary operator to `%s` and `%s`", lbuf, rbuf);
-                diag_emit(tc->diag, DIAG_ERROR, expr->span, msg, "invalid operand types");
+                diag_emit_full(tc->diag, DIAG_ERROR, "E0369", expr->span, msg, "invalid operand types", NULL, NULL);
                 return out;
             }
 
@@ -553,14 +553,14 @@ static HirExpr *check_expr(TypeChecker *tc, const AstExpr *expr) {
             if (target->type->kind == HIR_TY_ERROR || val->type->kind == HIR_TY_ERROR) return out;
 
             if (!target->is_lvalue) {
-                diag_emit(tc->diag, DIAG_ERROR, expr->assign.target->span,
-                          "cannot assign to non-lvalue expression", "invalid assignment target");
+                diag_emit_full(tc->diag, DIAG_ERROR, "E0070", expr->assign.target->span,
+                          "cannot assign to non-lvalue expression", "invalid assignment target", NULL, NULL);
                 return out;
             }
 
             if (target->type->is_const) {
-                diag_emit(tc->diag, DIAG_ERROR, expr->assign.target->span,
-                          "cannot assign to `const`-qualified variable", "cannot mutate const");
+                diag_emit_full(tc->diag, DIAG_ERROR, "E0594", expr->assign.target->span,
+                          "cannot assign to `const`-qualified variable", "cannot mutate const", NULL, NULL);
                 return out;
             }
 
@@ -582,7 +582,7 @@ static HirExpr *check_expr(TypeChecker *tc, const AstExpr *expr) {
                     format_type_name(val->type, vbuf, sizeof(vbuf));
                     snprintf(msg, sizeof(msg), "cannot apply `%.*s` to `%s` and `%s`",
                              expr->span.length, expr->span.start, tbuf, vbuf);
-                    diag_emit(tc->diag, DIAG_ERROR, expr->span, msg, "invalid operand types");
+                    diag_emit_full(tc->diag, DIAG_ERROR, "E0368", expr->span, msg, "invalid operand types", NULL, NULL);
                     return out;
                 }
             } else if (!is_assignable(target->type, expr->assign.value, val->type)) {
@@ -590,7 +590,7 @@ static HirExpr *check_expr(TypeChecker *tc, const AstExpr *expr) {
                 format_type_name(target->type, tbuf, sizeof(tbuf));
                 format_type_name(val->type, vbuf, sizeof(vbuf));
                 snprintf(msg, sizeof(msg), "mismatched types: expected `%s`, found `%s`", tbuf, vbuf);
-                diag_emit(tc->diag, DIAG_ERROR, expr->assign.value->span, msg, "incompatible type");
+                diag_emit_full(tc->diag, DIAG_ERROR, "E0308", expr->assign.value->span, msg, "incompatible type", NULL, NULL);
                 return out;
             }
 
@@ -615,7 +615,7 @@ static HirExpr *check_expr(TypeChecker *tc, const AstExpr *expr) {
                     format_type_name(obj->type, tbuf, sizeof(tbuf));
                     snprintf(msg, sizeof(msg),
                              "cannot apply `->` operator to type `%s` (expected pointer to struct)", tbuf);
-                    diag_emit(tc->diag, DIAG_ERROR, expr->member.object->span, msg, "not a struct pointer");
+                    diag_emit_full(tc->diag, DIAG_ERROR, "E0609", expr->member.object->span, msg, "not a struct pointer", NULL, NULL);
                     return out;
                 }
                 HirExpr *deref = ARENA_NEW(tc->arena, HirExpr);
@@ -633,7 +633,7 @@ static HirExpr *check_expr(TypeChecker *tc, const AstExpr *expr) {
                 snprintf(msg, sizeof(msg),
                          "request for member `%s` in something not a structure (`%s`)",
                          expr->member.field, tbuf);
-                diag_emit(tc->diag, DIAG_ERROR, expr->span, msg, "not a struct");
+                diag_emit_full(tc->diag, DIAG_ERROR, "E0609", expr->span, msg, "not a struct", NULL, NULL);
                 return out;
             }
 
@@ -650,7 +650,7 @@ static HirExpr *check_expr(TypeChecker *tc, const AstExpr *expr) {
                 char msg[256];
                 snprintf(msg, sizeof(msg), "no field `%s` on type `struct %s`",
                          expr->member.field, sdef->name);
-                diag_emit(tc->diag, DIAG_ERROR, expr->span, msg, "unknown field");
+                diag_emit_full(tc->diag, DIAG_ERROR, "E0609", expr->span, msg, "unknown field", NULL, NULL);
                 return out;
             }
 
@@ -674,7 +674,7 @@ static HirExpr *check_expr(TypeChecker *tc, const AstExpr *expr) {
             if (!sym || sym->kind != SYM_FUNC) {
                 char msg[128];
                 snprintf(msg, sizeof(msg), "cannot find function `%s` in this scope", fn_name);
-                diag_emit(tc->diag, DIAG_ERROR, expr->call.callee->span, msg, "undeclared function");
+                diag_emit_full(tc->diag, DIAG_ERROR, "E0425", expr->call.callee->span, msg, "undeclared function", NULL, NULL);
                 return out;
             }
 
@@ -684,7 +684,7 @@ static HirExpr *check_expr(TypeChecker *tc, const AstExpr *expr) {
                 snprintf(msg, sizeof(msg),
                          "this function takes %d argument(s) but %d argument(s) were supplied",
                          fn->param_count, expr->call.arg_count);
-                diag_emit(tc->diag, DIAG_ERROR, expr->span, msg, "wrong number of arguments");
+                diag_emit_full(tc->diag, DIAG_ERROR, "E0061", expr->span, msg, "wrong number of arguments", NULL, NULL);
                 return out;
             }
 
@@ -699,7 +699,7 @@ static HirExpr *check_expr(TypeChecker *tc, const AstExpr *expr) {
                         format_type_name(args[i]->type, fbuf, sizeof(fbuf));
                         snprintf(msg, sizeof(msg),
                                  "mismatched argument type: expected `%s`, found `%s`", ebuf, fbuf);
-                        diag_emit(tc->diag, DIAG_ERROR, expr->call.args[i]->span, msg, "wrong argument type");
+                        diag_emit_full(tc->diag, DIAG_ERROR, "E0308", expr->call.args[i]->span, msg, "wrong argument type", NULL, NULL);
                     }
                 }
             }
@@ -716,13 +716,13 @@ static HirExpr *check_expr(TypeChecker *tc, const AstExpr *expr) {
             HirExpr *arr = check_expr(tc, expr->index.array);
             HirExpr *idx = check_expr(tc, expr->index.index);
             if (arr->type->kind != HIR_TY_POINTER && arr->type->kind != HIR_TY_ARRAY) {
-                diag_emit(tc->diag, DIAG_ERROR, expr->index.array->span,
-                          "cannot index into non-pointer/non-array value", "expected pointer or array");
+                diag_emit_full(tc->diag, DIAG_ERROR, "E0608", expr->index.array->span,
+                          "cannot index into non-pointer/non-array value", "expected pointer or array", NULL, NULL);
                 return out;
             }
             if (!is_integer_type(idx->type)) {
-                diag_emit(tc->diag, DIAG_ERROR, expr->index.index->span,
-                          "array index must be an integer", "expected integer index");
+                diag_emit_full(tc->diag, DIAG_ERROR, "E0277", expr->index.index->span,
+                          "array index must be an integer", "expected integer index", NULL, NULL);
                 return out;
             }
 
@@ -738,6 +738,9 @@ static HirExpr *check_expr(TypeChecker *tc, const AstExpr *expr) {
             add->binary.op = TOKEN_PLUS;
             add->binary.lhs = arr;
             add->binary.rhs = idx;
+            if (arr->type->kind == HIR_TY_ARRAY) {
+                add->bounds_len = arr->type->array.length; // Checked at compile time and runtime
+            }
 
             out->kind = HIR_EXPR_DEREF;
             out->type = ptr_ty->pointee;
@@ -785,7 +788,7 @@ static HirStmt *check_stmt(TypeChecker *tc, const AstStmt *stmt) {
                 char msg[128];
                 snprintf(msg, sizeof(msg), "redefinition of variable `%s` in the same scope",
                          stmt->var_decl.name);
-                diag_emit(tc->diag, DIAG_ERROR, stmt->span, msg, "redefined here");
+                diag_emit_full(tc->diag, DIAG_ERROR, "E0428", stmt->span, msg, "redefined here", NULL, NULL);
             }
 
             HirExpr *init_hir = NULL;
@@ -798,7 +801,7 @@ static HirStmt *check_stmt(TypeChecker *tc, const AstStmt *stmt) {
                     snprintf(msg, sizeof(msg),
                              "mismatched types in variable initializer: expected `%s`, found `%s`",
                              tbuf, ibuf);
-                    diag_emit(tc->diag, DIAG_ERROR, stmt->var_decl.init->span, msg, "incompatible initializer");
+                    diag_emit_full(tc->diag, DIAG_ERROR, "E0308", stmt->var_decl.init->span, msg, "incompatible initializer", NULL, NULL);
                 }
             }
 
@@ -816,6 +819,7 @@ static HirStmt *check_stmt(TypeChecker *tc, const AstStmt *stmt) {
             out->local_decl.local_id = id;
             out->local_decl.type = var_ty;
             out->local_decl.init = init_hir;
+            out->local_decl.name_span = stmt->var_decl.name_span;
             return out;
         }
 
@@ -962,18 +966,18 @@ static HirStmt *check_stmt(TypeChecker *tc, const AstStmt *stmt) {
 
         case STMT_BREAK:
             if (tc->loop_depth == 0 && tc->switch_depth == 0) {
-                diag_emit(tc->diag, DIAG_ERROR, stmt->span,
+                diag_emit_full(tc->diag, DIAG_ERROR, "E0268", stmt->span,
                           "cannot `break` outside of a loop or `switch` statement",
-                          "`break` not inside loop or `switch`");
+                          "`break` not inside loop or `switch`", NULL, NULL);
             }
             out->kind = HIR_STMT_BREAK;
             return out;
 
         case STMT_CONTINUE:
             if (tc->loop_depth == 0) {
-                diag_emit(tc->diag, DIAG_ERROR, stmt->span,
+                diag_emit_full(tc->diag, DIAG_ERROR, "E0268", stmt->span,
                           "cannot `continue` outside of a loop",
-                          "`continue` not inside a loop");
+                          "`continue` not inside a loop", NULL, NULL);
             }
             out->kind = HIR_STMT_CONTINUE;
             return out;
@@ -985,22 +989,22 @@ static HirStmt *check_stmt(TypeChecker *tc, const AstStmt *stmt) {
             if (stmt->return_stmt.value) {
                 val = check_expr(tc, stmt->return_stmt.value);
                 if (expected->kind == HIR_TY_VOID) {
-                    diag_emit(tc->diag, DIAG_ERROR, stmt->return_stmt.value->span,
+                    diag_emit_full(tc->diag, DIAG_ERROR, "E0308", stmt->return_stmt.value->span,
                               "`return` with a value in function returning `void`",
-                              "unexpected return value");
+                              "unexpected return value", NULL, NULL);
                 } else if (!is_assignable(expected, stmt->return_stmt.value, val->type)) {
                     char ebuf[128], fbuf[128], msg[320];
                     format_type_name(expected, ebuf, sizeof(ebuf));
                     format_type_name(val->type, fbuf, sizeof(fbuf));
                     snprintf(msg, sizeof(msg),
                              "mismatched return type: expected `%s`, found `%s`", ebuf, fbuf);
-                    diag_emit(tc->diag, DIAG_ERROR, stmt->return_stmt.value->span, msg, "wrong return type");
+                    diag_emit_full(tc->diag, DIAG_ERROR, "E0308", stmt->return_stmt.value->span, msg, "wrong return type", NULL, NULL);
                 }
             } else if (expected->kind != HIR_TY_VOID && expected->kind != HIR_TY_ERROR) {
                 char ebuf[128], msg[256];
                 format_type_name(expected, ebuf, sizeof(ebuf));
                 snprintf(msg, sizeof(msg), "non-void function must return a value of type `%s`", ebuf);
-                diag_emit(tc->diag, DIAG_ERROR, stmt->span, msg, "missing return value");
+                diag_emit_full(tc->diag, DIAG_ERROR, "E0069", stmt->span, msg, "missing return value", NULL, NULL);
             }
 
             out->kind = HIR_STMT_RETURN;
@@ -1047,7 +1051,7 @@ HirModule *typeck_lower_ast(const AstTranslationUnit *tu, Arena *hir_arena,
             if (find_struct(&tc, d->name)) {
                 char msg[128];
                 snprintf(msg, sizeof(msg), "redefinition of `struct %s`", d->name);
-                diag_emit(diag, DIAG_ERROR, d->span, msg, "redefined here");
+                diag_emit_full(diag, DIAG_ERROR, "E0428", d->span, msg, "redefined here", NULL, NULL);
                 continue;
             }
             HirStructDef *sdef = ARENA_NEW(hir_arena, HirStructDef);
@@ -1088,7 +1092,7 @@ HirModule *typeck_lower_ast(const AstTranslationUnit *tu, Arena *hir_arena,
                 snprintf(msg, sizeof(msg),
                          "field `%s` has incomplete type `struct %s` (infinite size)",
                          af.name, fty->struct_def->name);
-                diag_emit(diag, DIAG_ERROR, af.span, msg, "incomplete type");
+                diag_emit_full(diag, DIAG_ERROR, "E0072", af.span, msg, "incomplete type", NULL, NULL);
                 fty = tc.ty_error;
             }
 
@@ -1128,6 +1132,7 @@ HirModule *typeck_lower_ast(const AstTranslationUnit *tu, Arena *hir_arena,
                 fn->params[p].name = d->func.params[p].name;
                 fn->params[p].type = resolve_ast_type(&tc, d->func.params[p].type, d->func.params[p].span);
                 fn->params[p].local_id = (uint32_t)p;
+                fn->params[p].span = d->func.params[p].span;
             }
         }
 

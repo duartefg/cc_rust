@@ -233,6 +233,18 @@ static MirOperand lower_expr_to_operand(MirBuilder *b, const HirExpr *expr) {
 
             MirOperand lhs_op = lower_expr_to_operand(b, expr->binary.lhs);
             MirOperand rhs_op = lower_expr_to_operand(b, expr->binary.rhs);
+            if (expr->bounds_len > 0) {
+                // `arr[idx]` on `T[N]`: Rust-style runtime bounds check before the access
+                bool in_range = rhs_op.kind == MIR_OP_CONST_INT &&
+                                rhs_op.int_val >= 0 && rhs_op.int_val < expr->bounds_len;
+                if (!in_range) {
+                    mir_push_stmt(b, (MirStmt){
+                        .kind = MIR_STMT_ASSERT,
+                        .span = expr->span,
+                        .assert_ = { .kind = MIR_ASSERT_BOUNDS, .operand = rhs_op, .len = expr->bounds_len }
+                    });
+                }
+            }
             MirLocalId tmp = mir_new_temp(b, expr->type, expr->span);
             MirPlace lhs = { .local = tmp };
             mir_push_stmt(b, (MirStmt){
@@ -754,7 +766,8 @@ static void check_place_read(const MirBody *body, const SlotInfo *slots,
                      ? "use of possibly-uninitialized variable `%s`"
                      : "use of variable `%s` which is uninitialized on some control-flow paths",
                  decl->name);
-        diag_emit(diag, DIAG_ERROR, span, msg, "used here before initialization");
+        diag_emit_full(diag, DIAG_ERROR, "E0381", span, msg, "used here before initialization", NULL,
+                       "initialize the variable on every path before it is read");
         reported[id] = true;
     } else if (info.state == STATE_MOVED || info.state == STATE_MAYBE_MOVED) {
         char msg[256];
@@ -763,8 +776,9 @@ static void check_place_read(const MirBody *body, const SlotInfo *slots,
                      ? "use of moved pointer `%s`"
                      : "use of pointer `%s` which may have been moved on another branch",
                  decl->name);
-        diag_emit(diag, DIAG_ERROR, span, msg,
-                  place.deref ? "dereferenced after move" : "value used here after move");
+        diag_emit_full(diag, DIAG_ERROR, "E0382", span, msg,
+                       place.deref ? "dereferenced after move" : "value used here after move",
+                       NULL, NULL);
         if (info.move_span.file != NULL) {
             diag_emit(diag, DIAG_NOTE, info.move_span,
                       "value moved here", "ownership transferred here");
@@ -777,8 +791,9 @@ static void check_place_read(const MirBody *body, const SlotInfo *slots,
                      ? "use of freed pointer `%s` (use-after-free)"
                      : "use of pointer `%s` which may already be freed on another branch",
                  decl->name);
-        diag_emit(diag, DIAG_ERROR, span, msg,
-                  place.deref ? "dereferenced after `free()`" : "read after `free()`");
+        diag_emit_full(diag, DIAG_ERROR, "E0382", span, msg,
+                       place.deref ? "dereferenced after `free()`" : "read after `free()`",
+                       "`free()` takes ownership of the allocation", NULL);
         reported[id] = true;
     }
 }
@@ -800,6 +815,13 @@ static void transfer_stmt(const MirBody *body, SlotInfo *slots, const MirStmt *s
             if (slots[i].prov == PROV_LOCAL_STACK && slots[i].target_local == dead) {
                 slots[i].state = STATE_FREED;
             }
+        }
+        return;
+    }
+
+    if (stmt->kind == MIR_STMT_ASSERT) {
+        if (emit_errors) {
+            check_operand_read(body, slots, stmt->assert_.operand, stmt->span, diag, reported);
         }
         return;
     }
@@ -849,8 +871,8 @@ static void transfer_stmt(const MirBody *body, SlotInfo *slots, const MirStmt *s
             snprintf(msg, sizeof(msg),
                      "dangling pointer: cannot store address of stack variable `%s` into outliving pointer `%s`",
                      body->locals[src.target_local].name, body->locals[lhs.local].name);
-            diag_emit(diag, DIAG_ERROR, stmt->span, msg,
-                      "borrowed local does not live long enough");
+            diag_emit_full(diag, DIAG_ERROR, "E0597", stmt->span, msg,
+                           "borrowed local does not live long enough", NULL, NULL);
         }
     }
 
@@ -864,7 +886,8 @@ static void transfer_stmt(const MirBody *body, SlotInfo *slots, const MirStmt *s
             snprintf(msg, sizeof(msg),
                      "double free of pointer `%s` (value already freed)",
                      body->locals[arg_id].name);
-            diag_emit(diag, DIAG_ERROR, stmt->span, msg, "freed a second time here");
+            diag_emit_full(diag, DIAG_ERROR, "E0382", stmt->span, msg, "freed a second time here",
+                           "`free()` takes ownership of the allocation", NULL);
             reported[arg_id] = true;
         }
         slots[arg_id].state = STATE_FREED;
@@ -933,8 +956,9 @@ static void check_terminator(const MirBody *body, const SlotInfo *slots,
                 snprintf(msg, sizeof(msg),
                          "cannot return reference to local variable `%s` (dangling stack pointer)",
                          body->locals[info.target_local].name);
-                diag_emit(diag, DIAG_ERROR, term->span, msg,
-                          "returns a pointer to data owned by the current function");
+                diag_emit_full(diag, DIAG_ERROR, "E0515", term->span, msg,
+                               "returns a pointer to data owned by the current function", NULL,
+                               "return the value itself, or `malloc` it and return ownership");
             }
         }
     }
@@ -1024,6 +1048,163 @@ void mir_check_safety(const MirModule *mir, DiagEngine *diag) {
 }
 
 // ============================================================================
+// 3b. LIVENESS LINT (`unused_assignments`: "value assigned to `x` is never read")
+// ============================================================================
+
+static void live_use_operand(bool *live, uint32_t n, MirOperand op) {
+    if (op.kind == MIR_OP_COPY && op.place.local < n) live[op.place.local] = true;
+}
+
+static void live_use_rvalue(bool *live, uint32_t n, const MirRvalue *rv) {
+    switch (rv->kind) {
+        case MIR_RV_USE:   live_use_operand(live, n, rv->use); break;
+        case MIR_RV_REF:   if (rv->ref_place.local < n) live[rv->ref_place.local] = true; break;
+        case MIR_RV_UNARY: live_use_operand(live, n, rv->unary.operand); break;
+        case MIR_RV_BINARY:
+            live_use_operand(live, n, rv->binary.lhs);
+            live_use_operand(live, n, rv->binary.rhs);
+            break;
+        case MIR_RV_CALL:
+            for (int a = 0; a < rv->call.arg_count; a++) live_use_operand(live, n, rv->call.args[a]);
+            break;
+    }
+}
+
+static void live_use_terminator(bool *live, uint32_t n, const MirTerminator *t) {
+    if (t->kind == MIR_TERM_SWITCH_INT) live_use_operand(live, n, t->switch_int.cond);
+    else if (t->kind == MIR_TERM_RETURN && t->has_return_val) live_use_operand(live, n, t->return_val);
+}
+
+// Backward transfer of one statement. Reports dead stores to `tracked` locals when `diag` is set.
+static void live_transfer_stmt(const MirBody *body, const MirStmt *st, bool *live,
+                               const bool *tracked, DiagEngine *diag) {
+    uint32_t n = body->local_count;
+    if (st->kind == MIR_STMT_ASSERT) {
+        live_use_operand(live, n, st->assert_.operand);
+        return;
+    }
+    if (st->kind != MIR_STMT_ASSIGN) return;
+
+    MirPlace lhs = st->assign.lhs;
+    if (lhs.deref) {
+        if (lhs.local < n) live[lhs.local] = true; // Writing `*p` reads `p`
+    } else if (!lhs.field && lhs.local < n) {
+        if (diag && tracked[lhs.local] && !live[lhs.local]) {
+            char msg[160];
+            snprintf(msg, sizeof(msg), "value assigned to `%s` is never read", body->locals[lhs.local].name);
+            diag_lint(diag, LINT_UNUSED_ASSIGNMENTS, st->span, msg, "",
+                      "maybe it is overwritten before being read?");
+        }
+        live[lhs.local] = false;
+    }
+    live_use_rvalue(live, n, &st->assign.rhs);
+}
+
+static void mir_liveness_body(const MirBody *body, DiagEngine *diag) {
+    uint32_t nb = body->block_count, n = body->local_count;
+    if (nb == 0 || n == 0) return;
+
+    // Track plain scalar user variables that are read somewhere and never borrowed
+    bool *tracked = calloc(n, sizeof(bool));
+    bool *ever_read = calloc(n, sizeof(bool));
+    bool *addr_taken = calloc(n, sizeof(bool));
+    for (uint32_t b = 0; b < nb; b++) {
+        const MirBasicBlock *bb = &body->blocks[b];
+        for (int s = 0; s < bb->stmt_count; s++) {
+            const MirStmt *st = &bb->stmts[s];
+            if (st->kind == MIR_STMT_ASSERT) {
+                live_use_operand(ever_read, n, st->assert_.operand);
+            } else if (st->kind == MIR_STMT_ASSIGN) {
+                if (st->assign.rhs.kind == MIR_RV_REF && st->assign.rhs.ref_place.local < n) {
+                    addr_taken[st->assign.rhs.ref_place.local] = true;
+                }
+                if (st->assign.lhs.deref && st->assign.lhs.local < n) ever_read[st->assign.lhs.local] = true;
+                live_use_rvalue(ever_read, n, &st->assign.rhs);
+            }
+        }
+        live_use_terminator(ever_read, n, &bb->terminator);
+    }
+    for (uint32_t l = 0; l < n; l++) {
+        const MirLocalDecl *d = &body->locals[l];
+        HirType *ty = d->type;
+        bool scalar = ty && ty->kind != HIR_TY_ARRAY && ty->kind != HIR_TY_STRUCT;
+        tracked[l] = !d->is_temp && scalar && ever_read[l] && !addr_taken[l] &&
+                     d->name && d->name[0] != '_';
+    }
+
+    // Reachable blocks only: code after `return` is already reported as unreachable
+    bool *reachable = calloc(nb, sizeof(bool));
+    uint32_t *stack = calloc(nb, sizeof(uint32_t));
+    uint32_t top = 0;
+    reachable[0] = true;
+    stack[top++] = 0;
+    while (top > 0) {
+        const MirTerminator *t = &body->blocks[stack[--top]].terminator;
+        MirBlockId succ[2];
+        int sc = 0;
+        if (t->kind == MIR_TERM_GOTO) succ[sc++] = t->goto_target;
+        else if (t->kind == MIR_TERM_SWITCH_INT) { succ[sc++] = t->switch_int.then_bb; succ[sc++] = t->switch_int.else_bb; }
+        for (int k = 0; k < sc; k++) {
+            if (succ[k] < nb && !reachable[succ[k]]) { reachable[succ[k]] = true; stack[top++] = succ[k]; }
+        }
+    }
+
+    // live_in[b][l], iterated backward to a fixed point
+    bool *live_in = calloc((size_t)nb * n, sizeof(bool));
+    bool *cur = calloc(n, sizeof(bool));
+    bool changed = true;
+    while (changed) {
+        changed = false;
+        for (uint32_t bi = nb; bi-- > 0;) {
+            const MirBasicBlock *bb = &body->blocks[bi];
+            memset(cur, 0, n * sizeof(bool));
+            const MirTerminator *t = &bb->terminator;
+            if (t->kind == MIR_TERM_GOTO) {
+                for (uint32_t l = 0; l < n; l++) cur[l] |= live_in[(size_t)t->goto_target * n + l];
+            } else if (t->kind == MIR_TERM_SWITCH_INT) {
+                for (uint32_t l = 0; l < n; l++) {
+                    cur[l] |= live_in[(size_t)t->switch_int.then_bb * n + l] |
+                              live_in[(size_t)t->switch_int.else_bb * n + l];
+                }
+            }
+            live_use_terminator(cur, n, t);
+            for (int s = bb->stmt_count; s-- > 0;) live_transfer_stmt(body, &bb->stmts[s], cur, tracked, NULL);
+            if (memcmp(cur, &live_in[(size_t)bi * n], n * sizeof(bool)) != 0) {
+                memcpy(&live_in[(size_t)bi * n], cur, n * sizeof(bool));
+                changed = true;
+            }
+        }
+    }
+
+    // Reporting pass (forward block order so warnings follow source order within a body)
+    for (uint32_t bi = 0; bi < nb; bi++) {
+        if (!reachable[bi]) continue;
+        const MirBasicBlock *bb = &body->blocks[bi];
+        memset(cur, 0, n * sizeof(bool));
+        const MirTerminator *t = &bb->terminator;
+        if (t->kind == MIR_TERM_GOTO) {
+            for (uint32_t l = 0; l < n; l++) cur[l] |= live_in[(size_t)t->goto_target * n + l];
+        } else if (t->kind == MIR_TERM_SWITCH_INT) {
+            for (uint32_t l = 0; l < n; l++) {
+                cur[l] |= live_in[(size_t)t->switch_int.then_bb * n + l] |
+                          live_in[(size_t)t->switch_int.else_bb * n + l];
+            }
+        }
+        live_use_terminator(cur, n, t);
+        for (int s = bb->stmt_count; s-- > 0;) live_transfer_stmt(body, &bb->stmts[s], cur, tracked, diag);
+    }
+
+    free(tracked); free(ever_read); free(addr_taken);
+    free(reachable); free(stack); free(live_in); free(cur);
+}
+
+void mir_check_liveness(const MirModule *mir, DiagEngine *diag) {
+    for (int i = 0; i < mir->body_count; i++) {
+        mir_liveness_body(mir->bodies[i], diag);
+    }
+}
+
+// ============================================================================
 // 4. MIR CFG PRETTY-PRINTER
 // ============================================================================
 
@@ -1054,6 +1235,12 @@ void mir_print(const MirModule *mir) {
                 MirStmt st = bb->stmts[s];
                 if (st.kind == MIR_STMT_STORAGE_DEAD) {
                     printf("    StorageDead(_%u);\n", st.dead_local);
+                    continue;
+                }
+                if (st.kind == MIR_STMT_ASSERT) {
+                    printf("    assert(Lt(");
+                    mir_print_operand(body, st.assert_.operand);
+                    printf(", const %lld), \"index out of bounds\");\n", st.assert_.len);
                     continue;
                 }
                 printf("    ");
@@ -1457,6 +1644,8 @@ static void elaborate_drops_body(MirBody *body, Arena *arena, StringInterner *in
 
                     builder.current_bb = cont_bb;
                 }
+                mir_push_stmt(&builder, st);
+            } else {
                 mir_push_stmt(&builder, st);
             }
         }

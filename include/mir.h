@@ -74,8 +74,13 @@ typedef struct {
 
 typedef enum {
     MIR_STMT_ASSIGN,       // place = rvalue
-    MIR_STMT_STORAGE_DEAD  // Scope exit marker for local slot
+    MIR_STMT_STORAGE_DEAD, // Scope exit marker for local slot
+    MIR_STMT_ASSERT        // Runtime check; panics (exit 101) when it fails
 } MirStmtKind;
+
+typedef enum {
+    MIR_ASSERT_BOUNDS      // assert(0 <= operand < len), "index out of bounds"
+} MirAssertKind;
 
 typedef struct {
     MirStmtKind kind;
@@ -86,6 +91,11 @@ typedef struct {
             MirRvalue rhs;
         } assign;
         MirLocalId dead_local;
+        struct {
+            MirAssertKind kind;
+            MirOperand operand;
+            long long len;
+        } assert_;
     };
 } MirStmt;
 
@@ -156,6 +166,8 @@ MirModule *mir_lower_hir(const HirModule *hir, Arena *mir_arena,
 void mir_elaborate_drops(MirModule *mir, Arena *mir_arena,
                          StringInterner *interner);
 void mir_check_safety(const MirModule *mir, DiagEngine *diag);
+// `unused_assignments` lint: backward liveness over user variables
+void mir_check_liveness(const MirModule *mir, DiagEngine *diag);
 void mir_print(const MirModule *mir);
 
 #endif // COMPILER_MIR_H

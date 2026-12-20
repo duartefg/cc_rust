@@ -80,6 +80,7 @@ typedef struct HirExpr {
     HirType *type;        // Every HIR expression carries its resolved type!
     Span span;
     bool is_lvalue;
+    int bounds_len;       // HIR_EXPR_BINARY `arr + idx` from `arr[idx]` on `T[N]`: N (else 0)
     union {
         long long int_val;
         double float_val;
@@ -153,6 +154,7 @@ typedef struct HirStmt {
             uint32_t local_id;
             HirType *type;
             HirExpr *init;
+            Span name_span;
         } local_decl;
 
         struct {
@@ -187,6 +189,7 @@ typedef struct {
     InternedStr name;
     uint32_t local_id;
     HirType *type;
+    Span span;
 } HirParam;
 
 typedef struct {

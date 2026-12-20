@@ -508,6 +508,7 @@ static AstStmt *parse_statement(Parser *p) {
         AstType *type = parse_type(p);
         consume(p, TOKEN_IDENTIFIER, "expected variable name in declaration", "expected identifier");
         InternedStr name = intern_slice(p->interner, p->previous.start, (size_t)p->previous.length);
+        Span name_span = p->previous.span;
         type = parse_array_suffixes(p, type);
 
         AstExpr *init = NULL;
@@ -521,6 +522,7 @@ static AstStmt *parse_statement(Parser *p) {
         stmt->span = start_span;
         stmt->var_decl.type = type;
         stmt->var_decl.name = name;
+        stmt->var_decl.name_span = name_span;
         stmt->var_decl.init = init;
         return stmt;
     }
