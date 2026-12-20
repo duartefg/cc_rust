@@ -7,7 +7,7 @@ struct S {
 
 int main() {
     int x = 3;
-    int *p = &x;
+    const int *p = &x;
     struct S s;
     s.a = 4;
     struct S *sp = &s;

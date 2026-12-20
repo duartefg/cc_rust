@@ -156,9 +156,22 @@ class Gen:
             self.emit(f"arr[{r.choice(ints)} & 7] = {self.int_expr(ints, dbls, 2)} % 30011;")
             self.emit(f"{r.choice(ints)} = arr[{self.int_expr(ints, dbls, 1)} & 7];")
         elif k < 0.77:
-            self.emit(f"s.inner.x = {self.int_expr(ints, dbls, 2)} % 30011;")
-            self.emit(f"ps->d = ps->d * 0.5 + {self.dbl_expr(ints, dbls, 1)};")
-            self.emit(f"*pi = *pi + s.inner.x % 100;")
+            # Borrows end at their last use, so each pointer lives in its own block
+            # and the borrowed variable is only touched through it meanwhile.
+            v, w = r.sample(ints, 2)
+            self.emit("{")
+            self.emit("    struct State *ps = &s;")
+            self.emit(f"    ps->inner.x = {self.int_expr(ints, dbls, 2)} % 30011;")
+            self.emit(f"    ps->d = ps->d * 0.5 + {self.dbl_expr(ints, dbls, 1)};")
+            self.emit("}")
+            self.emit("{")
+            self.emit(f"    int *pi = &{v};")
+            self.emit(f"    *pi = *pi + s.inner.x % 100;")
+            self.emit("}")
+            self.emit("{")
+            self.emit(f"    const int *cp = &{v};")
+            self.emit(f"    {w} = (*cp + {v}) % 30011;")  # Reading during a shared borrow is fine
+            self.emit("}")
         elif k < 0.80:
             self.emit(f"c = {self.int_expr(ints, dbls, 2)};")
             self.emit(f"{r.choice(ints)} += c;")
@@ -247,8 +260,6 @@ class Gen:
         self.emit("s.inner.x = 2;")
         self.emit("s.inner.tag = 'z';")
         self.emit("s.d = 0.25;")
-        self.emit("struct State *ps = &s;")
-        self.emit(f"int *pi = &{r.choice(ints)};")
         for _ in range(r.randint(6, 14)):
             self.stmt(ints, dbls, 2)
         self.emit('printf("ints:");')

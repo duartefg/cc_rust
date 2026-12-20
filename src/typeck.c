@@ -153,6 +153,46 @@ static HirExpr *coerce_numeric(TypeChecker *tc, HirExpr *e, HirType *target) {
     return cast;
 }
 
+static void format_type_name(const HirType *t, char *buf, size_t cap);
+
+// A pointer whose pointee is `const`: a shared borrow, through which nothing may be written
+static bool is_ptr_to_const(const HirType *t) {
+    return t && t->kind == HIR_TY_POINTER && t->pointee && t->pointee->is_const;
+}
+
+// Converts a checked value to the type of the place it is stored into: numeric
+// conversions, plus `T *` -> `const T *` (a shared borrow, marked for the MIR borrow
+// checker). Turning `const T *` back into `T *` would let a shared borrow write, so
+// it is rejected.
+static HirExpr *coerce_value(TypeChecker *tc, HirExpr *e, HirType *target, Span span) {
+    if (!e || !target) return e;
+    if (target->kind == HIR_TY_POINTER && e->type && e->type->kind == HIR_TY_POINTER) {
+        if (is_ptr_to_const(e->type) && !is_ptr_to_const(target)) {
+            char tbuf[128], vbuf[128], msg[320];
+            format_type_name(target, tbuf, sizeof(tbuf));
+            format_type_name(e->type, vbuf, sizeof(vbuf));
+            snprintf(msg, sizeof(msg), "cannot convert `%s` to `%s`: this discards `const`", vbuf, tbuf);
+            diag_emit(tc->diag, DIAG_ERROR, span, msg,
+                      "a shared (`const`) borrow cannot become a mutable one");
+            return e;
+        }
+        if (is_ptr_to_const(target) && !is_ptr_to_const(e->type)) {
+            if (e->kind == HIR_EXPR_ADDR_OF) {
+                e->type = target;  // `&x` stored as `const T *` is itself a shared borrow
+                return e;
+            }
+            HirExpr *cast = ARENA_NEW(tc->arena, HirExpr);
+            cast->kind = HIR_EXPR_CAST;
+            cast->span = e->span;
+            cast->type = target;
+            cast->unary.operand = e;
+            return cast;
+        }
+        return e;
+    }
+    return coerce_numeric(tc, e, target);
+}
+
 // `va_list` is `struct __va_list_tag[1]`; as a parameter it is adjusted to a pointer
 static bool is_va_list_type(const TypeChecker *tc, const HirType *t) {
     if (!t) return false;
@@ -184,7 +224,20 @@ static TokenType compound_assign_binop(TokenType op) {
     }
 }
 
+static void format_type_name_unqual(const HirType *t, char *buf, size_t cap);
+
 static void format_type_name(const HirType *t, char *buf, size_t cap) {
+    if (t && t->is_const && t->kind != HIR_TY_ERROR) {
+        char inner[160];
+        format_type_name_unqual(t, inner, sizeof(inner));
+        if (t->kind == HIR_TY_POINTER) snprintf(buf, cap, "%s const", inner);
+        else                           snprintf(buf, cap, "const %s", inner);
+        return;
+    }
+    format_type_name_unqual(t, buf, cap);
+}
+
+static void format_type_name_unqual(const HirType *t, char *buf, size_t cap) {
     if (!t) { snprintf(buf, cap, "<unknown>"); return; }
     switch (t->kind) {
         case HIR_TY_ERROR:  snprintf(buf, cap, "<error>"); break;
@@ -724,7 +777,7 @@ static HirExpr *check_expr(TypeChecker *tc, const AstExpr *expr) {
                 diag_emit(tc->diag, DIAG_ERROR, expr->assign.value->span, msg, "incompatible type");
                 return out;
             } else {
-                val = coerce_numeric(tc, val, target->type);
+                val = coerce_value(tc, val, target->type, expr->assign.value->span);
             }
 
             out->kind = HIR_EXPR_ASSIGN;
@@ -857,7 +910,7 @@ static HirExpr *check_expr(TypeChecker *tc, const AstExpr *expr) {
                                  "mismatched argument type: expected `%s`, found `%s`", ebuf, fbuf);
                         diag_emit(tc->diag, DIAG_ERROR, expr->call.args[i]->span, msg, "wrong argument type");
                     } else {
-                        args[i] = coerce_numeric(tc, args[i], fn->params[i].type);
+                        args[i] = coerce_value(tc, args[i], fn->params[i].type, expr->call.args[i]->span);
                     }
                 }
             }
@@ -993,7 +1046,7 @@ static HirStmt *check_stmt(TypeChecker *tc, const AstStmt *stmt) {
                              tbuf, ibuf);
                     diag_emit(tc->diag, DIAG_ERROR, stmt->var_decl.init->span, msg, "incompatible initializer");
                 } else {
-                    init_hir = coerce_numeric(tc, init_hir, var_ty);
+                    init_hir = coerce_value(tc, init_hir, var_ty, stmt->var_decl.init->span);
                 }
             }
 
@@ -1191,7 +1244,7 @@ static HirStmt *check_stmt(TypeChecker *tc, const AstStmt *stmt) {
                              "mismatched return type: expected `%s`, found `%s`", ebuf, fbuf);
                     diag_emit(tc->diag, DIAG_ERROR, stmt->return_stmt.value->span, msg, "wrong return type");
                 } else {
-                    val = coerce_numeric(tc, val, expected);
+                    val = coerce_value(tc, val, expected, stmt->return_stmt.value->span);
                 }
             } else if (expected->kind != HIR_TY_VOID && expected->kind != HIR_TY_ERROR) {
                 char ebuf[128], msg[256];
