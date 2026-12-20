@@ -34,7 +34,9 @@ static bool match(Parser *p, TokenType type) {
 }
 
 static void parser_error_at(Parser *p, Token tok, const char *msg, const char *label) {
-    if (p->panic_mode) return;
+    // After a nesting error the rest of the input is skipped: every enclosing rule
+    // would otherwise report its missing `)` or `}`.
+    if (p->panic_mode || p->too_deep) return;
     p->panic_mode = true;
     p->had_error = true;
     diag_emit(p->diag, DIAG_ERROR, tok.span, msg, label);
@@ -82,6 +84,30 @@ static void synchronize(Parser *p) {
 static void ensure_progress(Parser *p, unsigned long before) {
     if (p->panic_mode) synchronize(p);
     if (p->tokens_consumed == before && !check(p, TOKEN_EOF)) advance(p);
+}
+
+// Input nested past PARSER_MAX_NESTING: report it once and stop parsing. Skipping to
+// the end unwinds every rule at once, without each one reporting its own error.
+static void nesting_error(Parser *p, Span span) {
+    if (p->too_deep) return;
+    char msg[128];
+    snprintf(msg, sizeof(msg), "code is nested too deeply (the limit is %d levels)",
+             PARSER_MAX_NESTING);
+    diag_emit(p->diag, DIAG_ERROR, span, msg, "nesting limit reached here");
+    p->had_error = true;
+    p->too_deep = true;
+    p->panic_mode = true;
+    while (!check(p, TOKEN_EOF)) advance(p);
+}
+
+// Bracket a recursive rule; false means the limit was hit and the rule must not recurse
+static bool enter_nesting(Parser *p) {
+    if (++p->nesting > PARSER_MAX_NESTING) nesting_error(p, p->current.span);
+    return !p->too_deep;
+}
+
+static void leave_nesting(Parser *p) {
+    p->nesting--;
 }
 
 void parser_init(Parser *p, Preprocessor *pp, Arena *arena,
@@ -159,7 +185,12 @@ static AstType *parse_type(Parser *p) {
         return type;
     }
 
+    int levels = 0;
     while (match(p, TOKEN_STAR)) {
+        if (++levels > PARSER_MAX_NESTING) {   // The type checker recurses once per level
+            nesting_error(p, p->previous.span);
+            break;
+        }
         AstType *ptr = ARENA_NEW(p->arena, AstType);
         ptr->kind = TYPE_POINTER;
         ptr->is_const = match(p, TOKEN_CONST);
@@ -182,8 +213,13 @@ static AstType *parse_array_suffixes(Parser *p, AstType *base) {
 
     AstType *arr = ARENA_NEW(p->arena, AstType);
     arr->kind = TYPE_ARRAY;
-    arr->array.elem = parse_array_suffixes(p, base);
     arr->array.length = count;
+    if (enter_nesting(p)) {
+        arr->array.elem = parse_array_suffixes(p, base);
+    } else {
+        arr->array.elem = base;
+    }
+    leave_nesting(p);
     return arr;
 }
 
@@ -477,14 +513,57 @@ static AstExpr *parse_infix(Parser *p, AstExpr *lhs) {
     return bin;
 }
 
-static AstExpr *parse_expression_prec(Parser *p, Precedence min_prec) {
-    AstExpr *lhs = parse_prefix(p);
+static int expr_height(const AstExpr *e) {
+    return e ? e->depth : 0;
+}
 
-    while (min_prec <= get_infix_precedence(p->current.type)) {
-        advance(p);
-        lhs = parse_infix(p, lhs);
+static int max_int(int a, int b) {
+    return a > b ? a : b;
+}
+
+// Record the height of a new node from its (already finished) children. A chain like
+// `a + b + c + ...` is parsed by a loop, not recursion, yet builds a tree as tall as the
+// chain is long, and later passes recurse over that tree.
+static AstExpr *finish_expr(Parser *p, AstExpr *e) {
+    int h = 0;
+    switch (e->kind) {
+        case EXPR_UNARY:   h = expr_height(e->unary.operand); break;
+        case EXPR_POST_INC: h = expr_height(e->post_inc.target); break;
+        case EXPR_BINARY:  h = max_int(expr_height(e->binary.lhs), expr_height(e->binary.rhs)); break;
+        case EXPR_ASSIGN:  h = max_int(expr_height(e->assign.target), expr_height(e->assign.value)); break;
+        case EXPR_MEMBER:  h = expr_height(e->member.object); break;
+        case EXPR_INDEX:   h = max_int(expr_height(e->index.array), expr_height(e->index.index)); break;
+        case EXPR_VA_ARG:  h = expr_height(e->va_arg.ap); break;
+        case EXPR_CALL:
+            h = expr_height(e->call.callee);
+            for (int i = 0; i < e->call.arg_count; i++) h = max_int(h, expr_height(e->call.args[i]));
+            break;
+        default:
+            break;
+    }
+    e->depth = h + 1;
+    if (e->depth > PARSER_MAX_NESTING) nesting_error(p, e->span);
+    return e;
+}
+
+static AstExpr *parse_expression_prec(Parser *p, Precedence min_prec) {
+    if (!enter_nesting(p)) {
+        leave_nesting(p);
+        AstExpr *err = ARENA_NEW(p->arena, AstExpr);
+        err->kind = EXPR_INT_LIT;
+        err->span = p->current.span;
+        err->depth = 1;
+        return err;
     }
 
+    AstExpr *lhs = finish_expr(p, parse_prefix(p));
+
+    while (!p->too_deep && min_prec <= get_infix_precedence(p->current.type)) {
+        advance(p);
+        lhs = finish_expr(p, parse_infix(p, lhs));
+    }
+
+    leave_nesting(p);
     return lhs;
 }
 
@@ -514,7 +593,23 @@ static AstStmt *parse_block(Parser *p) {
     return blk;
 }
 
+static AstStmt *parse_statement_node(Parser *p);
+
+// Statements nest through blocks, `if`, loops and `switch`: bound the recursion
 static AstStmt *parse_statement(Parser *p) {
+    AstStmt *st;
+    if (enter_nesting(p)) {
+        st = parse_statement_node(p);
+    } else {
+        st = ARENA_NEW(p->arena, AstStmt);   // Empty block standing in for the rest
+        st->kind = STMT_BLOCK;
+        st->span = p->current.span;
+    }
+    leave_nesting(p);
+    return st;
+}
+
+static AstStmt *parse_statement_node(Parser *p) {
     if (match(p, TOKEN_LBRACE)) {
         return parse_block(p);
     }

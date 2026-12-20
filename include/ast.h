@@ -60,6 +60,7 @@ typedef enum {
 typedef struct AstExpr {
     AstExprKind kind;
     Span span;
+    int depth;         // Height of this expression tree (1 for a leaf), bounded by the parser
     union {
         long long int_val;
         double float_val;
@@ -234,6 +235,12 @@ typedef struct {
 // 5. PARSER API
 // ============================================================================
 
+// Deepest nesting accepted, counting parser recursion (parentheses, nested statements,
+// array dimensions), expression tree height, and pointer levels in one type. Later
+// passes recurse once per level, so this bounds their stack use too; main() runs the
+// compiler on a stack sized for it. Deeper input is a compile error, never a crash.
+#define PARSER_MAX_NESTING 10000
+
 typedef struct {
     Preprocessor *pp;
     Arena *arena;
@@ -244,6 +251,8 @@ typedef struct {
     bool had_error;
     bool panic_mode;
     unsigned long tokens_consumed;   // Lets error recovery loops check that they made progress
+    int nesting;                     // Current recursion depth of the parser
+    bool too_deep;                   // PARSER_MAX_NESTING was exceeded: parsing has stopped
 
     ArenaVec typedefs;   // InternedStr names declared with `typedef`
 } Parser;

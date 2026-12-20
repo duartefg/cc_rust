@@ -3,6 +3,7 @@
 #include <stdbool.h>
 #include <string.h>
 #include <unistd.h>
+#include <pthread.h>
 #include "arena.h"
 #include "lexer.h"
 #include "pp.h"
@@ -105,7 +106,7 @@ static char *read_source_file(Arena *arena, const char *path) {
     return buf;
 }
 
-int main(int argc, char **argv) {
+static int compile(int argc, char **argv) {
     CompilerOptions opts;
     if (!parse_args(argc, argv, &opts)) {
         return 1;
@@ -209,4 +210,38 @@ finish:
     arena_free(&mir_arena);
     interner_free(&interner);
     return diag.error_count > 0 ? 1 : 0;
+}
+
+// Every pass recurses once per level of nesting, up to PARSER_MAX_NESTING levels (an
+// expression and the statements around it), and the sanitizer build uses several KB of
+// stack per level. The compiler runs on a thread with a stack sized for that; the pages
+// are reserved, not used, so ordinary programs do not pay for it.
+#define COMPILER_STACK_SIZE ((size_t)512 * 1024 * 1024)
+
+typedef struct {
+    int argc;
+    char **argv;
+    int status;
+} CompileJob;
+
+static void *compile_thread(void *arg) {
+    CompileJob *job = arg;
+    job->status = compile(job->argc, job->argv);
+    return NULL;
+}
+
+int main(int argc, char **argv) {
+    CompileJob job = { argc, argv, 1 };
+    pthread_attr_t attr;
+    pthread_t thread;
+    bool started = pthread_attr_init(&attr) == 0 &&
+                   pthread_attr_setstacksize(&attr, COMPILER_STACK_SIZE) == 0 &&
+                   pthread_create(&thread, &attr, compile_thread, &job) == 0;
+    if (!started) {
+        // No large stack available: compile on the main stack, as deep as it allows
+        return compile(argc, argv);
+    }
+    pthread_join(thread, NULL);
+    pthread_attr_destroy(&attr);
+    return job.status;
 }

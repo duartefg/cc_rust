@@ -113,6 +113,32 @@ def nested_macros():
     return "%s\n#define M150 0\nint main() { return M0 %% 251; }\n" % defs
 
 
+# Deep nesting, just under PARSER_MAX_NESTING (10000): the parser and every later pass
+# recurse once per level, so these need the compiler's large stack
+DEEP = 9900
+
+
+def deep_chain():
+    # Parsed by a loop, but builds a tree DEEP levels tall
+    return "int main() { return (%s) %% 251; }\n" % " + ".join("1" for _ in range(DEEP))
+
+
+def deep_parens():
+    return "int main() { return %s1%s; }\n" % ("(" * DEEP, ")" * DEEP)
+
+
+def deep_blocks():
+    return "int main() {\n    int x = 0;\n%sx = 1;%s\n    return x;\n}\n" % ("{" * DEEP, "}" * DEEP)
+
+
+def deep_ifs():
+    return "int main() {\n    int x = 0;\n%sx = 5;\n    return x;\n}\n" % ("if (1) " * DEEP)
+
+
+def deep_assign():
+    return "int main() {\n    int a;\n    %s3;\n    return a;\n}\n" % ("a = " * DEEP)
+
+
 CASES = [
     ("long_block", long_block),
     ("many_functions", many_functions),
@@ -129,6 +155,11 @@ CASES = [
     ("long_macro_body", long_macro_body),
     ("deep_ifdef", deep_ifdef),
     ("nested_macros", nested_macros),
+    ("deep_chain", deep_chain),
+    ("deep_parens", deep_parens),
+    ("deep_blocks", deep_blocks),
+    ("deep_ifs", deep_ifs),
+    ("deep_assign", deep_assign),
 ]
 
 
@@ -161,18 +192,35 @@ def expect_error(name, files, main, message):
         with open(os.path.join(OUT, fname), "w") as f:
             f.write(text)
     c = run([CC, os.path.join(OUT, main), "--no-color", "-o", os.path.join(OUT, "limit_err")])
-    ok = c.returncode == 1 and ("error: " + message) in c.stderr
+    errors = c.stderr.count("\nerror: ") + c.stderr.startswith("error: ")
+    # The error itself plus "aborting due to 1 previous error(s)": no cascade of follow-ups
+    ok = c.returncode == 1 and ("error: " + message) in c.stderr and errors == 2
     print("  limits/%s -> %s" % (name, "rejected: " + message if ok else "FAIL:\n" + c.stderr[-2000:]))
     failed += not ok
 
 
 expect_error("include_recursion",
-             {"limit_self.h": '#include "limit_self.h"\nint x;\n',
+             {"limit_self.h": '#include "limit_self.h"\nint f(void);\n',
               "limit_include.c": '#include "limit_self.h"\nint main() { return 0; }\n'},
              "limit_include.c", "`#include` nested too deeply (is a header including itself?)")
 expect_error("macro_nesting",
              {"limit_macros.c": "\n".join("#define N%d (N%d + 1)" % (i, i + 1) for i in range(400))
                                 + "\n#define N400 0\nint main() { return N0; }\n"},
              "limit_macros.c", "macro expansion nested too deeply")
+
+TOO_DEEP = "code is nested too deeply (the limit is 10000 levels)"
+over = 10100
+expect_error("too_deep_chain",
+             {"limit_too_deep_chain.c": "int main() { return %s; }\n" % " + ".join("1" for _ in range(over))},
+             "limit_too_deep_chain.c", TOO_DEEP)
+expect_error("too_deep_parens",
+             {"limit_too_deep_parens.c": "int main() { return %s1%s; }\n" % ("(" * 200000, ")" * 200000)},
+             "limit_too_deep_parens.c", TOO_DEEP)
+expect_error("too_deep_blocks",
+             {"limit_too_deep_blocks.c": "int main() { %s%s return 0; }\n" % ("{" * over, "}" * over)},
+             "limit_too_deep_blocks.c", TOO_DEEP)
+expect_error("too_deep_pointer",
+             {"limit_too_deep_ptr.c": "int main() { int %sp = 0; return 0; }\n" % ("*" * over)},
+             "limit_too_deep_ptr.c", TOO_DEEP)
 
 sys.exit(1 if failed else 0)

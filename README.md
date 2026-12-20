@@ -6,9 +6,9 @@ A Rust-inspired C compiler written in pure C11, featuring a multi-stage IR pipel
 
 ## Why C11?
 
-The compiler is built with `-std=c11`: standard C11, without GNU extensions. The source builds cleanly with `-pedantic` under both gcc and clang.
+The compiler is built with `-std=c11`: standard C11, without GNU extensions. The source builds cleanly with `-pedantic` under both gcc and clang. Outside the C standard library it uses only a little POSIX, in `main.c`: a `pthread` to run the compiler on a large stack (see the nesting limit below), and `getpid`/`system` to call the linker.
 
-- **Portable and dependency-free.** Building it needs only a C11 compiler and `make`. There is no runtime, package manager or LLVM, and C compilers exist for nearly every platform. A compiler that implements Rust-style safety is itself written in a language that has none, so it relies on its own discipline instead: the AST, HIR and MIR each live in their own arena and are freed in one step, short-lived analysis tables are paired `malloc`/`free`, and the build runs under AddressSanitizer and UBSan, so a leak or overrun in the compiler fails the test suite.
+- **Portable and dependency-free.** Building it needs only a C11 compiler with POSIX threads, and `make`. There is no runtime, package manager or LLVM, and C compilers exist for nearly every platform. A compiler that implements Rust-style safety is itself written in a language that has none, so it relies on its own discipline instead: the AST, HIR and MIR each live in their own arena and are freed in one step, short-lived analysis tables are paired `malloc`/`free`, and the build runs under AddressSanitizer and UBSan, so a leak or overrun in the compiler fails the test suite.
 - **C11 features the code depends on.** These won't compile as C99:
   - *anonymous unions* hold the per-kind payload of every AST, HIR and MIR node (`expr->binary.lhs` instead of `expr->u.binary.lhs`);
   - `_Alignof` and `max_align_t` let the arena allocator (`arena.h`) align every object correctly, so its allocations are not undefined behavior.
@@ -150,6 +150,8 @@ Safety checker tests are data-driven:
 To add a case, drop a new file into either directory.
 
 `tests/limits.py` generates programs far larger than any fixed-size table the compiler once had: 600-statement blocks, 400 functions, 150-field structs, 60 parameters, 200 `case` labels, 300 heap locals in one scope, 100 nested loops, 300 typedefs, macros with 50 parameters or arguments of 1,200 tokens, and 150 nested `#ifndef`s. Each must exit with the same status as its gcc build. The two depth limits that remain, 256 nested `#include`s or macro expansions, must be reported as errors.
+
+Nesting is limited to 10,000 levels: parentheses, nested statements, the height of an expression (a chain like `1 + 1 + ... + 1` is as tall as it is long), and pointer levels in one type. Every pass recurses once per level, so the compiler runs on a thread with a 512 MB stack, which is reserved but only touched as deep code needs it. Deeper input is reported as ``code is nested too deeply`` instead of crashing the compiler. `tests/limits.py` compiles code nested 9,900 levels deep in each of these ways, matching gcc, and checks that 10,100 levels and 200,000 parentheses are rejected with that single error.
 
 ### Differential testing against gcc
 
