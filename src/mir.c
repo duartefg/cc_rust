@@ -123,6 +123,26 @@ static bool mir_block_terminated(const MirBuilder *b, MirBlockId id) {
 static MirOperand lower_expr_to_operand(MirBuilder *b, const HirExpr *expr);
 
 static MirPlace lower_lvalue_to_place(MirBuilder *b, const HirExpr *expr) {
+    if (expr->kind == HIR_EXPR_VAR && expr->var.is_global) {
+        // A global lives outside the frame: take its address into a temp and go through
+        // `(*temp)`, so fields, arrays and the safety checks work as for any pointer
+        HirType *ptr_ty = ARENA_NEW(b->arena, HirType);
+        ptr_ty->kind = HIR_TY_POINTER;
+        ptr_ty->size = 8;
+        ptr_ty->align = 8;
+        ptr_ty->pointee = expr->type;
+        MirLocalId tmp = mir_new_temp(b, ptr_ty, expr->span);
+        b->body->locals[tmp].global = expr->var.name;
+        mir_push_stmt(b, (MirStmt){
+            .kind = MIR_STMT_ASSIGN,
+            .span = expr->span,
+            .assign = {
+                .lhs = { .local = tmp },
+                .rhs = { .kind = MIR_RV_GLOBAL_ADDR, .global_name = expr->var.name }
+            }
+        });
+        return (MirPlace){ .local = tmp, .deref = true, .field = NULL };
+    }
     if (expr->kind == HIR_EXPR_VAR) {
         return (MirPlace){ .local = expr->var.local_id, .deref = false, .field = NULL };
     }
@@ -827,6 +847,8 @@ MirModule *mir_lower_hir(const HirModule *hir, Arena *mir_arena,
                          StringInterner *interner, DiagEngine *diag) {
     (void)diag;
     MirModule *mod = ARENA_NEW(mir_arena, MirModule);
+    mod->globals = hir->globals;
+    mod->global_count = hir->global_count;
     mod->body_count = hir->function_count;
     if (hir->function_count > 0) {
         mod->bodies = ARENA_ARRAY(mir_arena, MirBody *, (size_t)hir->function_count);
@@ -1037,6 +1059,7 @@ typedef struct {
     Span move_span;          // Exact source location where ownership was moved
     Span null_span;          // Where the value may have become null
     const char *null_fn;     // Allocation function that produced it, or NULL
+    const char *null_global; // Global variable it was read from, or NULL
 } SlotInfo;
 
 typedef struct {
@@ -1082,6 +1105,7 @@ static SlotInfo join_slot(SlotInfo a, SlotInfo b) {
         out.null_src = why->null_src;
         out.null_span = why->null_span;
         out.null_fn = why->null_fn;
+        out.null_global = why->null_global;
     }
     return out;
 }
@@ -1095,7 +1119,10 @@ static void report_null_deref(const CheckCtx *cx, const SlotInfo *info, uint32_t
         named = info->null_src;
     }
     const char *name = slot_name(cx->body, cx->t, named);
-    char msg[256], label[160], note[256], note_label[200];
+    if (named < cx->t->n_locals && cx->body->locals[named].is_temp && info->null_global) {
+        name = info->null_global;  // `*g` straight through the global
+    }
+    char msg[256], label[160], note[256], note_label[240];
     if (info->null == NULL_IS) {
         snprintf(msg, sizeof(msg), "dereference of null pointer `%s`", name);
         snprintf(label, sizeof(label), "`%s` is null here", name);
@@ -1106,7 +1133,12 @@ static void report_null_deref(const CheckCtx *cx, const SlotInfo *info, uint32_t
     diag_emit(cx->diag, DIAG_ERROR, span, msg, label);
 
     if (info->null_span.file == NULL) return;
-    if (info->null_fn) {
+    if (info->null_global) {
+        snprintf(note, sizeof(note), "global pointer `%s` is null until it is set, and any function may reset it",
+                 info->null_global);
+        snprintf(note_label, sizeof(note_label),
+                 "read here: copy it into a local variable, then check that with `if (!p) return ...;`");
+    } else if (info->null_fn) {
         snprintf(note, sizeof(note), "`%s()` returns null when the allocation fails", info->null_fn);
         snprintf(note_label, sizeof(note_label),
                  "`%s` may be null from here: check it with `if (%s)` or `if (!%s) return ...;`",
@@ -1221,6 +1253,7 @@ static void escape_slot(SlotInfo *si) {
     si->null = NULL_NONNULL;
     si->null_span = (Span){0};
     si->null_fn = NULL;
+    si->null_global = NULL;
     si->null_src = 0;
 }
 
@@ -1257,6 +1290,20 @@ static bool slot_is_pointer(const MirBody *body, const SlotTable *t, uint32_t s)
 }
 
 // Nullness of the value assigned to slot `dst` (`fresh` already holds what a plain copy carries)
+// A pointer read out of a global variable may be null: globals start out zeroed, and any
+// call may change them. Only a local copy can be checked, so `*g` is always an error.
+static bool null_from_global(const CheckCtx *cx, SlotInfo *fresh, MirOperand op, uint32_t src, Span span) {
+    if (op.kind != MIR_OP_COPY || !op.place.deref || op.place.local >= cx->t->n_locals) return false;
+    const char *global = cx->body->locals[op.place.local].global;
+    if (!global || !type_is_pointer(op.type)) return false;
+    fresh->null = NULL_MAYBE;
+    fresh->null_span = span;
+    fresh->null_fn = NULL;
+    fresh->null_global = global;
+    fresh->null_src = src;
+    return true;
+}
+
 static void null_transfer(const CheckCtx *cx, const SlotInfo *slots, SlotInfo *fresh,
                           uint32_t dst, const MirRvalue *rhs, Span span) {
     const SlotTable *t = cx->t;
@@ -1269,9 +1316,11 @@ static void null_transfer(const CheckCtx *cx, const SlotInfo *slots, SlotInfo *f
                 fresh->null = NULL_IS;
                 fresh->null_span = span;
                 fresh->null_fn = NULL;
+                fresh->null_global = NULL;
                 fresh->null_src = dst;
                 return;
             }
+            if (null_from_global(cx, fresh, rhs->use, dst_named ? dst : NO_SLOT, span)) return;
             // A copy already carries the source's nullness in `fresh`
             if (fresh->null != NULL_NONNULL && dst_named) fresh->null_src = dst;
             return;
@@ -1280,16 +1329,19 @@ static void null_transfer(const CheckCtx *cx, const SlotInfo *slots, SlotInfo *f
                 fresh->null = NULL_MAYBE;
                 fresh->null_span = span;
                 fresh->null_fn = rhs->call.func_name;
+                fresh->null_global = NULL;
                 fresh->null_src = dst;
             }
             return;
         case MIR_RV_BINARY:   // Pointer arithmetic / indexing: `p + i` is null-ish when `p` is
+            if (null_from_global(cx, fresh, rhs->binary.lhs, dst_named ? dst : NO_SLOT, span)) return;
             if (rhs->binary.lhs.kind == MIR_OP_COPY && type_is_pointer(rhs->binary.lhs.type)) {
                 uint32_t s = slot_of_place(t, rhs->binary.lhs.place);
                 if (s != NO_SLOT && !rhs->binary.lhs.place.deref) from = &slots[s];
             }
             break;
         case MIR_RV_CAST:
+            if (null_from_global(cx, fresh, rhs->cast_from, dst_named ? dst : NO_SLOT, span)) return;
             if (rhs->cast_from.kind == MIR_OP_COPY && type_is_pointer(rhs->cast_from.type)) {
                 uint32_t s = slot_of_place(t, rhs->cast_from.place);
                 if (s != NO_SLOT && !rhs->cast_from.place.deref) from = &slots[s];
@@ -1302,6 +1354,7 @@ static void null_transfer(const CheckCtx *cx, const SlotInfo *slots, SlotInfo *f
         fresh->null = from->null;
         fresh->null_span = from->null_span;
         fresh->null_fn = from->null_fn;
+        fresh->null_global = from->null_global;
         fresh->null_src = dst_named ? dst : from->null_src;
     }
 }
@@ -1351,6 +1404,8 @@ static void transfer_stmt(const CheckCtx *cx, SlotInfo *slots, const MirStmt *st
         case MIR_RV_VA_START:
         case MIR_RV_VA_ARG:
             check_operand_read(cx, slots, rhs.va_ap, span);
+            break;
+        case MIR_RV_GLOBAL_ADDR:
             break;
         case MIR_RV_BINARY:
             check_operand_read(cx, slots, rhs.binary.lhs, span);
@@ -1697,6 +1752,7 @@ static void stmt_uses(const BorrowCk *bc, const MirStmt *st, uint64_t *set) {
         case MIR_RV_CAST:     use_operand(bc, set, rhs.cast_from); break;
         case MIR_RV_VA_START:
         case MIR_RV_VA_ARG:   use_operand(bc, set, rhs.va_ap); break;
+        case MIR_RV_GLOBAL_ADDR: break;
         case MIR_RV_BINARY:
             use_operand(bc, set, rhs.binary.lhs);
             use_operand(bc, set, rhs.binary.rhs);
@@ -2050,6 +2106,8 @@ static void collect_accesses(const BorrowCk *bc, const MirStmt *st, AccessList *
         case MIR_RV_VA_ARG:
             access_operand(bc, list, rhs.va_ap);
             break;
+        case MIR_RV_GLOBAL_ADDR:
+            break;
         case MIR_RV_BINARY:
             access_operand(bc, list, rhs.binary.lhs);
             access_operand(bc, list, rhs.binary.rhs);
@@ -2390,11 +2448,13 @@ static void apply_null_tests(SlotInfo *slots, const NullTest *tests, int n, bool
             si->null = NULL_NONNULL;
             si->null_span = (Span){0};
             si->null_fn = NULL;
+            si->null_global = NULL;
             si->null_src = 0;
         } else {
             si->null = NULL_IS;
             si->null_span = span;
             si->null_fn = NULL;
+            si->null_global = NULL;
             si->null_src = tests[k].slot;
         }
     }
@@ -2556,6 +2616,9 @@ void mir_print(const MirModule *mir) {
                         printf("cast(");
                         mir_print_operand(body, rv.cast_from);
                         printf(")");
+                        break;
+                    case MIR_RV_GLOBAL_ADDR:
+                        printf("&global %s", rv.global_name);
                         break;
                     case MIR_RV_VA_START:
                     case MIR_RV_VA_ARG:

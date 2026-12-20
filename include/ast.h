@@ -213,7 +213,8 @@ typedef struct {
 typedef enum {
     DECL_FUNCTION,
     DECL_STRUCT,
-    DECL_TYPEDEF
+    DECL_TYPEDEF,
+    DECL_VAR          // Global variable
 } AstDeclKind;
 
 typedef struct AstDecl {
@@ -235,6 +236,11 @@ typedef struct AstDecl {
         } struct_decl;
 
         AstType *typedef_target;
+
+        struct {
+            AstType *type;
+            AstExpr *init;     // Constant initializer, or NULL (zero-initialized)
+        } var;
     };
 } AstDecl;
 

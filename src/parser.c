@@ -884,6 +884,51 @@ static void parse_param_list(Parser *p, ArenaVec *params, bool *out_variadic) {
     }
 }
 
+// After the type at the start of a top-level declaration: `name(params) { ... }` (or
+// `;`) is a function, and `name;`, `name[N];` or `name = constant;` a global variable.
+static AstDecl *parse_function_or_global(Parser *p, AstType *type) {
+    consume(p, TOKEN_IDENTIFIER, "expected a function or variable name", "expected identifier");
+    InternedStr name = intern_slice(p->interner, p->previous.start, (size_t)p->previous.length);
+    Span name_span = p->previous.span;
+
+    if (!check(p, TOKEN_LPAREN)) {
+        AstDecl *decl = ARENA_NEW(p->arena, AstDecl);
+        decl->kind = DECL_VAR;
+        decl->name = name;
+        decl->span = name_span;
+        decl->var.type = parse_array_suffixes(p, type);
+        if (match(p, TOKEN_EQUAL)) {
+            decl->var.init = parse_expression(p);
+        }
+        consume(p, TOKEN_SEMICOLON, "expected `;` after global variable", "expected `;`");
+        return decl;
+    }
+
+    consume(p, TOKEN_LPAREN, "expected `(` after function name", "expected `(`");
+    ArenaVec params = {0};
+    bool variadic = false;
+    parse_param_list(p, &params, &variadic);
+    consume(p, TOKEN_RPAREN, "expected `)` after function parameters", "expected `)`");
+
+    AstStmt *body = NULL;
+    if (match(p, TOKEN_LBRACE)) {
+        body = parse_block(p);
+    } else {
+        consume(p, TOKEN_SEMICOLON, "expected `{` or `;` after function signature", "expected `{` or `;`");
+    }
+
+    AstDecl *decl = ARENA_NEW(p->arena, AstDecl);
+    decl->kind = DECL_FUNCTION;
+    decl->name = name;
+    decl->span = name_span;
+    decl->func.return_type = type;
+    decl->func.param_count = (int)params.len;
+    decl->func.is_variadic = variadic;
+    decl->func.body = body;
+    decl->func.params = params.data;
+    return decl;
+}
+
 static AstDecl *parse_top_level_decl(Parser *p) {
     if (match(p, TOKEN_TYPEDEF)) {
         Span td_span = p->previous.span;
@@ -934,63 +979,11 @@ static AstDecl *parse_top_level_decl(Parser *p) {
             return decl;
         }
 
-        consume(p, TOKEN_IDENTIFIER, "expected function name", "expected identifier");
-        InternedStr fn_name = intern_slice(p->interner, p->previous.start, (size_t)p->previous.length);
-        Span fn_span = p->previous.span;
-
-        consume(p, TOKEN_LPAREN, "expected `(` after function name", "expected `(`");
-        ArenaVec params = {0};
-        bool variadic = false;
-        parse_param_list(p, &params, &variadic);
-        consume(p, TOKEN_RPAREN, "expected `)` after function parameters", "expected `)`");
-
-        AstStmt *body = NULL;
-        if (match(p, TOKEN_LBRACE)) {
-            body = parse_block(p);
-        } else {
-            consume(p, TOKEN_SEMICOLON, "expected `{` or `;` after function signature", "expected `{` or `;`");
-        }
-
-        AstDecl *decl = ARENA_NEW(p->arena, AstDecl);
-        decl->kind = DECL_FUNCTION;
-        decl->name = fn_name;
-        decl->span = fn_span;
-        decl->func.return_type = type;
-        decl->func.param_count = (int)params.len;
-        decl->func.is_variadic = variadic;
-        decl->func.body = body;
-        decl->func.params = params.data;
-        return decl;
+        return parse_function_or_global(p, type);
     }
 
-    AstType *ret_type = parse_type(p);
-    consume(p, TOKEN_IDENTIFIER, "expected function name", "expected identifier");
-    InternedStr fn_name = intern_slice(p->interner, p->previous.start, (size_t)p->previous.length);
-    Span fn_span = p->previous.span;
-
-    consume(p, TOKEN_LPAREN, "expected `(` after function name", "expected `(`");
-    ArenaVec params = {0};
-    bool variadic = false;
-    parse_param_list(p, &params, &variadic);
-    consume(p, TOKEN_RPAREN, "expected `)` after function parameters", "expected `)`");
-
-    AstStmt *body = NULL;
-    if (match(p, TOKEN_LBRACE)) {
-        body = parse_block(p);
-    } else {
-        consume(p, TOKEN_SEMICOLON, "expected `{` or `;` after function signature", "expected `{` or `;`");
-    }
-
-    AstDecl *decl = ARENA_NEW(p->arena, AstDecl);
-    decl->kind = DECL_FUNCTION;
-    decl->name = fn_name;
-    decl->span = fn_span;
-    decl->func.return_type = ret_type;
-    decl->func.param_count = (int)params.len;
-        decl->func.is_variadic = variadic;
-    decl->func.body = body;
-    decl->func.params = params.data;
-    return decl;
+    AstType *type = parse_type(p);
+    return parse_function_or_global(p, type);
 }
 
 AstTranslationUnit *parse_translation_unit(Parser *p) {
@@ -1206,6 +1199,14 @@ void ast_print(const AstTranslationUnit *tu) {
                 printf(" %s;\n", d->struct_decl.fields[f].name);
             }
             printf("}\n\n");
+        } else if (d->kind == DECL_VAR) {
+            printf("GlobalVar `%s`: ", d->name);
+            print_type(d->var.type);
+            if (d->var.init) {
+                printf(" = ");
+                print_expr(d->var.init);
+            }
+            printf(";\n\n");
         } else if (d->kind == DECL_FUNCTION) {
             printf("FuncDecl `%s`(", d->name);
             for (int p = 0; p < d->func.param_count; p++) {

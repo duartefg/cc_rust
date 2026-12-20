@@ -17,6 +17,7 @@ typedef struct {
     HirType *type;
     uint32_t local_id;
     HirFunction *func_def; // For SYM_FUNC
+    bool is_global;        // SYM_VAR declared at file scope
     Span span;
 } Symbol;
 
@@ -53,6 +54,8 @@ typedef struct {
 
     // Registered typedefs
     ArenaVec typedefs;   // TypedefEntry
+
+    ArenaVec globals;    // HirGlobal
 
     // Lexical scopes
     Scope *current_scope;
@@ -556,6 +559,7 @@ static HirExpr *check_expr(TypeChecker *tc, const AstExpr *expr) {
             out->is_lvalue = (sym->kind == SYM_VAR && sym->type->kind != HIR_TY_ARRAY);
             out->var.name = sym->name;
             out->var.local_id = sym->local_id;
+            out->var.is_global = sym->is_global;
             return out;
         }
 
@@ -1397,6 +1401,248 @@ static HirStmt *check_stmt(TypeChecker *tc, const AstStmt *stmt) {
 // 6. TOP-LEVEL TRANSLATION UNIT PASSES
 // ============================================================================
 
+// ----------------------------------------------------------------------------
+// Global variables: constant initializers folded at compile time
+// ----------------------------------------------------------------------------
+
+typedef struct {
+    bool is_float;
+    long long i;
+    double f;
+} ConstVal;
+
+// Wrap an integer result to the width of `ty` (`int` is 32 bits, `char` 8), as the
+// generated code would. Done with unsigned conversions: no undefined behavior here.
+static long long const_wrap(const HirType *ty, unsigned long long v) {
+    if (ty->kind == HIR_TY_CHAR) return (long long)(signed char)(unsigned char)v;
+    if (ty->kind == HIR_TY_INT) {
+        uint32_t w = (uint32_t)v;
+        return w > INT32_MAX ? (long long)w - 4294967296LL : (long long)w;
+    }
+    return (long long)v;
+}
+
+static double const_as_float(ConstVal v) {
+    return v.is_float ? v.f : (double)v.i;
+}
+
+// Evaluates a constant expression: literals, arithmetic and numeric casts. Returns
+// false (with a reason) for anything that needs the program to run.
+static bool eval_const(const HirExpr *e, ConstVal *out, const char **why) {
+    switch (e->kind) {
+        case HIR_EXPR_INT_LIT:
+            *out = (ConstVal){ .i = e->int_val };
+            return true;
+        case HIR_EXPR_FLOAT_LIT:
+            *out = (ConstVal){ .is_float = true, .f = e->type->kind == HIR_TY_FLOAT ? (double)(float)e->float_val
+                                                                                    : e->float_val };
+            return true;
+        case HIR_EXPR_CAST: {
+            ConstVal v;
+            if (!eval_const(e->unary.operand, &v, why)) return false;
+            if (is_float_type(e->type)) {
+                double f = const_as_float(v);
+                *out = (ConstVal){ .is_float = true, .f = e->type->kind == HIR_TY_FLOAT ? (double)(float)f : f };
+            } else if (is_integer_type(e->type)) {
+                if (v.is_float) {
+                    if (!(v.f > -2147483649.0 && v.f < 2147483648.0)) {
+                        *why = "the value does not fit in the integer type";
+                        return false;
+                    }
+                    *out = (ConstVal){ .i = const_wrap(e->type, (unsigned long long)(long long)v.f) };
+                } else {
+                    *out = (ConstVal){ .i = const_wrap(e->type, (unsigned long long)v.i) };
+                }
+            } else {
+                *why = "only numeric casts can be evaluated at compile time";
+                return false;
+            }
+            return true;
+        }
+        case HIR_EXPR_UNARY: {
+            ConstVal v;
+            if (!eval_const(e->unary.operand, &v, why)) return false;
+            switch (e->unary.op) {
+                case TOKEN_MINUS:
+                    if (v.is_float) *out = (ConstVal){ .is_float = true, .f = -v.f };
+                    else *out = (ConstVal){ .i = const_wrap(e->type, 0ULL - (unsigned long long)v.i) };
+                    return true;
+                case TOKEN_TILDE:
+                    *out = (ConstVal){ .i = const_wrap(e->type, ~(unsigned long long)v.i) };
+                    return true;
+                case TOKEN_BANG:
+                    *out = (ConstVal){ .i = v.is_float ? v.f == 0.0 : v.i == 0 };
+                    return true;
+                default:
+                    break;
+            }
+            break;
+        }
+        case HIR_EXPR_BINARY: {
+            ConstVal a, b;
+            if (!eval_const(e->binary.lhs, &a, why) || !eval_const(e->binary.rhs, &b, why)) return false;
+            TokenType op = e->binary.op;
+            if (op == TOKEN_AMP_AMP || op == TOKEN_PIPE_PIPE) {
+                bool x = a.is_float ? a.f != 0.0 : a.i != 0;
+                bool y = b.is_float ? b.f != 0.0 : b.i != 0;
+                *out = (ConstVal){ .i = op == TOKEN_AMP_AMP ? (x && y) : (x || y) };
+                return true;
+            }
+            if (a.is_float || b.is_float) {
+                double x = const_as_float(a), y = const_as_float(b), r;
+                switch (op) {
+                    case TOKEN_PLUS:  r = x + y; break;
+                    case TOKEN_MINUS: r = x - y; break;
+                    case TOKEN_STAR:  r = x * y; break;
+                    case TOKEN_SLASH: r = x / y; break;
+                    case TOKEN_EQUAL_EQUAL: *out = (ConstVal){ .i = x == y }; return true;
+                    case TOKEN_BANG_EQUAL:  *out = (ConstVal){ .i = x != y }; return true;
+                    case TOKEN_LT:          *out = (ConstVal){ .i = x < y };  return true;
+                    case TOKEN_LT_EQUAL:    *out = (ConstVal){ .i = x <= y }; return true;
+                    case TOKEN_GT:          *out = (ConstVal){ .i = x > y };  return true;
+                    case TOKEN_GT_EQUAL:    *out = (ConstVal){ .i = x >= y }; return true;
+                    default: *why = "unsupported operator in a constant"; return false;
+                }
+                *out = (ConstVal){ .is_float = true, .f = e->type->kind == HIR_TY_FLOAT ? (double)(float)r : r };
+                return true;
+            }
+            unsigned long long x = (unsigned long long)a.i, y = (unsigned long long)b.i;
+            long long r;
+            switch (op) {
+                case TOKEN_PLUS:  r = const_wrap(e->type, x + y); break;
+                case TOKEN_MINUS: r = const_wrap(e->type, x - y); break;
+                case TOKEN_STAR:  r = const_wrap(e->type, x * y); break;
+                case TOKEN_SLASH:
+                case TOKEN_PERCENT:
+                    if (b.i == 0) { *why = "division by zero"; return false; }
+                    if (a.i == INT32_MIN && b.i == -1) { *why = "the result overflows `int`"; return false; }
+                    r = op == TOKEN_SLASH ? a.i / b.i : a.i % b.i;
+                    break;
+                case TOKEN_AMPERSAND: r = const_wrap(e->type, x & y); break;
+                case TOKEN_PIPE:      r = const_wrap(e->type, x | y); break;
+                case TOKEN_CARET:     r = const_wrap(e->type, x ^ y); break;
+                case TOKEN_LSHIFT:
+                case TOKEN_RSHIFT:
+                    if (b.i < 0 || b.i > 31) { *why = "shift count out of range"; return false; }
+                    r = op == TOKEN_LSHIFT ? const_wrap(e->type, x << y) : a.i >> b.i;
+                    break;
+                case TOKEN_EQUAL_EQUAL: r = a.i == b.i; break;
+                case TOKEN_BANG_EQUAL:  r = a.i != b.i; break;
+                case TOKEN_LT:          r = a.i < b.i;  break;
+                case TOKEN_LT_EQUAL:    r = a.i <= b.i; break;
+                case TOKEN_GT:          r = a.i > b.i;  break;
+                case TOKEN_GT_EQUAL:    r = a.i >= b.i; break;
+                default: *why = "unsupported operator in a constant"; return false;
+            }
+            *out = (ConstVal){ .i = r };
+            return true;
+        }
+        default:
+            break;
+    }
+    *why = "it must be a compile-time constant: a number, string literal, `sizeof`, "
+           "or arithmetic on those";
+    return false;
+}
+
+static Symbol *find_in_scope(Scope *s, InternedStr name) {
+    for (int i = 0; i < s->count; i++) {
+        if (s->symbols[i].name == name) return &s->symbols[i];
+    }
+    return NULL;
+}
+
+// Checks a global's initializer against its type and folds it into `g`
+static void fold_global_init(TypeChecker *tc, const AstDecl *d, HirGlobal *g) {
+    HirType *ty = g->type;
+    Span span = d->var.init->span;
+    if (ty->kind == HIR_TY_ARRAY || ty->kind == HIR_TY_STRUCT) {
+        diag_emit(tc->diag, DIAG_ERROR, span,
+                  "global arrays and structs cannot have an initializer yet",
+                  "remove it: they start zeroed");
+        return;
+    }
+    HirExpr *init = check_expr(tc, d->var.init);
+    if (init->type->kind == HIR_TY_ERROR) return;
+    if (!is_assignable(ty, d->var.init, init->type)) {
+        char tbuf[128], vbuf[128], msg[320];
+        format_type_name(ty, tbuf, sizeof(tbuf));
+        format_type_name(init->type, vbuf, sizeof(vbuf));
+        snprintf(msg, sizeof(msg), "mismatched types in global initializer: expected `%s`, found `%s`",
+                 tbuf, vbuf);
+        diag_emit(tc->diag, DIAG_ERROR, span, msg, "expected due to this type");
+        return;
+    }
+    init = coerce_value(tc, init, ty, span);
+
+    // `const char *s = "..."` arrives as a pointer cast of the literal
+    const HirExpr *lit = init;
+    while (lit->kind == HIR_EXPR_CAST && lit->type->kind == HIR_TY_POINTER) lit = lit->unary.operand;
+    if (ty->kind == HIR_TY_POINTER && lit->kind == HIR_EXPR_STRING_LIT) {
+        g->init_kind = HIR_INIT_STRING;
+        g->str_val = lit->str_val;
+        return;
+    }
+
+    ConstVal v;
+    const char *why = NULL;
+    if (!eval_const(init, &v, &why)) {
+        char msg[256];
+        snprintf(msg, sizeof(msg), "the initializer of global `%s` is not a constant", d->name);
+        diag_emit(tc->diag, DIAG_ERROR, span, msg, why);
+        return;
+    }
+    if (ty->kind == HIR_TY_POINTER && (v.is_float || v.i != 0)) {
+        diag_emit(tc->diag, DIAG_ERROR, span,
+                  "a global pointer can only be initialized to `0` or a string literal",
+                  "not a null pointer constant");
+        return;
+    }
+    if (is_float_type(ty)) {
+        g->init_kind = HIR_INIT_FLOAT;
+        g->float_val = const_as_float(v);
+    } else {
+        g->int_val = v.is_float ? (long long)v.f : v.i;
+        g->init_kind = g->int_val == 0 ? HIR_INIT_ZERO : HIR_INIT_INT;
+    }
+}
+
+// Type-checks a global variable, folds its initializer, and makes it visible to the
+// declarations after it
+static void check_global(TypeChecker *tc, const AstDecl *d) {
+    Symbol *prev = find_in_scope(tc->current_scope, d->name);
+    if (prev) {
+        char msg[256];
+        snprintf(msg, sizeof(msg), "`%s` is already defined as a %s", d->name,
+                 prev->kind == SYM_FUNC ? "function" : "global variable");
+        diag_emit(tc->diag, DIAG_ERROR, d->span, msg, "redefined here");
+        return;
+    }
+
+    HirType *ty = resolve_ast_type(tc, d->var.type, d->span);
+    if (ty->kind != HIR_TY_ERROR && (ty->kind == HIR_TY_VOID || ty->size == 0)) {
+        diag_emit(tc->diag, DIAG_ERROR, d->span,
+                  ty->kind == HIR_TY_VOID ? "a variable cannot have type `void`"
+                                          : "a global variable needs a complete type",
+                  "invalid type");
+        ty = tc->ty_error;
+    }
+
+    HirGlobal g = { .name = d->name, .type = ty, .init_kind = HIR_INIT_ZERO, .span = d->span };
+    if (d->var.init && ty->kind != HIR_TY_ERROR) fold_global_init(tc, d, &g);
+
+    // Declared even when invalid, so its uses do not report it as missing
+    insert_symbol(tc, (Symbol){
+        .name = d->name,
+        .kind = SYM_VAR,
+        .type = ty,
+        .is_global = true,
+        .span = d->span
+    });
+    if (ty->kind == HIR_TY_ERROR) return;
+    ARENA_VEC_PUSH(tc->arena, tc->globals, HirGlobal) = g;
+}
+
 HirModule *typeck_lower_ast(const AstTranslationUnit *tu, Arena *hir_arena,
                             StringInterner *interner, DiagEngine *diag) {
     TypeChecker tc;
@@ -1551,10 +1797,15 @@ HirModule *typeck_lower_ast(const AstTranslationUnit *tu, Arena *hir_arena,
         funcs[fn_count++] = fn;
     }
 
-    // Pass 4: Type-check function bodies and lower AST statements/expressions to HIR
+    // Pass 4: In declaration order, define global variables (each visible only to what
+    // follows it, as in C), and type-check function bodies, lowering them to HIR
     int fn_idx = 0;
     for (int i = 0; i < tu->decl_count; i++) {
         const AstDecl *d = tu->decls[i];
+        if (d->kind == DECL_VAR) {
+            check_global(&tc, d);
+            continue;
+        }
         if (d->kind != DECL_FUNCTION) continue;
 
         HirFunction *fn = funcs[fn_idx++];
@@ -1586,6 +1837,8 @@ HirModule *typeck_lower_ast(const AstTranslationUnit *tu, Arena *hir_arena,
     mod->struct_count = (int)tc.structs.len;
     mod->functions = funcs;
     mod->function_count = fn_count;
+    mod->globals = tc.globals.data;
+    mod->global_count = (int)tc.globals.len;
     return mod;
 }
 
@@ -1601,7 +1854,10 @@ static void hir_print_expr(const HirExpr *e) {
         case HIR_EXPR_INT_LIT:    printf("%lld: %s", e->int_val, ty_buf); break;
         case HIR_EXPR_FLOAT_LIT:  printf("%g: %s", e->float_val, ty_buf); break;
         case HIR_EXPR_STRING_LIT: printf("\"%s\": %s", e->str_val, ty_buf); break;
-        case HIR_EXPR_VAR:        printf("%s#%u: %s", e->var.name, e->var.local_id, ty_buf); break;
+        case HIR_EXPR_VAR:
+            if (e->var.is_global) printf("global %s: %s", e->var.name, ty_buf);
+            else printf("%s#%u: %s", e->var.name, e->var.local_id, ty_buf);
+            break;
         case HIR_EXPR_ADDR_OF:
             printf("(&"); hir_print_expr(e->unary.operand); printf("): %s", ty_buf); break;
         case HIR_EXPR_DEREF:
@@ -1716,6 +1972,19 @@ void hir_print(const HirModule *mod) {
         }
         printf("}\n\n");
     }
+    for (int i = 0; i < mod->global_count; i++) {
+        const HirGlobal *g = &mod->globals[i];
+        char ty_buf[128];
+        format_type_name(g->type, ty_buf, sizeof(ty_buf));
+        printf("HirGlobal `%s`: %s (size = %zu bytes) = ", g->name, ty_buf, g->type->size);
+        switch (g->init_kind) {
+            case HIR_INIT_ZERO:   printf("zero\n"); break;
+            case HIR_INIT_INT:    printf("%lld\n", g->int_val); break;
+            case HIR_INIT_FLOAT:  printf("%g\n", g->float_val); break;
+            case HIR_INIT_STRING: printf("\"%s\"\n", g->str_val); break;
+        }
+    }
+    if (mod->global_count > 0) printf("\n");
 
     for (int i = 0; i < mod->function_count; i++) {
         const HirFunction *fn = mod->functions[i];

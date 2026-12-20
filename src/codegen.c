@@ -123,6 +123,18 @@ static void emit_store_place(CodegenCtx *cg, MirPlace place, const HirType *ty) 
     }
 }
 
+static void emit_string_bytes(FILE *out, const char *str) {
+    fprintf(out, "    .string \"");
+    for (const char *p = str; *p; p++) {
+        if (*p == '\n') fprintf(out, "\\n");
+        else if (*p == '\t') fprintf(out, "\\t");
+        else if (*p == '"') fprintf(out, "\\\"");
+        else if (*p == '\\') fprintf(out, "\\\\");
+        else fputc(*p, out);
+    }
+    fprintf(out, "\"\n");
+}
+
 // Evaluates `op` and places its 64-bit value (or sign-extended 32-bit int) into `%rax`
 static void emit_load_operand(CodegenCtx *cg, MirOperand op) {
     switch (op.kind) {
@@ -147,15 +159,7 @@ static void emit_load_operand(CodegenCtx *cg, MirOperand op) {
             int str_id = cg->string_lit_count++;
             fprintf(cg->out, "    .section .rodata\n");
             fprintf(cg->out, ".LC_%s_%d:\n", cg->body->name, str_id);
-            fprintf(cg->out, "    .string \"");
-            for (const char *p = op.str_val; *p; p++) {
-                if (*p == '\n') fprintf(cg->out, "\\n");
-                else if (*p == '\t') fprintf(cg->out, "\\t");
-                else if (*p == '"') fprintf(cg->out, "\\\"");
-                else if (*p == '\\') fprintf(cg->out, "\\\\");
-                else fputc(*p, cg->out);
-            }
-            fprintf(cg->out, "\"\n");
+            emit_string_bytes(cg->out, op.str_val);
             fprintf(cg->out, "    .text\n");
             fprintf(cg->out, "    leaq .LC_%s_%d(%%rip), %%rax\n", cg->body->name, str_id);
             break;
@@ -244,6 +248,11 @@ static void emit_stmt(CodegenCtx *cg, MirStmt stmt) {
         case MIR_RV_REF:
             emit_place_addr(cg, rhs.ref_place);
             fprintf(cg->out, "    movq %%rcx, %%rax\n");
+            emit_store_place(cg, lhs, lhs_ty);
+            break;
+
+        case MIR_RV_GLOBAL_ADDR:
+            fprintf(cg->out, "    leaq %s(%%rip), %%rax\n", rhs.global_name);
             emit_store_place(cg, lhs, lhs_ty);
             break;
 
@@ -712,6 +721,51 @@ static void emit_function(CodegenCtx *cg, const MirBody *body) {
     free(cg->local_offsets);
 }
 
+// A global variable: zero-filled ones go in `.bss`, the rest in `.data`
+static void emit_global(FILE *out, const HirGlobal *g) {
+    const HirType *ty = g->type;
+    if (g->init_kind == HIR_INIT_ZERO) {
+        fprintf(out, "    .bss\n");
+    } else {
+        fprintf(out, "    .data\n");
+    }
+    fprintf(out, "    .globl %s\n", g->name);
+    fprintf(out, "    .align %zu\n", ty->align > 0 ? ty->align : 1);
+    fprintf(out, "    .type %s, @object\n", g->name);
+    fprintf(out, "    .size %s, %zu\n", g->name, ty->size);
+    fprintf(out, "%s:\n", g->name);
+
+    switch (g->init_kind) {
+        case HIR_INIT_ZERO:
+            fprintf(out, "    .zero %zu\n", ty->size);
+            break;
+        case HIR_INIT_INT:
+            if (ty->kind == HIR_TY_CHAR) fprintf(out, "    .byte %lld\n", g->int_val);
+            else if (ty->kind == HIR_TY_INT) fprintf(out, "    .long %lld\n", g->int_val);
+            else fprintf(out, "    .quad %lld\n", g->int_val);
+            break;
+        case HIR_INIT_FLOAT:
+            if (ty->kind == HIR_TY_FLOAT) {
+                float f = (float)g->float_val;
+                uint32_t bits = 0;
+                memcpy(&bits, &f, sizeof(float));
+                fprintf(out, "    .long %u\n", bits);
+            } else {
+                unsigned long long bits = 0;
+                memcpy(&bits, &g->float_val, sizeof(double));
+                fprintf(out, "    .quad %llu\n", bits);
+            }
+            break;
+        case HIR_INIT_STRING:
+            fprintf(out, "    .quad .LG_%s\n", g->name);
+            fprintf(out, "    .section .rodata\n");
+            fprintf(out, ".LG_%s:\n", g->name);
+            emit_string_bytes(out, g->str_val);
+            break;
+    }
+    fprintf(out, "    .text\n");
+}
+
 bool codegen_emit_x86_64(const MirModule *mir, const char *out_asm_path) {
     FILE *out = fopen(out_asm_path, "w");
     if (!out) {
@@ -732,6 +786,10 @@ bool codegen_emit_x86_64(const MirModule *mir, const char *out_asm_path) {
 
     for (int i = 0; i < mir->body_count; i++) {
         emit_function(&cg, mir->bodies[i]);
+    }
+
+    for (int i = 0; i < mir->global_count; i++) {
+        emit_global(out, &mir->globals[i]);
     }
 
     // Mark stack as non-executable for modern Linux linkers (ld)

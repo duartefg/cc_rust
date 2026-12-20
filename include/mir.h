@@ -46,7 +46,8 @@ typedef enum {
     MIR_RV_CALL,           // func(args...)
     MIR_RV_CAST,           // Numeric conversion of `cast_from` to the destination's type
     MIR_RV_VA_START,       // Initialize the `va_list` that `va_ap` points to
-    MIR_RV_VA_ARG          // Fetch the next variadic argument (destination's type) from `va_ap`
+    MIR_RV_VA_ARG,         // Fetch the next variadic argument (destination's type) from `va_ap`
+    MIR_RV_GLOBAL_ADDR     // Address of the global variable `global_name`
 } MirRvalueKind;
 
 typedef struct {
@@ -56,6 +57,7 @@ typedef struct {
         MirOperand cast_from;
         MirOperand va_ap;      // Address of a `va_list` (array decays to its address)
         MirPlace ref_place;
+        InternedStr global_name;
         struct {
             TokenType op;
             MirOperand operand;
@@ -132,6 +134,7 @@ typedef struct {
     bool is_param;
     bool is_temp;
     bool is_borrow;   // Temp holding a pointer only to dereference it (`*s.p`): never owns
+    InternedStr global; // Temp holding the address of this global variable, else NULL
     Span span;
 } MirLocalDecl;
 
@@ -154,6 +157,8 @@ typedef struct {
 typedef struct {
     MirBody **bodies;
     int body_count;
+    const HirGlobal *globals;   // Emitted as `.data` / `.bss` by the code generator
+    int global_count;
 } MirModule;
 
 // ============================================================================

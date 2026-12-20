@@ -91,7 +91,8 @@ typedef struct HirExpr {
         InternedStr str_val;
         struct {
             InternedStr name;
-            uint32_t local_id; // Unique slot ID for MIR/borrow checker
+            uint32_t local_id; // Unique slot ID for MIR/borrow checker (locals only)
+            bool is_global;    // A global variable, addressed by `name`
         } var;
 
         struct {
@@ -207,11 +208,30 @@ typedef struct {
     Span span;
 } HirFunction;
 
+typedef enum {
+    HIR_INIT_ZERO,     // No initializer: zero-filled (`.bss`)
+    HIR_INIT_INT,      // Integer, `char` or null pointer constant
+    HIR_INIT_FLOAT,    // `float` / `double` constant
+    HIR_INIT_STRING    // `char *` pointing at a string literal
+} HirInitKind;
+
+typedef struct {
+    InternedStr name;
+    HirType *type;
+    HirInitKind init_kind;
+    long long int_val;
+    double float_val;
+    InternedStr str_val;
+    Span span;
+} HirGlobal;
+
 typedef struct {
     HirStructDef **structs;
     int struct_count;
     HirFunction **functions;
     int function_count;
+    HirGlobal *globals;
+    int global_count;
 } HirModule;
 
 // ============================================================================
