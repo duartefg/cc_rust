@@ -4,6 +4,18 @@
 
 A Rust-inspired C compiler written in pure C11, featuring a multi-stage IR pipeline (`AST` -> `HIR` -> `MIR`), `rustc`-style span diagnostics, compile-time ownership/borrow safety checks, automatic drop elaboration (`free()` insertion), and System V AMD64 (`x86_64`) assembly code generation.
 
+## Why C11?
+
+The compiler is built with `-std=c11`: standard C11, without GNU extensions. The source builds cleanly with `-pedantic` under both gcc and clang.
+
+- **Portable and dependency-free.** Building it needs only a C11 compiler and `make`. There is no runtime, package manager or LLVM, and C compilers exist for nearly every platform. A compiler that implements Rust-style safety is itself written in a language that has none, so it relies on its own discipline instead: the AST, HIR and MIR each live in their own arena and are freed in one step, short-lived analysis tables are paired `malloc`/`free`, and the build runs under AddressSanitizer and UBSan, so a leak or overrun in the compiler fails the test suite.
+- **C11 features the code depends on.** These won't compile as C99:
+  - *anonymous unions* hold the per-kind payload of every AST, HIR and MIR node (`expr->binary.lhs` instead of `expr->u.binary.lhs`);
+  - `_Alignof` and `max_align_t` let the arena allocator (`arena.h`) align every object correctly, so its allocations are not undefined behavior.
+- **Same language as its input.** The compiler accepts a subset of C, and is written in C, so its own source is a constant reference for the semantics it implements (struct layout, integer promotions, the varargs ABI). It is not self-hosting yet, since it does not handle libc headers.
+
+What `-std=c11` does *not* mean: the language the compiler **accepts** is a C subset, not all of C11 (no `_Generic`, `_Atomic`, `_Alignas` or threads, for example).
+
 ## Architecture
 
 ```
