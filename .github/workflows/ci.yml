@@ -1,0 +1,29 @@
+name: CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install build & verification tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc make valgrind
+
+      - name: Build cc_rust (with ASan & UBSan)
+        run: make clean && make
+
+      - name: Run compiler test suite
+        run: make test
+
+      - name: Verify zero memory leaks with Valgrind
+        run: valgrind --leak-check=full --error-exitcode=1 ./build/auto_drop_test

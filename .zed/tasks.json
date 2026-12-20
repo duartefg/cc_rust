@@ -1,0 +1,26 @@
+[
+  {
+    "label": "Build cc_rust",
+    "command": "make",
+    "use_new_terminal": false,
+    "allow_concurrent_runs": false
+  },
+  {
+    "label": "Run Test Suite (make test)",
+    "command": "make test",
+    "use_new_terminal": false,
+    "allow_concurrent_runs": false
+  },
+  {
+    "label": "Emit MIR for Active File",
+    "command": "./cc_rust \"$ZED_FILE\" --emit-mir",
+    "use_new_terminal": false,
+    "allow_concurrent_runs": false
+  },
+  {
+    "label": "Compile & Run Active C File",
+    "command": "./cc_rust \"$ZED_FILE\" -o /tmp/cc_rust_run && /tmp/cc_rust_run",
+    "use_new_terminal": false,
+    "allow_concurrent_runs": false
+  }
+]

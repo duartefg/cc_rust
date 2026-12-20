@@ -2,15 +2,16 @@ CC       := gcc
 CFLAGS   := -Wall -Wextra -std=c11 -g -O1 -fsanitize=address,undefined -Iinclude
 DEPFLAGS := -MMD -MP
 
-SRC_DIR := src
-OBJ_DIR := build
-TARGET  := cc_rust
+SRC_DIR  := src
+OBJ_DIR  := build
+TEST_DIR := tests
+TARGET   := cc_rust
 
-SRCS    := $(wildcard $(SRC_DIR)/*.c)
-OBJS    := $(patsubst $(SRC_DIR)/%.c,$(OBJ_DIR)/%.o,$(SRCS))
-DEPS    := $(OBJS:.o=.d)
+SRCS     := $(wildcard $(SRC_DIR)/*.c)
+OBJS     := $(patsubst $(SRC_DIR)/%.c,$(OBJ_DIR)/%.o,$(SRCS))
+DEPS     := $(OBJS:.o=.d)
 
-.PHONY: all clean run
+.PHONY: all clean run test
 
 all: $(TARGET)
 
@@ -25,6 +26,29 @@ $(OBJ_DIR):
 
 run: $(TARGET)
 	./$(TARGET) --help
+
+test: $(TARGET) | $(OBJ_DIR)
+	@echo "=== Running Positive Codegen & Execution Tests ==="
+	./$(TARGET) $(TEST_DIR)/test_prog.c -o $(OBJ_DIR)/test_prog
+	@out=$$(./$(OBJ_DIR)/test_prog); \
+	echo "  test_prog      -> $$out"; \
+	[ "$$out" = "fib(10) = 55" ]
+	./$(TARGET) $(TEST_DIR)/auto_drop_test.c -o $(OBJ_DIR)/auto_drop_test
+	@out=$$(./$(OBJ_DIR)/auto_drop_test); \
+	echo "  auto_drop_test -> $$out"; \
+	[ "$$out" = "Result with auto-drop = 17" ]
+	./$(TARGET) $(TEST_DIR)/features_test.c -o $(OBJ_DIR)/features_test
+	@out=$$(./$(OBJ_DIR)/features_test); \
+	echo "  features_test  -> $$out"; \
+	[ "$$out" = "Array length = 6, Total = 235" ]
+	@echo "=== Running Negative Compile-Time Safety Tests ==="
+	@if ./$(TARGET) $(TEST_DIR)/use_after_move.c --no-color -o $(OBJ_DIR)/use_after_move 2> $(OBJ_DIR)/move_err.txt; then \
+		echo "FAIL: use_after_move.c should have been rejected!"; exit 1; \
+	fi
+	@grep -q "error: use of moved pointer \`p\`" $(OBJ_DIR)/move_err.txt
+	@grep -q "note: value moved here" $(OBJ_DIR)/move_err.txt
+	@echo "  use_after_move -> caught at compile time with move-site note!"
+	@echo "=== All tests passed! ==="
 
 clean:
 	rm -rf $(OBJ_DIR) $(TARGET)
