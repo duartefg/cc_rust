@@ -69,6 +69,10 @@ A Rust-inspired C compiler written in pure C11, featuring a multi-stage IR pipel
 ```bash
 make
 
+# Hello, world!
+./cc_rust examples/hello.c -o hello
+./hello
+
 # Compile a C program to a native Linux binary
 ./cc_rust tests/features_test.c -o features_test
 ./features_test
@@ -148,6 +152,25 @@ Failing fuzz programs are kept in `build/fuzz/fail_SEED.c`.
 ## Examples
 
 Every diagnostic below is real compiler output (`--no-color`).
+
+### Hello, world!
+
+[`examples/hello.c`](examples/hello.c). There are no libc headers, so `printf` is declared by hand:
+
+```c
+int printf(const char *fmt, ...);
+
+int main() {
+    printf("Hello, world!\n");
+    return 0;
+}
+```
+
+```console
+$ ./cc_rust examples/hello.c -o hello
+$ ./hello
+Hello, world!
+```
 
 ### Automatic `free()`
 

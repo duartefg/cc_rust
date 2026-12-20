@@ -11,6 +11,7 @@ tests/test_prog
 tests/auto_drop_test
 tests/use_after_move
 tests/features_test
+/hello
 
 # Editor / OS files
 .vscode/
