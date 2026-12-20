@@ -102,7 +102,7 @@ test: $(TARGET) | $(OBJ_DIR)
 	@# Each tests/reject/*.c must fail with exactly its `// expect-error:` lines (plus any `// expect-note:`)
 	@for f in $(TEST_DIR)/reject/*.c; do \
 		err=$(OBJ_DIR)/reject_err.txt; \
-		if ./$(TARGET) $$f --no-color -o $(OBJ_DIR)/reject_bin 2> $$err; then \
+		if timeout 10 ./$(TARGET) $$f --no-color -o $(OBJ_DIR)/reject_bin 2> $$err; then \
 			echo "FAIL: $$f should have been rejected"; exit 1; \
 		fi; \
 		want=$$(grep -c '^// expect-error: ' $$f); \

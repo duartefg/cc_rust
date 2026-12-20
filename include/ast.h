@@ -243,6 +243,7 @@ typedef struct {
     Token previous;
     bool had_error;
     bool panic_mode;
+    unsigned long tokens_consumed;   // Lets error recovery loops check that they made progress
 
     InternedStr typedefs[256];
     int typedef_count;

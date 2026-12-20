@@ -8,6 +8,7 @@
 // ============================================================================
 
 static void advance(Parser *p) {
+    p->tokens_consumed++;
     p->previous = p->current;
     for (;;) {
         p->current = pp_next_token(p->pp);
@@ -73,6 +74,14 @@ static void synchronize(Parser *p) {
         }
         advance(p);
     }
+}
+
+// End of one iteration of a loop that parses a list (declarations, statements, fields):
+// resynchronize after an error, and skip a token if the iteration consumed none, so a
+// token that no rule can start with cannot make the loop spin forever.
+static void ensure_progress(Parser *p, unsigned long before) {
+    if (p->panic_mode) synchronize(p);
+    if (p->tokens_consumed == before && !check(p, TOKEN_EOF)) advance(p);
 }
 
 void parser_init(Parser *p, Preprocessor *pp, Arena *arena,
@@ -496,10 +505,11 @@ static AstStmt *parse_block(Parser *p) {
     int count = 0;
 
     while (!check(p, TOKEN_RBRACE) && !check(p, TOKEN_EOF)) {
+        unsigned long before = p->tokens_consumed;
         if (count < 256) {
             temp_stmts[count++] = parse_statement(p);
         }
-        if (p->panic_mode) synchronize(p);
+        ensure_progress(p, before);
     }
     consume(p, TOKEN_RBRACE, "unclosed block `{`", "expected `}` to close block");
 
@@ -661,9 +671,11 @@ static AstStmt *parse_statement(Parser *p) {
             int scount = 0;
             while (!check(p, TOKEN_CASE) && !check(p, TOKEN_DEFAULT) &&
                    !check(p, TOKEN_RBRACE) && !check(p, TOKEN_EOF)) {
+                unsigned long before = p->tokens_consumed;
                 if (scount < 128) {
                     arm_stmts[scount++] = parse_statement(p);
                 }
+                ensure_progress(p, before);
             }
 
             if (ccount < 64) {
@@ -801,6 +813,7 @@ static AstDecl *parse_top_level_decl(Parser *p) {
             int fcount = 0;
 
             while (!check(p, TOKEN_RBRACE) && !check(p, TOKEN_EOF)) {
+                unsigned long before = p->tokens_consumed;
                 AstType *ftype = parse_type(p);
                 consume(p, TOKEN_IDENTIFIER, "expected struct field name", "expected identifier");
                 InternedStr fname = intern_slice(p->interner, p->previous.start, (size_t)p->previous.length);
@@ -811,6 +824,7 @@ static AstDecl *parse_top_level_decl(Parser *p) {
                 if (fcount < 64) {
                     temp_fields[fcount++] = (AstField){ ftype, fname, fspan };
                 }
+                ensure_progress(p, before);
             }
             consume(p, TOKEN_RBRACE, "expected `}` after struct fields", "expected `}`");
             consume(p, TOKEN_SEMICOLON, "expected `;` after struct definition", "expected `;`");
@@ -899,11 +913,12 @@ AstTranslationUnit *parse_translation_unit(Parser *p) {
     int count = 0;
 
     while (!check(p, TOKEN_EOF)) {
+        unsigned long before = p->tokens_consumed;
         AstDecl *decl = parse_top_level_decl(p);
         if (decl && count < 256) {
             temp_decls[count++] = decl;
         }
-        if (p->panic_mode) synchronize(p);
+        ensure_progress(p, before);
     }
 
     AstTranslationUnit *tu = ARENA_NEW(p->arena, AstTranslationUnit);
