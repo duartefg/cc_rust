@@ -164,6 +164,8 @@ static void emit_stmt(CodegenCtx *cg, MirStmt stmt) {
             emit_load_operand(cg, rhs.unary.operand);
             if (rhs.unary.op == TOKEN_MINUS) {
                 fprintf(cg->out, "    negq %%rax\n");
+            } else if (rhs.unary.op == TOKEN_TILDE) {
+                fprintf(cg->out, "    notq %%rax\n");
             } else if (rhs.unary.op == TOKEN_BANG) {
                 fprintf(cg->out, "    cmpq $0, %%rax\n");
                 fprintf(cg->out, "    sete %%al\n");
@@ -212,6 +214,24 @@ static void emit_stmt(CodegenCtx *cg, MirStmt stmt) {
                     fprintf(cg->out, "    idivq %%rsi\n");
                     fprintf(cg->out, "    movq %%rdx, %%rax\n");
                     break;
+                case TOKEN_AMPERSAND:
+                    fprintf(cg->out, "    andq %%rsi, %%rax\n");
+                    break;
+                case TOKEN_PIPE:
+                    fprintf(cg->out, "    orq %%rsi, %%rax\n");
+                    break;
+                case TOKEN_CARET:
+                    fprintf(cg->out, "    xorq %%rsi, %%rax\n");
+                    break;
+                case TOKEN_LSHIFT:
+                    fprintf(cg->out, "    movq %%rsi, %%rcx\n");
+                    fprintf(cg->out, "    salq %%cl, %%rax\n");
+                    break;
+                case TOKEN_RSHIFT:
+                    // Operands are sign-extended to 64 bits, so `sar` is C's signed `>>`
+                    fprintf(cg->out, "    movq %%rsi, %%rcx\n");
+                    fprintf(cg->out, "    sarq %%cl, %%rax\n");
+                    break;
                 case TOKEN_EQUAL_EQUAL:
                     fprintf(cg->out, "    cmpq %%rsi, %%rax\n");
                     fprintf(cg->out, "    sete %%al\n");
@@ -256,7 +276,8 @@ static void emit_stmt(CodegenCtx *cg, MirStmt stmt) {
                     fprintf(cg->out, "    movzbq %%al, %%rax\n");
                     break;
                 default:
-                    break;
+                    fprintf(stderr, "codegen: unhandled binary operator %d\n", (int)rhs.binary.op);
+                    abort();
             }
             emit_store_place(cg, lhs, lhs_ty);
             break;

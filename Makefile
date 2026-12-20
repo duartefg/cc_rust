@@ -53,6 +53,10 @@ test: $(TARGET) | $(OBJ_DIR)
 	$(CC) -O0 $(OBJ_DIR)/align_test.s $(TEST_DIR)/align_check.c -o $(OBJ_DIR)/align_test
 	@./$(OBJ_DIR)/align_test || { echo "FAIL: call-site %rsp not 16-byte aligned"; exit 1; }
 	@echo "  align_test -> all call sites 16-byte aligned"
+	./$(TARGET) $(TEST_DIR)/bitwise_test.c -o $(OBJ_DIR)/bitwise_test
+	@out=$$(./$(OBJ_DIR)/bitwise_test); \
+	echo "  bitwise_test -> $$out"; \
+	[ "$$out" = "ops=1181 prec=16 r=2081312 s=13 m=240" ]
 	@echo "=== Running Negative Compile-Time Safety Tests ==="
 	@if ./$(TARGET) $(TEST_DIR)/use_after_move.c --no-color -o $(OBJ_DIR)/use_after_move 2> $(OBJ_DIR)/move_err.txt; then \
 		echo "FAIL: use_after_move.c should have been rejected!"; exit 1; \
@@ -60,6 +64,12 @@ test: $(TARGET) | $(OBJ_DIR)
 	@grep -q "error: use of moved pointer \`p\`" $(OBJ_DIR)/move_err.txt
 	@grep -q "note: value moved here" $(OBJ_DIR)/move_err.txt
 	@echo "  use_after_move -> caught at compile time with move-site note!"
+	@if ./$(TARGET) $(TEST_DIR)/bitwise_type_error.c --no-color -o $(OBJ_DIR)/bitwise_type_error 2> $(OBJ_DIR)/bitwise_err.txt; then \
+		echo "FAIL: bitwise_type_error.c should have been rejected!"; exit 1; \
+	fi
+	@grep -q "error: cannot apply \`&\` to \`double\` and \`int\`" $(OBJ_DIR)/bitwise_err.txt
+	@grep -q "error: cannot apply \`%=\` to \`double\` and \`int\`" $(OBJ_DIR)/bitwise_err.txt
+	@echo "  bitwise_type_error -> non-integer operands rejected"
 	@echo "=== All tests passed! ==="
 
 clean:

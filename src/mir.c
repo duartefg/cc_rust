@@ -254,10 +254,23 @@ static MirOperand lower_expr_to_operand(MirBuilder *b, const HirExpr *expr) {
 
             // Desugar compound assignment (`x += y`) into `x = x + y`
             if (expr->assign.op != TOKEN_EQUAL) {
-                TokenType bin_op = TOKEN_PLUS;
-                if (expr->assign.op == TOKEN_MINUS_EQUAL) bin_op = TOKEN_MINUS;
-                else if (expr->assign.op == TOKEN_STAR_EQUAL) bin_op = TOKEN_STAR;
-                else if (expr->assign.op == TOKEN_SLASH_EQUAL) bin_op = TOKEN_SLASH;
+                TokenType bin_op;
+                switch (expr->assign.op) {
+                    case TOKEN_PLUS_EQUAL:    bin_op = TOKEN_PLUS; break;
+                    case TOKEN_MINUS_EQUAL:   bin_op = TOKEN_MINUS; break;
+                    case TOKEN_STAR_EQUAL:    bin_op = TOKEN_STAR; break;
+                    case TOKEN_SLASH_EQUAL:   bin_op = TOKEN_SLASH; break;
+                    case TOKEN_PERCENT_EQUAL: bin_op = TOKEN_PERCENT; break;
+                    case TOKEN_AMP_EQUAL:     bin_op = TOKEN_AMPERSAND; break;
+                    case TOKEN_PIPE_EQUAL:    bin_op = TOKEN_PIPE; break;
+                    case TOKEN_CARET_EQUAL:   bin_op = TOKEN_CARET; break;
+                    case TOKEN_LSHIFT_EQUAL:  bin_op = TOKEN_LSHIFT; break;
+                    case TOKEN_RSHIFT_EQUAL:  bin_op = TOKEN_RSHIFT; break;
+                    default:
+                        fprintf(stderr, "internal error: unhandled compound assignment operator %d\n",
+                                (int)expr->assign.op);
+                        abort();
+                }
 
                 MirOperand cur_val = { .kind = MIR_OP_COPY, .type = expr->type, .place = target };
                 mir_push_stmt(b, (MirStmt){
@@ -1056,7 +1069,8 @@ void mir_print(const MirModule *mir) {
                         mir_print_place(body, rv.ref_place);
                         break;
                     case MIR_RV_UNARY:
-                        printf("%s", rv.unary.op == TOKEN_MINUS ? "-" : "!");
+                        printf("%s", rv.unary.op == TOKEN_MINUS ? "-" :
+                                     rv.unary.op == TOKEN_TILDE ? "~" : "!");
                         mir_print_operand(body, rv.unary.operand);
                         break;
                     case MIR_RV_BINARY:

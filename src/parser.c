@@ -181,14 +181,18 @@ static AstType *parse_array_suffixes(Parser *p, AstType *base) {
 
 typedef enum {
     PREC_NONE = 0,
-    PREC_ASSIGN,      // = += -= *= /=
+    PREC_ASSIGN,      // = += -= *= /= %= &= |= ^= <<= >>=
     PREC_OR,          // ||
     PREC_AND,         // &&
+    PREC_BIT_OR,      // |
+    PREC_BIT_XOR,     // ^
+    PREC_BIT_AND,     // &
     PREC_EQUALITY,    // == !=
     PREC_COMPARISON,  // < <= > >=
+    PREC_SHIFT,       // << >>
     PREC_TERM,        // + -
     PREC_FACTOR,      // * / %
-    PREC_UNARY,       // ! - * &
+    PREC_UNARY,       // ! ~ - * &
     PREC_POSTFIX      // () [] . -> ++ --
 } Precedence;
 
@@ -199,11 +203,23 @@ static Precedence get_infix_precedence(TokenType type) {
         case TOKEN_MINUS_EQUAL:
         case TOKEN_STAR_EQUAL:
         case TOKEN_SLASH_EQUAL:
+        case TOKEN_PERCENT_EQUAL:
+        case TOKEN_AMP_EQUAL:
+        case TOKEN_PIPE_EQUAL:
+        case TOKEN_CARET_EQUAL:
+        case TOKEN_LSHIFT_EQUAL:
+        case TOKEN_RSHIFT_EQUAL:
             return PREC_ASSIGN;
         case TOKEN_PIPE_PIPE:
             return PREC_OR;
         case TOKEN_AMP_AMP:
             return PREC_AND;
+        case TOKEN_PIPE:
+            return PREC_BIT_OR;
+        case TOKEN_CARET:
+            return PREC_BIT_XOR;
+        case TOKEN_AMPERSAND:
+            return PREC_BIT_AND;
         case TOKEN_EQUAL_EQUAL:
         case TOKEN_BANG_EQUAL:
             return PREC_EQUALITY;
@@ -212,6 +228,9 @@ static Precedence get_infix_precedence(TokenType type) {
         case TOKEN_GT:
         case TOKEN_GT_EQUAL:
             return PREC_COMPARISON;
+        case TOKEN_LSHIFT:
+        case TOKEN_RSHIFT:
+            return PREC_SHIFT;
         case TOKEN_PLUS:
         case TOKEN_MINUS:
             return PREC_TERM;
@@ -259,7 +278,10 @@ static AstExpr *parse_prefix(Parser *p) {
         AstExpr *expr = ARENA_NEW(p->arena, AstExpr);
         expr->span = tok.span;
         bool is_float = false;
-        for (int i = 0; i < tok.length; i++) {
+        // Hex literals contain `f`/`F` as digits, never as a float suffix
+        bool is_hex = tok.length > 1 && tok.start[0] == '0' &&
+                      (tok.start[1] == 'x' || tok.start[1] == 'X');
+        for (int i = 0; !is_hex && i < tok.length; i++) {
             if (tok.start[i] == '.' || tok.start[i] == 'f' || tok.start[i] == 'F') {
                 is_float = true;
                 break;
@@ -333,7 +355,7 @@ static AstExpr *parse_prefix(Parser *p) {
         return inner;
     }
 
-    if (match(p, TOKEN_MINUS) || match(p, TOKEN_BANG) ||
+    if (match(p, TOKEN_MINUS) || match(p, TOKEN_BANG) || match(p, TOKEN_TILDE) ||
         match(p, TOKEN_STAR)  || match(p, TOKEN_AMPERSAND)) {
         Token op = p->previous;
         AstExpr *operand = parse_expression_prec(p, PREC_UNARY);
@@ -906,7 +928,8 @@ static void print_expr(const AstExpr *e) {
         case EXPR_UNARY:
             printf("(%s", e->unary.op == TOKEN_STAR ? "*" :
                           e->unary.op == TOKEN_AMPERSAND ? "&" :
-                          e->unary.op == TOKEN_MINUS ? "-" : "!");
+                          e->unary.op == TOKEN_MINUS ? "-" :
+                          e->unary.op == TOKEN_TILDE ? "~" : "!");
             print_expr(e->unary.operand);
             printf(")");
             break;
