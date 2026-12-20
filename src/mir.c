@@ -260,6 +260,30 @@ static MirOperand lower_expr_to_operand(MirBuilder *b, const HirExpr *expr) {
         }
         case HIR_EXPR_CAST: {
             MirOperand inner = lower_expr_to_operand(b, expr->unary.operand);
+            if (expr->type->kind == HIR_TY_VOID) {
+                // `(void)expr`: evaluated above, value discarded
+                return (MirOperand){ .kind = MIR_OP_CONST_INT, .type = expr->type, .int_val = 0 };
+            }
+            bool to_ptr = expr->type->kind == HIR_TY_POINTER;
+            bool adds_const = to_ptr && expr->type->pointee->is_const &&
+                              !(inner.type && inner.type->kind == HIR_TY_POINTER && inner.type->pointee->is_const);
+            if (to_ptr && inner.type && inner.type->kind == HIR_TY_ARRAY && !adds_const) {
+                // `(T *)arr`: decay into a pointer temp (copying an array place yields its address)
+                MirLocalId tmp = mir_new_temp(b, expr->type, expr->span);
+                MirPlace lhs = { .local = tmp };
+                mir_push_stmt(b, (MirStmt){
+                    .kind = MIR_STMT_ASSIGN,
+                    .span = expr->span,
+                    .assign = { .lhs = lhs, .rhs = { .kind = MIR_RV_USE, .use = inner } }
+                });
+                return (MirOperand){ .kind = MIR_OP_COPY, .type = expr->type, .place = lhs };
+            }
+            if (to_ptr && inner.type && inner.type->kind == HIR_TY_POINTER && !adds_const) {
+                // Same bits, new pointee type: a plain copy, so ownership moves with it
+                inner.type = expr->type;
+                return inner;
+            }
+            // Numeric conversion, or `T *` -> `const T *` (a shared borrow for the checker)
             MirLocalId tmp = mir_new_temp(b, expr->type, expr->span);
             MirPlace lhs = { .local = tmp };
             mir_push_stmt(b, (MirStmt){

@@ -29,7 +29,9 @@ typedef struct Scope {
 
 typedef struct {
     InternedStr alias;
-    HirType *target;
+    HirType *target;        // Resolved when declared (checks it, and fixed built-ins)
+    const AstType *ast;     // Re-resolved on each use, so struct sizes are final
+    Span span;
 } TypedefEntry;
 
 typedef struct {
@@ -316,10 +318,19 @@ static HirStructDef *find_struct(TypeChecker *tc, InternedStr name) {
     return NULL;
 }
 
-static HirType *find_typedef(const TypeChecker *tc, InternedStr alias) {
+static HirType *resolve_ast_type(TypeChecker *tc, const AstType *ast_ty, Span span);
+
+// Typedefs are declared before struct layouts are computed, so a type resolved at the
+// `typedef` would keep a struct's size as 0. Resolving again on each use sees the
+// final layout. A typedef can only name earlier typedefs, so this cannot loop.
+static HirType *find_typedef(TypeChecker *tc, InternedStr alias) {
     const TypedefEntry *typedefs = tc->typedefs.data;
     for (size_t i = 0; i < tc->typedefs.len; i++) {
-        if (typedefs[i].alias == alias) return typedefs[i].target;
+        if (typedefs[i].alias != alias) continue;
+        if (typedefs[i].ast && typedefs[i].target->kind != HIR_TY_ERROR) {
+            return resolve_ast_type(tc, typedefs[i].ast, typedefs[i].span);
+        }
+        return typedefs[i].target;
     }
     return NULL;
 }
@@ -970,6 +981,110 @@ static HirExpr *check_expr(TypeChecker *tc, const AstExpr *expr) {
             return out;
         }
 
+        case EXPR_CAST: {
+            HirType *target = resolve_ast_type(tc, expr->cast.type, expr->span);
+            HirExpr *operand = check_expr(tc, expr->cast.operand);
+            if (target->kind == HIR_TY_ERROR || operand->type->kind == HIR_TY_ERROR) return out;
+            HirType *from = operand->type;
+
+            char tbuf[128], fbuf[128], msg[320];
+            format_type_name(target, tbuf, sizeof(tbuf));
+            format_type_name(from, fbuf, sizeof(fbuf));
+
+            // `(void)expr`: evaluate and discard
+            if (target->kind == HIR_TY_VOID) {
+                out->kind = HIR_EXPR_CAST;
+                out->type = target;
+                out->unary.operand = operand;
+                return out;
+            }
+
+            if (is_numeric_type(target) && is_numeric_type(from)) {
+                HirExpr *conv = coerce_numeric(tc, operand, target);
+                if (conv == operand) {
+                    // Same type: still a new rvalue, not the operand itself (`(int)x = 1` is invalid)
+                    out->kind = HIR_EXPR_CAST;
+                    out->type = target;
+                    out->unary.operand = operand;
+                    return out;
+                }
+                return conv;
+            }
+
+            if (target->kind == HIR_TY_POINTER) {
+                if (from->kind == HIR_TY_POINTER || from->kind == HIR_TY_ARRAY) {
+                    const HirType *pointee = from->kind == HIR_TY_ARRAY ? from->array.elem : from->pointee;
+                    if (pointee->is_const && !is_ptr_to_const(target)) {
+                        snprintf(msg, sizeof(msg), "cannot cast `%s` to `%s`: this discards `const`", fbuf, tbuf);
+                        diag_emit(tc->diag, DIAG_ERROR, expr->span, msg,
+                                  "a shared (`const`) borrow cannot become a mutable one");
+                        return out;
+                    }
+                    // Lowered to MIR as a copy (ownership moves with it), or as a shared
+                    // borrow when it only adds `const`
+                    out->kind = HIR_EXPR_CAST;
+                    out->type = target;
+                    out->unary.operand = operand;
+                    return out;
+                }
+                if (is_integer_type(from) && operand->kind == HIR_EXPR_INT_LIT && operand->int_val == 0) {
+                    // `(T *)0` is the null pointer constant
+                    out->kind = HIR_EXPR_INT_LIT;
+                    out->type = target;
+                    out->int_val = 0;
+                    return out;
+                }
+                if (is_integer_type(from)) {
+                    snprintf(msg, sizeof(msg), "cannot cast `%s` to `%s`", fbuf, tbuf);
+                    diag_emit(tc->diag, DIAG_ERROR, expr->span, msg,
+                              "only the null pointer constant `0` can become a pointer");
+                    return out;
+                }
+            }
+
+            if (is_integer_type(target) && (from->kind == HIR_TY_POINTER || from->kind == HIR_TY_ARRAY)) {
+                snprintf(msg, sizeof(msg), "cannot cast `%s` to `%s`", fbuf, tbuf);
+                diag_emit(tc->diag, DIAG_ERROR, expr->span, msg,
+                          "a pointer does not fit in an integer type (there is no 64-bit integer type yet)");
+                return out;
+            }
+
+            snprintf(msg, sizeof(msg), "cannot cast `%s` to `%s`", fbuf, tbuf);
+            diag_emit(tc->diag, DIAG_ERROR, expr->span, msg,
+                      "casts convert between numeric types or between pointer types");
+            return out;
+        }
+
+        case EXPR_SIZEOF: {
+            // The operand is type-checked for its type, but never evaluated
+            HirType *ty;
+            const AstExpr *operand = expr->size_of.operand;
+            if (expr->size_of.type) {
+                ty = resolve_ast_type(tc, expr->size_of.type, expr->span);
+            } else if (operand->kind == EXPR_STRING_LIT) {
+                // A string literal is a `char` array here, including its terminating NUL
+                out->kind = HIR_EXPR_INT_LIT;
+                out->type = tc->ty_int;
+                out->int_val = (long long)strlen(operand->str_val) + 1;
+                return out;
+            } else {
+                ty = check_expr(tc, operand)->type;
+            }
+            if (ty->kind == HIR_TY_ERROR) return out;
+            if (ty->kind == HIR_TY_VOID || ty->size == 0) {
+                char tbuf[128], msg[256];
+                format_type_name(ty, tbuf, sizeof(tbuf));
+                snprintf(msg, sizeof(msg), "cannot take the size of `%s`", tbuf);
+                diag_emit(tc->diag, DIAG_ERROR, expr->span, msg,
+                          ty->kind == HIR_TY_VOID ? "`void` has no size" : "incomplete type");
+                return out;
+            }
+            out->kind = HIR_EXPR_INT_LIT;
+            out->type = tc->ty_int;
+            out->int_val = (long long)ty->size;
+            return out;
+        }
+
         case EXPR_INDEX: {
             HirExpr *arr = check_expr(tc, expr->index.array);
             HirExpr *idx = check_expr(tc, expr->index.index);
@@ -1320,7 +1435,8 @@ HirModule *typeck_lower_ast(const AstTranslationUnit *tu, Arena *hir_arena,
         tag_ty->align = 8;
         tag_ty->struct_def = tag;
         ARENA_VEC_PUSH(hir_arena, tc.typedefs, TypedefEntry) = (TypedefEntry){
-            intern_cstr(interner, "va_list"), make_array_type(hir_arena, tag_ty, 1)
+            .alias = intern_cstr(interner, "va_list"),
+            .target = make_array_type(hir_arena, tag_ty, 1)
         };
     }
 
@@ -1343,7 +1459,9 @@ HirModule *typeck_lower_ast(const AstTranslationUnit *tu, Arena *hir_arena,
             ARENA_VEC_PUSH(hir_arena, tc.structs, HirStructDef *) = sdef;
         } else if (d->kind == DECL_TYPEDEF) {
             HirType *target = resolve_ast_type(&tc, d->typedef_target, d->span);
-            ARENA_VEC_PUSH(hir_arena, tc.typedefs, TypedefEntry) = (TypedefEntry){ d->name, target };
+            ARENA_VEC_PUSH(hir_arena, tc.typedefs, TypedefEntry) = (TypedefEntry){
+                d->name, target, d->typedef_target, d->span
+            };
         }
     }
 

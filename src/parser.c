@@ -412,9 +412,37 @@ static AstExpr *parse_prefix(Parser *p) {
     }
 
     if (match(p, TOKEN_LPAREN)) {
+        // `(T)expr`: a type name right after `(` makes it a cast
+        if (is_type_start(p)) {
+            AstExpr *expr = ARENA_NEW(p->arena, AstExpr);
+            expr->kind = EXPR_CAST;
+            expr->span = tok.span;
+            expr->cast.type = parse_type(p);
+            consume(p, TOKEN_RPAREN, "expected `)` after the type in a cast", "expected `)` here");
+            expr->cast.operand = parse_expression_prec(p, PREC_UNARY);
+            return expr;
+        }
         AstExpr *inner = parse_expression(p);
         consume(p, TOKEN_RPAREN, "unclosed parenthesized expression", "expected `)` here");
         return inner;
+    }
+
+    if (match(p, TOKEN_SIZEOF)) {
+        AstExpr *expr = ARENA_NEW(p->arena, AstExpr);
+        expr->kind = EXPR_SIZEOF;
+        expr->span = tok.span;
+        if (match(p, TOKEN_LPAREN)) {
+            if (is_type_start(p)) {
+                expr->size_of.type = parse_type(p);
+                expr->size_of.type = parse_array_suffixes(p, expr->size_of.type);
+            } else {
+                expr->size_of.operand = parse_expression(p);
+            }
+            consume(p, TOKEN_RPAREN, "expected `)` after the operand of `sizeof`", "expected `)` here");
+        } else {
+            expr->size_of.operand = parse_expression_prec(p, PREC_UNARY);
+        }
+        return expr;
     }
 
     if (match(p, TOKEN_MINUS) || match(p, TOKEN_BANG) || match(p, TOKEN_TILDE) ||
@@ -534,6 +562,8 @@ static AstExpr *finish_expr(Parser *p, AstExpr *e) {
         case EXPR_MEMBER:  h = expr_height(e->member.object); break;
         case EXPR_INDEX:   h = max_int(expr_height(e->index.array), expr_height(e->index.index)); break;
         case EXPR_VA_ARG:  h = expr_height(e->va_arg.ap); break;
+        case EXPR_CAST:    h = expr_height(e->cast.operand); break;
+        case EXPR_SIZEOF:  h = expr_height(e->size_of.operand); break;
         case EXPR_CALL:
             h = expr_height(e->call.callee);
             for (int i = 0; i < e->call.arg_count; i++) h = max_int(h, expr_height(e->call.args[i]));
@@ -1062,6 +1092,19 @@ static void print_expr(const AstExpr *e) {
             print_expr(e->va_arg.ap);
             printf(", ");
             print_type(e->va_arg.type);
+            printf(")");
+            break;
+        case EXPR_CAST:
+            printf("((");
+            print_type(e->cast.type);
+            printf(")");
+            print_expr(e->cast.operand);
+            printf(")");
+            break;
+        case EXPR_SIZEOF:
+            printf("sizeof(");
+            if (e->size_of.type) print_type(e->size_of.type);
+            else print_expr(e->size_of.operand);
             printf(")");
             break;
     }

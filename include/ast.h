@@ -54,7 +54,9 @@ typedef enum {
     EXPR_CALL,
     EXPR_MEMBER,      // obj.field or ptr->field
     EXPR_INDEX,       // arr[idx]
-    EXPR_VA_ARG       // va_arg(ap, T)
+    EXPR_VA_ARG,      // va_arg(ap, T)
+    EXPR_CAST,        // (T)expr
+    EXPR_SIZEOF       // sizeof(T) or sizeof expr
 } AstExprKind;
 
 typedef struct AstExpr {
@@ -111,6 +113,16 @@ typedef struct AstExpr {
             struct AstExpr *ap;
             struct AstType *type;
         } va_arg;
+
+        struct {
+            struct AstType *type;
+            struct AstExpr *operand;
+        } cast;
+
+        struct {
+            struct AstType *type;     // `sizeof(T)`; NULL for `sizeof expr`
+            struct AstExpr *operand;  // `sizeof expr`, never evaluated
+        } size_of;
     };
 } AstExpr;
 
