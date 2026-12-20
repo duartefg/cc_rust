@@ -7,7 +7,7 @@ struct Buf { int *buf; int len; };
 struct Buf make(int v) {
     struct Buf s;
     s.buf = malloc(4);
-    *s.buf = v;
+    if (s.buf) *s.buf = v;
     s.len = 1;
     return s;
 }

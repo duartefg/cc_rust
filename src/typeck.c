@@ -601,7 +601,8 @@ static HirExpr *check_expr(TypeChecker *tc, const AstExpr *expr) {
                 return out;
             }
 
-            if (!is_numeric_type(operand->type)) {
+            bool bang_on_ptr = expr->unary.op == TOKEN_BANG && operand->type->kind == HIR_TY_POINTER;
+            if (!is_numeric_type(operand->type) && !bang_on_ptr) {
                 char ty_buf[128], msg[256];
                 format_type_name(operand->type, ty_buf, sizeof(ty_buf));
                 snprintf(msg, sizeof(msg), "cannot apply unary operator to type `%s`", ty_buf);
@@ -697,6 +698,18 @@ static HirExpr *check_expr(TypeChecker *tc, const AstExpr *expr) {
                 snprintf(msg, sizeof(msg), "cannot apply `%.*s` to `%s` and `%s`",
                          expr->span.length, expr->span.start, lbuf, rbuf);
                 diag_emit(tc->diag, DIAG_ERROR, expr->span, msg, "operands must be integers");
+                return out;
+            }
+
+            // `p && q`, `!p || n`: pointers are truth values (non-null) like numbers
+            if ((op == TOKEN_AMP_AMP || op == TOKEN_PIPE_PIPE) &&
+                (is_numeric_type(lhs->type) || lhs->type->kind == HIR_TY_POINTER) &&
+                (is_numeric_type(rhs->type) || rhs->type->kind == HIR_TY_POINTER)) {
+                out->kind = HIR_EXPR_BINARY;
+                out->type = tc->ty_int;
+                out->binary.op = op;
+                out->binary.lhs = lhs;
+                out->binary.rhs = rhs;
                 return out;
             }
 

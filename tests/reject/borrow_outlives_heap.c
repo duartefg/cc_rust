@@ -6,6 +6,7 @@ int main() {
     const int *r;
     {
         int *p = malloc(4);
+        if (!p) return 1;
         *p = 7;
         r = p;
     }

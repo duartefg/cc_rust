@@ -7,6 +7,7 @@ struct Buf { int *buf; int len; };
 int main() {
     struct Buf s;
     s.buf = malloc(4);
+    if (!s.buf) return 1;
     int *q = s.buf;
     *q = 1;
     return *s.buf;

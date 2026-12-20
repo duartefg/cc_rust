@@ -7,6 +7,7 @@ struct Outer { int id; struct Buf in; };
 int main() {
     struct Outer o;
     o.in.buf = malloc(4);
+    if (!o.in.buf) return 1;
     free(o.in.buf);
     return *o.in.buf;
 }

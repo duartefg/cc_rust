@@ -8,6 +8,7 @@ int main() {
     struct Buf a;
     struct Buf b;
     a.buf = malloc(4);
+    if (!a.buf) return 1;
     b = a;
     return *a.buf;
 }

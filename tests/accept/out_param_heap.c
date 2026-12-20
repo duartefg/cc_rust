@@ -3,6 +3,7 @@ void *malloc(int size);
 void free(void *p);
 void make(int **out) {
     int *h = malloc(4);
+    if (!h) return;
     *h = 6;
     *out = h;
 }

@@ -103,6 +103,7 @@ int main() {
 
     // Passing a heap pointer through `...` borrows it, so freeing it afterwards is fine
     int *p = malloc(4);
+    if (!p) return 1;
     *p = 9;
     printf("heap: %d %d\n", *p, p != 0);
     free(p);

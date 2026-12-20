@@ -11,6 +11,7 @@ int length(struct Buf b) {
 int main() {
     struct Buf s;
     s.buf = malloc(4);
+    if (!s.buf) return 1;
     s.len = 1;
     int *q = s.buf;
     *q = 0;

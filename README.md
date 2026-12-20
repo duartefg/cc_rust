@@ -60,8 +60,8 @@ What `-std=c11` does *not* mean: the language the compiler **accepts** is a C su
 - **Arena Allocator & String Interner (`arena.c`):** Chunked bump-pointer memory management paired with FNV-1a string interning for $O(1)$ identifier equality.
 - **Diagnostic Engine (`diag.c`):** `rustc`-style ANSI terminal diagnostics with underlined source snippets and macro expansion traces.
 - **Recursive-Descent + Pratt Parser (`parser.c`):** Parses functions, structs, `typedef` aliases, fixed-size arrays, pointers, `for`/`while`/`if`/`else`/`switch`/`case` control flow with `break`/`continue`, char literals, hex literals, and full C operator precedence, including bitwise `& | ^ ~`, shifts `<< >>`, and every compound assignment (`+= -= *= /= %= &= |= ^= <<= >>=`). Variadic functions can be declared, defined, and called (`int printf(const char *fmt, ...)`), with built-in `va_list`, `va_start`, `va_arg`, `va_end`, and `va_copy`; `#include <stdarg.h>` is accepted but not required.
-- **HIR & Type Checker (`typeck.c`):** Resolves struct byte layouts and alignment, array-to-pointer decay, scoped symbol tables, and type safety, and rejects non-integer operands for `%`, bitwise operators, and shifts. C's implicit numeric conversions (mixed `int`/`float`/`double` arithmetic, assignments, arguments, and returns) become explicit cast nodes visible in `--emit-hir`.
-- **MIR CFG, Safety Checker & Drop Elaboration (`mir.c`):** Lowers functions into basic blocks (`BasicBlock`), turning `&&`/`||` into branches so they short-circuit, and runs forward dataflow analysis to catch:
+- **HIR & Type Checker (`typeck.c`):** Resolves struct byte layouts and alignment, array-to-pointer decay, scoped symbol tables, and type safety, and rejects non-integer operands for `%`, bitwise operators, and shifts. Pointers are truth values, as in C: `!p`, `p && q` and `p || q` are allowed. C's implicit numeric conversions (mixed `int`/`float`/`double` arithmetic, assignments, arguments, and returns) become explicit cast nodes visible in `--emit-hir`.
+- **MIR CFG, Safety Checker & Drop Elaboration (`mir.c`):** Lowers functions into basic blocks (`BasicBlock`), turning `&&`/`||` into branches so they short-circuit (in `if`/`while`/`for` conditions, `&&`, `||` and `!` become control flow directly, so each operand gets its own branch), and runs forward dataflow analysis to catch:
   - Uninitialized variable reads
   - Dangling stack pointers (`return &local`)
   - Use-after-free & double-free
@@ -74,6 +74,7 @@ What `-std=c11` does *not* mean: the language the compiler **accepts** is a C su
     - the owner must outlive it (`` `x` does not live long enough ``, or `` `*p` is freed when `p` goes out of scope, but it is still borrowed ``).
     Borrows are tracked per struct field, so disjoint fields can be borrowed independently. A function returning a pointer is assumed to borrow from all its pointer arguments, like Rust's lifetime elision. Converting `const T *` to `T *` is a type error, so a shared borrow cannot be upgraded. Array elements are not tracked (`a[i]` is pointer arithmetic), so `swap(&a[i], &a[j])` is allowed.
   - Address escape: once `&x` is taken, code the checker cannot see may free the pointers in `x`, so they are no longer auto-freed (this prevents a double free with cleanup functions like `release(&s)`)
+  - Null safety, like Rust's `Option<Box<T>>`: the result of `malloc`, `calloc` or `realloc` may be null, so dereferencing it (`*p`, `p[i]`, `p->f`, including through struct fields like `s.buf[0]`) before a null check is an error (``dereference of `p`, which may be null``). Checks are understood at branches: `if (p)`, `if (p != 0)`, `if (!p) return ...;`, `while (p && p[0])`, `if (!p || ...)`, and `if (p == 0) exit(1);` (`exit`, `abort` and `_Exit` never return). A pointer assigned `0`, or on the null side of a test, is known to be null (``dereference of null pointer `p` ``), and one that is null on only some paths, like `p = 0; if (c) p = &x;`, may be null. Pointers from parameters, other function calls and struct loads are trusted, as are pointers whose address was taken (`init(&p)` may set them).
 - **x86_64 Code Generator (`codegen.c`):** Emits System V AMD64 assembly (`.s`) and links native Linux binaries via `gcc`. Keeps `%rsp` 16-byte aligned at every call, passes the 7th and later arguments on the stack, and copies structs across their full size. `float`/`double` arithmetic uses SSE instructions, with NaN-correct comparisons and truncating conversions, and floating arguments and return values travel in `%xmm` registers per the ABI. Variadic functions save the argument registers to a register save area, and `va_list` uses the System V layout, so it can be passed straight to libc's `vprintf` family.
 
 ## Build & Usage
@@ -199,8 +200,10 @@ struct Buffer {
 
 int main() {
     int *scratch = malloc(16);
+    if (!scratch) return 1;
     struct Buffer b;
     b.data = malloc(64);
+    if (!b.data) return 1;
     b.len = 16;
     scratch[0] = 1;
     b.data[0] = 2;
@@ -209,11 +212,14 @@ int main() {
 }
 ```
 
-`--emit-mir` shows the inserted drops at the end of `main`:
+`--emit-mir` shows the inserted drops at the end of `main` (each early `return 1;` frees whatever was allocated before it, too):
 
 ```
-    _11(_t11) = free(_1(b).data);
-    _12(_t12) = free(_0(scratch));
+    _14(_t14) = free(_1(b).data);
+    StorageDead(_1);
+    _15(_t15) = free(_0(scratch));
+    StorageDead(_0);
+    return 0;
 ```
 
 ### Use-after-free
@@ -224,6 +230,7 @@ void free(void *p);
 
 int main() {
     int *p = malloc(4);
+    if (!p) return 1;
     *p = 42;
     free(p);
     return *p;
@@ -232,9 +239,9 @@ int main() {
 
 ```
 error: use of freed pointer `p` (use-after-free)
-  --> uaf.c:8:5
+  --> uaf.c:9:5
    |
- 8 |     return *p;
+ 9 |     return *p;
    |     ^^^^^^ dereferenced after `free()`
 
 error: aborting due to 1 previous error(s)
@@ -248,6 +255,7 @@ void free(void *p);
 
 int main() {
     int *p = malloc(4);
+    if (!p) return 1;
     free(p);
     free(p);
     return 0;
@@ -256,9 +264,9 @@ int main() {
 
 ```
 error: double free of pointer `p` (value already freed)
-  --> dfree.c:7:9
+  --> dfree.c:8:9
    |
- 7 |     free(p);
+ 8 |     free(p);
    |         ^ freed a second time here
 
 error: aborting due to 1 previous error(s)
@@ -274,6 +282,7 @@ void consume(int *p);
 
 int main() {
     int *p = malloc(4);
+    if (!p) return 1;
     consume(p);
     *p = 1;
     return 0;
@@ -282,16 +291,78 @@ int main() {
 
 ```
 error: use of moved pointer `p`
-  --> move.c:7:8
+  --> move.c:8:8
    |
- 7 |     *p = 1;
+ 8 |     *p = 1;
    |        ^ dereferenced after move
 
 note: value moved here
-  --> move.c:6:12
+  --> move.c:7:12
    |
- 6 |     consume(p);
+ 7 |     consume(p);
    |            ^ ownership transferred here
+
+error: aborting due to 1 previous error(s)
+```
+
+### Dereferencing a pointer that may be null
+
+`malloc()` returns null when it fails, so its result must be checked before it is used, like Rust's `Option<Box<T>>`. `if (p)`, `if (p != 0)`, `if (!p) return ...;`, `if (p == 0) exit(1);` and `p && p->x` all count as checks.
+
+```c
+void *malloc(int size);
+
+int main() {
+    int *counts = malloc(40);
+    for (int i = 0; i < 10; i++) {
+        counts[i] = 0;
+    }
+    return 0;
+}
+```
+
+```
+error: dereference of `counts`, which may be null
+  --> null_bad.c:6:19
+   |
+ 6 |         counts[i] = 0;
+   |                   ^ `counts` is not checked for null before this use
+
+note: `malloc()` returns null when the allocation fails
+  --> null_bad.c:4:25
+   |
+ 4 |     int *counts = malloc(40);
+   |                         ^ `counts` may be null from here: check it with `if (counts)` or `if (!counts) return ...;`
+
+error: aborting due to 1 previous error(s)
+```
+
+A pointer set to `0`, or on the null side of a test, is known to be null:
+
+```c
+struct Node { int value; struct Node *next; };
+
+int last_value(struct Node *head) {
+    struct Node *cur = head;
+    while (cur != 0) {
+        cur = cur->next;
+    }
+    return cur->value;
+}
+```
+
+```
+error: dereference of null pointer `cur`
+  --> list_bad.c:8:5
+   |
+ 8 |     return cur->value;
+   |     ^^^^^^ `cur` is null here
+
+note: `cur` is null because of this
+  --> list_bad.c:5:5
+   |
+ 5 |     while (cur != 0) {
+   |     ^^^^^ set to null or tested as null here
 
 error: aborting due to 1 previous error(s)
 ```
@@ -361,6 +432,7 @@ void free(void *p);
 
 int main() {
     int *items = malloc(8);
+    if (!items) return 1;
     items[0] = 7;
     const int *first = items;   // shared borrow of *items
     free(items);
@@ -370,21 +442,21 @@ int main() {
 
 ```
 error: cannot free `items` because `*items` is borrowed
-  --> borrow_bad.c:8:9
+  --> borrow_bad.c:9:9
    |
- 8 |     free(items);
+ 9 |     free(items);
    |         ^ `*items` is freed here while still borrowed
 
 note: `*items` is borrowed here
-  --> borrow_bad.c:7:24
+  --> borrow_bad.c:8:24
    |
- 7 |     const int *first = items;   // shared borrow of *items
+ 8 |     const int *first = items;   // shared borrow of *items
    |                        ^^^^^ shared borrow occurs here
 
 note: borrow later used here
-  --> borrow_bad.c:9:5
+  --> borrow_bad.c:10:5
    |
- 9 |     return *first;
+10 |     return *first;
    |     ^^^^^^ borrow later used here
 
 error: aborting due to 1 previous error(s)
@@ -406,6 +478,7 @@ int sum(const int *xs, int n) {     // borrows, does not take ownership
 
 int main() {
     int *items = malloc(8);
+    if (!items) return 1;
     items[0] = 7;
     items[1] = 8;
     int a = sum(items, 2);   // lends items...

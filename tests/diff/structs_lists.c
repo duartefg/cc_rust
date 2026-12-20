@@ -23,6 +23,7 @@ struct Rect {
 
 Node *push_front(Node *head, int value) {
     Node *n = malloc(16);
+    if (!n) return head;
     n->value = value;
     n->next = head;
     return n;
@@ -66,6 +67,7 @@ int main() {
     for (int i = 1; i <= 6; i++) {
         list = push_front(list, i * i);
     }
+    if (!list) return 1;   // the loop could run zero times, as far as the checker knows
     printf("sum=%d first=%d\n", list_sum(list), list->value);
     list = list_reverse(list);
     printf("after reverse first=%d second=%d\n", list->value, list->next->value);

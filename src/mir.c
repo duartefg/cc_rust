@@ -454,6 +454,35 @@ static MirOperand lower_expr_to_operand(MirBuilder *b, const HirExpr *expr) {
     return (MirOperand){ .kind = MIR_OP_CONST_INT, .type = expr->type, .int_val = 0 };
 }
 
+// Lower a condition straight into control flow: `a && b`, `a || b` and `!a` become
+// branches instead of a 0/1 value. Each operand then gets its own `switchInt`,
+// which lets the null checker see that `p` is non-null inside `if (p && p->n)`.
+static void lower_cond(MirBuilder *b, const HirExpr *cond, MirBlockId then_bb,
+                       MirBlockId else_bb, Span span) {
+    if (cond->kind == HIR_EXPR_BINARY &&
+        (cond->binary.op == TOKEN_AMP_AMP || cond->binary.op == TOKEN_PIPE_PIPE)) {
+        MirBlockId mid = mir_new_block(b);
+        if (cond->binary.op == TOKEN_AMP_AMP) {
+            lower_cond(b, cond->binary.lhs, mid, else_bb, span);
+        } else {
+            lower_cond(b, cond->binary.lhs, then_bb, mid, span);
+        }
+        b->current_bb = mid;
+        lower_cond(b, cond->binary.rhs, then_bb, else_bb, span);
+        return;
+    }
+    if (cond->kind == HIR_EXPR_UNARY && cond->unary.op == TOKEN_BANG) {
+        lower_cond(b, cond->unary.operand, else_bb, then_bb, span);
+        return;
+    }
+    MirOperand op = lower_expr_to_operand(b, cond);
+    mir_terminate(b, (MirTerminator){
+        .kind = MIR_TERM_SWITCH_INT,
+        .span = span,
+        .switch_int = { .cond = op, .then_bb = then_bb, .else_bb = else_bb }
+    });
+}
+
 static void lower_stmt(MirBuilder *b, const HirStmt *stmt) {
     if (!stmt || mir_block_terminated(b, b->current_bb)) return;
 
@@ -503,16 +532,10 @@ static void lower_stmt(MirBuilder *b, const HirStmt *stmt) {
             break;
 
         case HIR_STMT_IF: {
-            MirOperand cond = lower_expr_to_operand(b, stmt->if_stmt.cond);
             MirBlockId then_bb = mir_new_block(b);
             MirBlockId else_bb = mir_new_block(b);
             MirBlockId join_bb = mir_new_block(b);
-
-            mir_terminate(b, (MirTerminator){
-                .kind = MIR_TERM_SWITCH_INT,
-                .span = stmt->span,
-                .switch_int = { .cond = cond, .then_bb = then_bb, .else_bb = else_bb }
-            });
+            lower_cond(b, stmt->if_stmt.cond, then_bb, else_bb, stmt->span);
 
             // Lower `then` branch
             b->current_bb = then_bb;
@@ -544,12 +567,7 @@ static void lower_stmt(MirBuilder *b, const HirStmt *stmt) {
 
             // Condition header block
             b->current_bb = cond_bb;
-            MirOperand cond = lower_expr_to_operand(b, stmt->while_stmt.cond);
-            mir_terminate(b, (MirTerminator){
-                .kind = MIR_TERM_SWITCH_INT,
-                .span = stmt->span,
-                .switch_int = { .cond = cond, .then_bb = body_bb, .else_bb = exit_bb }
-            });
+            lower_cond(b, stmt->while_stmt.cond, body_bb, exit_bb, stmt->span);
 
             // Push loop targets (`continue` jumps to `step_bb` so `for`-loop `i++` still runs!)
             if (b->ctrl_top + 1 < 64) {
@@ -957,11 +975,22 @@ typedef enum {
     PROV_HEAP           // Returned by `malloc()`
 } PtrProvenance;
 
+typedef enum {
+    NULL_NONNULL = 0,   // Not known to be null: non-allocation results, parameters, checked pointers
+    NULL_MAYBE,         // Allocation result (`malloc` returns null on failure), or null on some paths
+    NULL_IS             // Assigned `0`, or on the null branch of a null test
+} Nullness;
+
 typedef struct {
     LocalState state;
     PtrProvenance prov;
     MirLocalId target_local; // If prov == PROV_LOCAL_STACK, which local it borrows
+    Nullness null;
+    uint32_t null_src;       // Named slot the possibly-null value came from (for temps)
+    uint32_t pad_;           // Keep the struct free of implicit padding: it is compared with memcmp
     Span move_span;          // Exact source location where ownership was moved
+    Span null_span;          // Where the value may have become null
+    const char *null_fn;     // Allocation function that produced it, or NULL
 } SlotInfo;
 
 typedef struct {
@@ -1000,7 +1029,50 @@ static SlotInfo join_slot(SlotInfo a, SlotInfo b) {
                        ? PROV_LOCAL_STACK
                        : PROV_UNKNOWN;
     }
+    if (a.null != b.null) {
+        // Keep the origin of whichever side may be null
+        const SlotInfo *why = (a.null != NULL_NONNULL) ? &a : &b;
+        out.null = NULL_MAYBE;
+        out.null_src = why->null_src;
+        out.null_span = why->null_span;
+        out.null_fn = why->null_fn;
+    }
     return out;
+}
+
+// Dereferencing a pointer that is null, or may be: `malloc()` and friends return null
+// on failure, so like Rust's `Option<Box<T>>` the result must be checked before use.
+static void report_null_deref(const CheckCtx *cx, const SlotInfo *info, uint32_t id, Span span) {
+    // A temp (`p[i]` lowers to `_t = p + i; *_t`) is reported under the variable it came from
+    uint32_t named = id;
+    if (id < cx->t->n_locals && cx->body->locals[id].is_temp && info->null_src < cx->t->n_slots) {
+        named = info->null_src;
+    }
+    const char *name = slot_name(cx->body, cx->t, named);
+    char msg[256], label[160], note[256], note_label[200];
+    if (info->null == NULL_IS) {
+        snprintf(msg, sizeof(msg), "dereference of null pointer `%s`", name);
+        snprintf(label, sizeof(label), "`%s` is null here", name);
+    } else {
+        snprintf(msg, sizeof(msg), "dereference of `%s`, which may be null", name);
+        snprintf(label, sizeof(label), "`%s` is not checked for null before this use", name);
+    }
+    diag_emit(cx->diag, DIAG_ERROR, span, msg, label);
+
+    if (info->null_span.file == NULL) return;
+    if (info->null_fn) {
+        snprintf(note, sizeof(note), "`%s()` returns null when the allocation fails", info->null_fn);
+        snprintf(note_label, sizeof(note_label),
+                 "`%s` may be null from here: check it with `if (%s)` or `if (!%s) return ...;`",
+                 name, name, name);
+    } else if (info->null == NULL_IS) {
+        snprintf(note, sizeof(note), "`%s` is null because of this", name);
+        snprintf(note_label, sizeof(note_label), "set to null or tested as null here");
+    } else {
+        snprintf(note, sizeof(note), "`%s` is null on some paths that reach the dereference", name);
+        snprintf(note_label, sizeof(note_label), "may become null here");
+    }
+    diag_emit(cx->diag, DIAG_NOTE, info->null_span, note, note_label);
 }
 
 static void check_slot_read(const CheckCtx *cx, const SlotInfo *slots, uint32_t id,
@@ -1056,6 +1128,9 @@ static void check_slot_read(const CheckCtx *cx, const SlotInfo *slots, uint32_t 
                  deref ? "dereferenced" : "read", target);
         diag_emit(diag, DIAG_ERROR, span, msg, label);
         cx->reported[id] = true;
+    } else if (deref && info.state != STATE_BOTTOM && info.null != NULL_NONNULL) {
+        report_null_deref(cx, &info, id, span);
+        cx->reported[id] = true;
     }
 }
 
@@ -1094,14 +1169,94 @@ static void check_move_operand(const CheckCtx *cx, SlotInfo *slots, MirOperand o
 }
 
 // `&x` lets code we cannot see free or replace the pointers in `x`: stop treating them as owned
+// It may also store any pointer there (an out-parameter), so their nullness is unknown too.
+static void escape_slot(SlotInfo *si) {
+    if (si->prov == PROV_HEAP) si->prov = PROV_UNKNOWN;
+    si->null = NULL_NONNULL;
+    si->null_span = (Span){0};
+    si->null_fn = NULL;
+    si->null_src = 0;
+}
+
 static void check_escape_place(const CheckCtx *cx, SlotInfo *slots, MirPlace place) {
     uint32_t s = slot_of_place(cx->t, place);
-    if (s != NO_SLOT && slots[s].prov == PROV_HEAP) slots[s].prov = PROV_UNKNOWN;
+    if (s != NO_SLOT) escape_slot(&slots[s]);
     uint32_t lo, hi;
     if (place_field_slots(cx->t, place, mir_place_type(cx->body, place), &lo, &hi)) {
-        for (uint32_t f = lo; f < hi; f++) {
-            if (slots[f].prov == PROV_HEAP) slots[f].prov = PROV_UNKNOWN;
-        }
+        for (uint32_t f = lo; f < hi; f++) escape_slot(&slots[f]);
+    }
+}
+
+static bool is_alloc_func(const char *name) {
+    return strcmp(name, "malloc") == 0 || strcmp(name, "calloc") == 0 ||
+           strcmp(name, "realloc") == 0;
+}
+
+static bool is_noreturn_func(const char *name) {
+    return strcmp(name, "exit") == 0 || strcmp(name, "abort") == 0 ||
+           strcmp(name, "_Exit") == 0;
+}
+
+static bool is_null_const(MirOperand op) {
+    return op.kind == MIR_OP_CONST_INT && op.int_val == 0;
+}
+
+static bool type_is_pointer(const HirType *ty) {
+    return ty && ty->kind == HIR_TY_POINTER;
+}
+
+// Field slots are always pointer fields; a whole-local slot is a pointer if its local is
+static bool slot_is_pointer(const MirBody *body, const SlotTable *t, uint32_t s) {
+    return s >= t->n_locals || type_is_pointer(body->locals[s].type);
+}
+
+// Nullness of the value assigned to slot `dst` (`fresh` already holds what a plain copy carries)
+static void null_transfer(const CheckCtx *cx, const SlotInfo *slots, SlotInfo *fresh,
+                          uint32_t dst, const MirRvalue *rhs, Span span) {
+    const SlotTable *t = cx->t;
+    bool dst_named = dst >= t->n_locals || !cx->body->locals[dst].is_temp;
+    const SlotInfo *from = NULL;  // Pointer value this one is derived from
+
+    switch (rhs->kind) {
+        case MIR_RV_USE:
+            if (is_null_const(rhs->use) && slot_is_pointer(cx->body, t, dst)) {
+                fresh->null = NULL_IS;
+                fresh->null_span = span;
+                fresh->null_fn = NULL;
+                fresh->null_src = dst;
+                return;
+            }
+            // A copy already carries the source's nullness in `fresh`
+            if (fresh->null != NULL_NONNULL && dst_named) fresh->null_src = dst;
+            return;
+        case MIR_RV_CALL:
+            if (is_alloc_func(rhs->call.func_name)) {
+                fresh->null = NULL_MAYBE;
+                fresh->null_span = span;
+                fresh->null_fn = rhs->call.func_name;
+                fresh->null_src = dst;
+            }
+            return;
+        case MIR_RV_BINARY:   // Pointer arithmetic / indexing: `p + i` is null-ish when `p` is
+            if (rhs->binary.lhs.kind == MIR_OP_COPY && type_is_pointer(rhs->binary.lhs.type)) {
+                uint32_t s = slot_of_place(t, rhs->binary.lhs.place);
+                if (s != NO_SLOT && !rhs->binary.lhs.place.deref) from = &slots[s];
+            }
+            break;
+        case MIR_RV_CAST:
+            if (rhs->cast_from.kind == MIR_OP_COPY && type_is_pointer(rhs->cast_from.type)) {
+                uint32_t s = slot_of_place(t, rhs->cast_from.place);
+                if (s != NO_SLOT && !rhs->cast_from.place.deref) from = &slots[s];
+            }
+            break;
+        default:
+            return;
+    }
+    if (from && from->null != NULL_NONNULL) {
+        fresh->null = from->null;
+        fresh->null_span = from->null_span;
+        fresh->null_fn = from->null_fn;
+        fresh->null_src = dst_named ? dst : from->null_src;
     }
 }
 
@@ -1267,6 +1422,7 @@ static void transfer_stmt(const CheckCtx *cx, SlotInfo *slots, const MirStmt *st
                 strcmp(rhs.call.func_name, "calloc") == 0)) {
         fresh.prov = PROV_HEAP;
     }
+    null_transfer(cx, slots, &fresh, dst, &rhs, span);
     slots[dst] = fresh;
 }
 
@@ -2079,6 +2235,118 @@ static void borrow_check_stmt(BorrowCk *bc, uint32_t b, int i, const SlotInfo *s
     holds_transfer(bc, bc->cur, st, created);
 }
 
+// ----------------------------------------------------------------------------
+// Null narrowing: a `switchInt` on a null test makes the pointer non-null on one edge
+// ----------------------------------------------------------------------------
+
+#define MAX_NULL_TESTS 8
+
+typedef struct {
+    uint32_t slot;
+    bool nonnull_if_true;   // Non-null on the `then` edge (otherwise on the `else` edge)
+} NullTest;
+
+static bool stmt_is_noreturn(const MirStmt *st) {
+    return st->kind == MIR_STMT_ASSIGN && st->assign.rhs.kind == MIR_RV_CALL &&
+           is_noreturn_func(st->assign.rhs.call.func_name);
+}
+
+// Does any statement in [from, to) of `bb` assign slot `s` directly?
+static bool slot_assigned_in(const MirBody *body, const SlotTable *t, const MirBasicBlock *bb, uint32_t s, int from, int to) {
+    for (int i = from; i < to; i++) {
+        const MirStmt *st = &bb->stmts[i];
+        if (st->kind != MIR_STMT_ASSIGN || st->assign.lhs.deref) continue;
+        if (slot_of_place(t, st->assign.lhs) == s) return true;
+        // A whole-struct store rewrites every field slot of the struct
+        uint32_t lo, hi;
+        if (!st->assign.lhs.field && s >= t->n_locals &&
+            place_field_slots(t, st->assign.lhs, body->locals[st->assign.lhs.local].type, &lo, &hi) && s >= lo && s < hi) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Follow `op` back through the statements of `bb` before `pos`: copies, `!x`,
+// `x == 0`, `x != 0`, to the pointers whose nullness decides the branch.
+static void collect_null_tests(const MirBody *body, const SlotTable *t, const MirBasicBlock *bb,
+                               MirOperand op, int pos, bool polarity,
+                               NullTest *out, int *n, int depth) {
+    if (depth > 8 || op.kind != MIR_OP_COPY || op.place.deref) return;
+    uint32_t s = slot_of_place(t, op.place);
+    if (s == NO_SLOT) return;
+    // The slot must still hold the tested value when the block ends
+    if (slot_assigned_in(body, t, bb, s, pos, bb->stmt_count)) return;
+
+    if (slot_is_pointer(body, t, s) && *n < MAX_NULL_TESTS) {
+        out[(*n)++] = (NullTest){ .slot = s, .nonnull_if_true = polarity };
+    }
+
+    for (int i = pos - 1; i >= 0; i--) {
+        const MirStmt *st = &bb->stmts[i];
+        if (st->kind != MIR_STMT_ASSIGN || st->assign.lhs.deref ||
+            slot_of_place(t, st->assign.lhs) != s) {
+            continue;
+        }
+        MirRvalue rv = st->assign.rhs;
+        switch (rv.kind) {
+            case MIR_RV_USE:
+                collect_null_tests(body, t, bb, rv.use, i, polarity, out, n, depth + 1);
+                break;
+            case MIR_RV_CAST:
+                collect_null_tests(body, t, bb, rv.cast_from, i, polarity, out, n, depth + 1);
+                break;
+            case MIR_RV_UNARY:
+                if (rv.unary.op == TOKEN_BANG) {
+                    collect_null_tests(body, t, bb, rv.unary.operand, i, !polarity, out, n, depth + 1);
+                }
+                break;
+            case MIR_RV_BINARY: {
+                bool ne = rv.binary.op == TOKEN_BANG_EQUAL;
+                if (!ne && rv.binary.op != TOKEN_EQUAL_EQUAL) break;
+                bool pol = ne ? polarity : !polarity;
+                if (is_null_const(rv.binary.rhs)) {
+                    collect_null_tests(body, t, bb, rv.binary.lhs, i, pol, out, n, depth + 1);
+                } else if (is_null_const(rv.binary.lhs)) {
+                    collect_null_tests(body, t, bb, rv.binary.rhs, i, pol, out, n, depth + 1);
+                }
+                break;
+            }
+            default:
+                break;
+        }
+        return;  // Only the last definition before `pos` matters
+    }
+}
+
+static int block_null_tests(const MirBody *body, const SlotTable *t, const MirBasicBlock *bb,
+                            NullTest *out) {
+    int n = 0;
+    if (bb->terminator.kind == MIR_TERM_SWITCH_INT) {
+        collect_null_tests(body, t, bb, bb->terminator.switch_int.cond, bb->stmt_count, true, out, &n, 0);
+    }
+    return n;
+}
+
+// State on one edge of a null test: the pointer is non-null on one side, null on the other
+static void apply_null_tests(SlotInfo *slots, const NullTest *tests, int n, bool then_edge, Span span) {
+    for (int k = 0; k < n; k++) {
+        SlotInfo *si = &slots[tests[k].slot];
+        if (si->state == STATE_BOTTOM) continue;
+        if (tests[k].nonnull_if_true == then_edge) {
+            si->null = NULL_NONNULL;
+            si->null_span = (Span){0};
+            si->null_fn = NULL;
+            si->null_src = 0;
+        } else {
+            si->null = NULL_IS;
+            si->null_span = span;
+            si->null_fn = NULL;
+            si->null_src = tests[k].slot;
+        }
+    }
+}
+
 static void mir_check_body(const MirBody *body, DiagEngine *diag) {
     uint32_t n_blocks = body->block_count;
     if (n_blocks == 0 || body->local_count == 0) return;
@@ -2119,6 +2387,7 @@ static void mir_check_body(const MirBody *body, DiagEngine *diag) {
             const MirBasicBlock *bb = &body->blocks[b];
             for (int s = 0; s < bb->stmt_count; s++) {
                 transfer_stmt(&cx, cur, &bb->stmts[s]);
+                if (stmt_is_noreturn(&bb->stmts[s])) memset(cur, 0, sizeof(cur));
             }
 
             if (memcmp(cur, out_state[b], sizeof(cur)) != 0) {
@@ -2136,10 +2405,16 @@ static void mir_check_body(const MirBody *body, DiagEngine *diag) {
                 succs[succ_count++] = bb->terminator.switch_int.else_bb;
             }
 
+            NullTest tests[MAX_NULL_TESTS];
+            int n_tests = block_null_tests(body, &table, bb, tests);
+
             for (int k = 0; k < succ_count; k++) {
                 MirBlockId dst = succs[k];
+                SlotInfo edge[n_slots];
+                memcpy(edge, out_state[b], sizeof(edge));
+                if (n_tests > 0) apply_null_tests(edge, tests, n_tests, k == 0, bb->terminator.span);
                 for (uint32_t l = 0; l < n_slots; l++) {
-                    SlotInfo joined = join_slot(in_state[dst][l], out_state[b][l]);
+                    SlotInfo joined = join_slot(in_state[dst][l], edge[l]);
                     if (memcmp(&joined, &in_state[dst][l], sizeof(SlotInfo)) != 0) {
                         in_state[dst][l] = joined;
                         changed = true;
@@ -2161,6 +2436,7 @@ static void mir_check_body(const MirBody *body, DiagEngine *diag) {
         for (int s = 0; s < bb->stmt_count; s++) {
             borrow_check_stmt(bc, b, s, cur);
             transfer_stmt(&cx, cur, &bb->stmts[s]);
+            if (stmt_is_noreturn(&bb->stmts[s])) memset(cur, 0, sizeof(cur));
         }
         check_terminator(&cx, cur, &bb->terminator);
     }

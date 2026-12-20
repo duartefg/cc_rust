@@ -16,6 +16,7 @@ int *first(int *a, int *b) {
 
 int main() {
     int *p = malloc(4);
+    if (!p) return 1;
     int *m = &*p;
     *m = 5;
     int v = *p;

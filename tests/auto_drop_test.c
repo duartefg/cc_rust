@@ -4,6 +4,7 @@ int printf(const char *fmt, int v);
 
 int *make_box(int val) {
     int *box = malloc(4);
+    if (!box) return 0;
     *box = val;
     return box; // Ownership MOVED to caller -> no free() inserted here!
 }
@@ -11,6 +12,7 @@ int *make_box(int val) {
 int process(int flag) {
     int *a = make_box(10); // Doesn't even need to be malloc directly if tracked, or use malloc:
     int *b = malloc(4);
+    if (!b) return 1;
     *b = 25;
 
     if (flag) {
@@ -18,6 +20,7 @@ int process(int flag) {
     }
 
     int *temp = malloc(4);
+    if (!temp) return 1;
     *temp = 7;
 
     int res = *a + *temp;

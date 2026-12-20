@@ -747,34 +747,26 @@ static void parse_param_list(Parser *p, AstField *temp_params, int *out_count, b
     int pcount = 0;
     *out_variadic = false;
     if (!check(p, TOKEN_RPAREN)) {
-        if (check(p, TOKEN_VOID)) {
-            AstType *vt = parse_type(p);
-            if (vt->kind != TYPE_VOID || !check(p, TOKEN_RPAREN)) {
-                consume(p, TOKEN_IDENTIFIER, "expected parameter name", "expected identifier");
-                InternedStr pname = intern_slice(p->interner, p->previous.start, (size_t)p->previous.length);
-                vt = parse_array_suffixes(p, vt);
-                temp_params[pcount++] = (AstField){ vt, pname, p->previous.span };
+        do {
+            if (match(p, TOKEN_ELLIPSIS)) {
+                if (pcount == 0) {
+                    parser_error_at(p, p->previous,
+                                    "a variadic function needs at least one named parameter before `...`",
+                                    "`...` cannot be the first parameter");
+                }
+                *out_variadic = true;
+                break;
             }
-        } else {
-            do {
-                if (match(p, TOKEN_ELLIPSIS)) {
-                    if (pcount == 0) {
-                        parser_error_at(p, p->previous,
-                                        "a variadic function needs at least one named parameter before `...`",
-                                        "`...` cannot be the first parameter");
-                    }
-                    *out_variadic = true;
-                    break;
-                }
-                AstType *ptype = parse_type(p);
-                consume(p, TOKEN_IDENTIFIER, "expected parameter name", "expected identifier");
-                InternedStr pname = intern_slice(p->interner, p->previous.start, (size_t)p->previous.length);
-                ptype = parse_array_suffixes(p, ptype);
-                if (pcount < 32) {
-                    temp_params[pcount++] = (AstField){ ptype, pname, p->previous.span };
-                }
-            } while (match(p, TOKEN_COMMA));
-        }
+            AstType *ptype = parse_type(p);
+            // `f(void)`: no parameters
+            if (pcount == 0 && ptype->kind == TYPE_VOID && check(p, TOKEN_RPAREN)) break;
+            consume(p, TOKEN_IDENTIFIER, "expected parameter name", "expected identifier");
+            InternedStr pname = intern_slice(p->interner, p->previous.start, (size_t)p->previous.length);
+            ptype = parse_array_suffixes(p, ptype);
+            if (pcount < 32) {
+                temp_params[pcount++] = (AstField){ ptype, pname, p->previous.span };
+            }
+        } while (match(p, TOKEN_COMMA));
     }
     *out_count = pcount;
 }

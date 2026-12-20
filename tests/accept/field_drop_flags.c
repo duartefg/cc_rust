@@ -9,6 +9,7 @@ int fill(int c) {
     s.len = 0;
     if (c) {
         s.buf = malloc(4);
+        if (!s.buf) return 1;
         *s.buf = c;
         s.len = *s.buf;
     }
