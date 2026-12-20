@@ -45,6 +45,17 @@ void *arena_alloc_aligned(Arena *arena, size_t size, size_t align) {
     return ptr;
 }
 
+void *arena_vec_push(Arena *arena, ArenaVec *vec, size_t elem_size, size_t align) {
+    if (vec->len == vec->cap) {
+        size_t cap = vec->cap ? vec->cap * 2 : 8;
+        void *grown = arena_alloc_aligned(arena, cap * elem_size, align);
+        if (vec->len > 0) memcpy(grown, vec->data, vec->len * elem_size);
+        vec->data = grown;
+        vec->cap = cap;
+    }
+    return (char *)vec->data + vec->len++ * elem_size;
+}
+
 void *arena_calloc(Arena *arena, size_t count, size_t elem_size, size_t align) {
     size_t total = count * elem_size;
     void *ptr = arena_alloc_aligned(arena, total, align);

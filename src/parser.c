@@ -92,7 +92,7 @@ void parser_init(Parser *p, Preprocessor *pp, Arena *arena,
     p->interner = interner;
     p->diag = diag;
     // `va_list` is built in (see typeck), so `#include <stdarg.h>` is not required
-    p->typedefs[p->typedef_count++] = intern_slice(interner, "va_list", 7);
+    ARENA_VEC_PUSH(arena, p->typedefs, InternedStr) = intern_slice(interner, "va_list", 7);
     advance(p);
 }
 
@@ -103,8 +103,9 @@ void parser_init(Parser *p, Preprocessor *pp, Arena *arena,
 static bool is_typedef_name(const Parser *p, Token tok) {
     if (tok.type != TOKEN_IDENTIFIER) return false;
     InternedStr name = intern_slice(p->interner, tok.start, (size_t)tok.length);
-    for (int i = 0; i < p->typedef_count; i++) {
-        if (p->typedefs[i] == name) return true;
+    const InternedStr *names = p->typedefs.data;
+    for (size_t i = 0; i < p->typedefs.len; i++) {
+        if (names[i] == name) return true;
     }
     return false;
 }
@@ -413,14 +414,11 @@ static AstExpr *parse_infix(Parser *p, AstExpr *lhs) {
     }
 
     if (op.type == TOKEN_LPAREN) {
-        AstExpr *temp_args[64];
-        int count = 0;
-
+        ArenaVec args = {0};
         if (!check(p, TOKEN_RPAREN)) {
             do {
-                if (count < 64) {
-                    temp_args[count++] = parse_expression(p);
-                }
+                AstExpr *arg = parse_expression(p);
+                ARENA_VEC_PUSH(p->arena, args, AstExpr *) = arg;
             } while (match(p, TOKEN_COMMA));
         }
         consume(p, TOKEN_RPAREN, "expected `)` after function arguments", "expected `)`");
@@ -429,11 +427,8 @@ static AstExpr *parse_infix(Parser *p, AstExpr *lhs) {
         call->kind = EXPR_CALL;
         call->span = op.span;
         call->call.callee = lhs;
-        call->call.arg_count = count;
-        if (count > 0) {
-            call->call.args = ARENA_ARRAY(p->arena, AstExpr *, (size_t)count);
-            memcpy(call->call.args, temp_args, sizeof(AstExpr *) * (size_t)count);
-        }
+        call->call.arg_count = (int)args.len;
+        call->call.args = args.data;
         return call;
     }
 
@@ -501,14 +496,12 @@ static AstStmt *parse_statement(Parser *p);
 
 static AstStmt *parse_block(Parser *p) {
     Token lbrace = p->previous;
-    AstStmt *temp_stmts[256];
-    int count = 0;
+    ArenaVec stmts = {0};
 
     while (!check(p, TOKEN_RBRACE) && !check(p, TOKEN_EOF)) {
         unsigned long before = p->tokens_consumed;
-        if (count < 256) {
-            temp_stmts[count++] = parse_statement(p);
-        }
+        AstStmt *st = parse_statement(p);
+        ARENA_VEC_PUSH(p->arena, stmts, AstStmt *) = st;
         ensure_progress(p, before);
     }
     consume(p, TOKEN_RBRACE, "unclosed block `{`", "expected `}` to close block");
@@ -516,11 +509,8 @@ static AstStmt *parse_block(Parser *p) {
     AstStmt *blk = ARENA_NEW(p->arena, AstStmt);
     blk->kind = STMT_BLOCK;
     blk->span = lbrace.span;
-    blk->block.stmt_count = count;
-    if (count > 0) {
-        blk->block.stmts = ARENA_ARRAY(p->arena, AstStmt *, (size_t)count);
-        memcpy(blk->block.stmts, temp_stmts, sizeof(AstStmt *) * (size_t)count);
-    }
+    blk->block.stmt_count = (int)stmts.len;
+    blk->block.stmts = stmts.data;
     return blk;
 }
 
@@ -635,8 +625,7 @@ static AstStmt *parse_statement(Parser *p) {
         consume(p, TOKEN_RPAREN, "expected `)` after `switch` expression", "expected `)`");
         consume(p, TOKEN_LBRACE, "expected `{` to start `switch` body", "expected `{`");
 
-        AstSwitchCase temp_cases[64];
-        int ccount = 0;
+        ArenaVec cases = {0};
 
         while (!check(p, TOKEN_RBRACE) && !check(p, TOKEN_EOF)) {
             bool is_def = false;
@@ -667,30 +656,22 @@ static AstStmt *parse_statement(Parser *p) {
                 continue;
             }
 
-            AstStmt *arm_stmts[128];
-            int scount = 0;
+            ArenaVec arm = {0};
             while (!check(p, TOKEN_CASE) && !check(p, TOKEN_DEFAULT) &&
                    !check(p, TOKEN_RBRACE) && !check(p, TOKEN_EOF)) {
                 unsigned long before = p->tokens_consumed;
-                if (scount < 128) {
-                    arm_stmts[scount++] = parse_statement(p);
-                }
+                AstStmt *st = parse_statement(p);
+                ARENA_VEC_PUSH(p->arena, arm, AstStmt *) = st;
                 ensure_progress(p, before);
             }
 
-            if (ccount < 64) {
-                temp_cases[ccount].is_default = is_def;
-                temp_cases[ccount].case_val = val;
-                temp_cases[ccount].span = arm_span;
-                temp_cases[ccount].stmt_count = scount;
-                if (scount > 0) {
-                    temp_cases[ccount].stmts = ARENA_ARRAY(p->arena, AstStmt *, (size_t)scount);
-                    memcpy(temp_cases[ccount].stmts, arm_stmts, sizeof(AstStmt *) * (size_t)scount);
-                } else {
-                    temp_cases[ccount].stmts = NULL;
-                }
-                ccount++;
-            }
+            ARENA_VEC_PUSH(p->arena, cases, AstSwitchCase) = (AstSwitchCase){
+                .is_default = is_def,
+                .case_val = val,
+                .span = arm_span,
+                .stmt_count = (int)arm.len,
+                .stmts = arm.data
+            };
         }
 
         consume(p, TOKEN_RBRACE, "unclosed `switch` body", "expected `}`");
@@ -699,10 +680,9 @@ static AstStmt *parse_statement(Parser *p) {
         stmt->kind = STMT_SWITCH;
         stmt->span = sw_span;
         stmt->switch_stmt.cond = cond;
-        stmt->switch_stmt.case_count = ccount;
-        if (ccount > 0) {
-            stmt->switch_stmt.cases = ARENA_ARRAY(p->arena, AstSwitchCase, (size_t)ccount);
-            memcpy(stmt->switch_stmt.cases, temp_cases, sizeof(AstSwitchCase) * (size_t)ccount);
+        stmt->switch_stmt.case_count = (int)cases.len;
+        {
+            stmt->switch_stmt.cases = cases.data;
         }
         return stmt;
     }
@@ -755,13 +735,12 @@ static AstStmt *parse_statement(Parser *p) {
 // 5. TOP-LEVEL DECLARATIONS (Typedefs, Structs & Functions)
 // ============================================================================
 
-static void parse_param_list(Parser *p, AstField *temp_params, int *out_count, bool *out_variadic) {
-    int pcount = 0;
+static void parse_param_list(Parser *p, ArenaVec *params, bool *out_variadic) {
     *out_variadic = false;
     if (!check(p, TOKEN_RPAREN)) {
         do {
             if (match(p, TOKEN_ELLIPSIS)) {
-                if (pcount == 0) {
+                if (params->len == 0) {
                     parser_error_at(p, p->previous,
                                     "a variadic function needs at least one named parameter before `...`",
                                     "`...` cannot be the first parameter");
@@ -771,16 +750,13 @@ static void parse_param_list(Parser *p, AstField *temp_params, int *out_count, b
             }
             AstType *ptype = parse_type(p);
             // `f(void)`: no parameters
-            if (pcount == 0 && ptype->kind == TYPE_VOID && check(p, TOKEN_RPAREN)) break;
+            if (params->len == 0 && ptype->kind == TYPE_VOID && check(p, TOKEN_RPAREN)) break;
             consume(p, TOKEN_IDENTIFIER, "expected parameter name", "expected identifier");
             InternedStr pname = intern_slice(p->interner, p->previous.start, (size_t)p->previous.length);
             ptype = parse_array_suffixes(p, ptype);
-            if (pcount < 32) {
-                temp_params[pcount++] = (AstField){ ptype, pname, p->previous.span };
-            }
+            ARENA_VEC_PUSH(p->arena, *params, AstField) = (AstField){ ptype, pname, p->previous.span };
         } while (match(p, TOKEN_COMMA));
     }
-    *out_count = pcount;
 }
 
 static AstDecl *parse_top_level_decl(Parser *p) {
@@ -792,9 +768,7 @@ static AstDecl *parse_top_level_decl(Parser *p) {
         target = parse_array_suffixes(p, target);
         consume(p, TOKEN_SEMICOLON, "expected `;` after `typedef`", "expected `;`");
 
-        if (p->typedef_count < 256) {
-            p->typedefs[p->typedef_count++] = alias;
-        }
+        ARENA_VEC_PUSH(p->arena, p->typedefs, InternedStr) = alias;
 
         AstDecl *decl = ARENA_NEW(p->arena, AstDecl);
         decl->kind = DECL_TYPEDEF;
@@ -809,8 +783,7 @@ static AstDecl *parse_top_level_decl(Parser *p) {
         AstType *type = parse_type(p);
 
         if (type->kind == TYPE_STRUCT && match(p, TOKEN_LBRACE)) {
-            AstField temp_fields[64];
-            int fcount = 0;
+            ArenaVec fields = {0};
 
             while (!check(p, TOKEN_RBRACE) && !check(p, TOKEN_EOF)) {
                 unsigned long before = p->tokens_consumed;
@@ -821,9 +794,7 @@ static AstDecl *parse_top_level_decl(Parser *p) {
                 ftype = parse_array_suffixes(p, ftype);
                 consume(p, TOKEN_SEMICOLON, "expected `;` after struct field", "expected `;`");
 
-                if (fcount < 64) {
-                    temp_fields[fcount++] = (AstField){ ftype, fname, fspan };
-                }
+                ARENA_VEC_PUSH(p->arena, fields, AstField) = (AstField){ ftype, fname, fspan };
                 ensure_progress(p, before);
             }
             consume(p, TOKEN_RBRACE, "expected `}` after struct fields", "expected `}`");
@@ -833,11 +804,8 @@ static AstDecl *parse_top_level_decl(Parser *p) {
             decl->kind = DECL_STRUCT;
             decl->name = type->struct_name;
             decl->span = start_span;
-            decl->struct_decl.field_count = fcount;
-            if (fcount > 0) {
-                decl->struct_decl.fields = ARENA_ARRAY(p->arena, AstField, (size_t)fcount);
-                memcpy(decl->struct_decl.fields, temp_fields, sizeof(AstField) * (size_t)fcount);
-            }
+            decl->struct_decl.field_count = (int)fields.len;
+            decl->struct_decl.fields = fields.data;
             return decl;
         }
 
@@ -846,10 +814,9 @@ static AstDecl *parse_top_level_decl(Parser *p) {
         Span fn_span = p->previous.span;
 
         consume(p, TOKEN_LPAREN, "expected `(` after function name", "expected `(`");
-        AstField temp_params[32];
-        int pcount = 0;
+        ArenaVec params = {0};
         bool variadic = false;
-        parse_param_list(p, temp_params, &pcount, &variadic);
+        parse_param_list(p, &params, &variadic);
         consume(p, TOKEN_RPAREN, "expected `)` after function parameters", "expected `)`");
 
         AstStmt *body = NULL;
@@ -864,13 +831,10 @@ static AstDecl *parse_top_level_decl(Parser *p) {
         decl->name = fn_name;
         decl->span = fn_span;
         decl->func.return_type = type;
-        decl->func.param_count = pcount;
+        decl->func.param_count = (int)params.len;
         decl->func.is_variadic = variadic;
         decl->func.body = body;
-        if (pcount > 0) {
-            decl->func.params = ARENA_ARRAY(p->arena, AstField, (size_t)pcount);
-            memcpy(decl->func.params, temp_params, sizeof(AstField) * (size_t)pcount);
-        }
+        decl->func.params = params.data;
         return decl;
     }
 
@@ -880,10 +844,9 @@ static AstDecl *parse_top_level_decl(Parser *p) {
     Span fn_span = p->previous.span;
 
     consume(p, TOKEN_LPAREN, "expected `(` after function name", "expected `(`");
-    AstField temp_params[32];
-    int pcount = 0;
+    ArenaVec params = {0};
     bool variadic = false;
-    parse_param_list(p, temp_params, &pcount, &variadic);
+    parse_param_list(p, &params, &variadic);
     consume(p, TOKEN_RPAREN, "expected `)` after function parameters", "expected `)`");
 
     AstStmt *body = NULL;
@@ -898,35 +861,26 @@ static AstDecl *parse_top_level_decl(Parser *p) {
     decl->name = fn_name;
     decl->span = fn_span;
     decl->func.return_type = ret_type;
-    decl->func.param_count = pcount;
+    decl->func.param_count = (int)params.len;
         decl->func.is_variadic = variadic;
     decl->func.body = body;
-    if (pcount > 0) {
-        decl->func.params = ARENA_ARRAY(p->arena, AstField, (size_t)pcount);
-        memcpy(decl->func.params, temp_params, sizeof(AstField) * (size_t)pcount);
-    }
+    decl->func.params = params.data;
     return decl;
 }
 
 AstTranslationUnit *parse_translation_unit(Parser *p) {
-    AstDecl *temp_decls[256];
-    int count = 0;
+    ArenaVec decls = {0};
 
     while (!check(p, TOKEN_EOF)) {
         unsigned long before = p->tokens_consumed;
         AstDecl *decl = parse_top_level_decl(p);
-        if (decl && count < 256) {
-            temp_decls[count++] = decl;
-        }
+        if (decl) ARENA_VEC_PUSH(p->arena, decls, AstDecl *) = decl;
         ensure_progress(p, before);
     }
 
     AstTranslationUnit *tu = ARENA_NEW(p->arena, AstTranslationUnit);
-    tu->decl_count = count;
-    if (count > 0) {
-        tu->decls = ARENA_ARRAY(p->arena, AstDecl *, (size_t)count);
-        memcpy(tu->decls, temp_decls, sizeof(AstDecl *) * (size_t)count);
-    }
+    tu->decl_count = (int)decls.len;
+    tu->decls = decls.data;
     return tu;
 }
 

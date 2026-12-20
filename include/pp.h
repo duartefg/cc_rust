@@ -5,9 +5,9 @@
 #include "lexer.h"
 #include "diag.h"
 
-#define PP_MAX_MACRO_PARAMS 32
-#define PP_MAX_INCLUDE_DEPTH 32
-#define PP_MAX_IF_DEPTH 64
+// Open inputs: the root file, `#include`d files and macro expansions in progress.
+// Exceeding it is a compile error (it stops unbounded `#include` recursion).
+#define PP_MAX_INPUT_DEPTH 256
 
 typedef struct {
     bool active;        // True if tokens in this branch should be emitted
@@ -45,13 +45,14 @@ typedef struct {
     StringInterner *interner;
     DiagEngine *diag;
     const char *base_dir;       // Directory of the root input .c file (e.g. "examples/")
-    InputSource stack[PP_MAX_INCLUDE_DEPTH];
+    InputSource stack[PP_MAX_INPUT_DEPTH];
     int stack_top;
     Macro *macros;
     int macro_count;
     int macro_capacity;
-    CondFrame cond_stack[PP_MAX_IF_DEPTH];
+    CondFrame *cond_stack;      // Open `#ifdef`/`#ifndef` blocks (grows in the arena)
     int cond_top;
+    int cond_cap;
 } Preprocessor;
 
 void pp_init(Preprocessor *pp, Arena *arena, StringInterner *interner,

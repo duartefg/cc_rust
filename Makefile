@@ -125,6 +125,8 @@ test: $(TARGET) | $(OBJ_DIR)
 		if [ "$$want" != "$$got" ]; then echo "FAIL: $$f exited $$got, expected $$want"; exit 1; fi; \
 		echo "  accept/$$name.c -> exit $$got"; \
 	done
+	@echo "=== Running Size Limit Tests (no silently dropped code) ==="
+	@python3 $(TEST_DIR)/limits.py ./$(TARGET) $(OBJ_DIR)/limits
 	@$(MAKE) --no-print-directory difftest
 	@echo "=== All tests passed! ==="
 

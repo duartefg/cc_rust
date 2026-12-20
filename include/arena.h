@@ -32,6 +32,20 @@ void arena_free(Arena *arena);
 #define ARENA_ARRAY(arena, Type, count) \
     ((Type *)arena_calloc((arena), (count), sizeof(Type), _Alignof(Type)))
 
+// Growable array living in an arena: outgrown buffers stay in the arena until it is
+// freed, and `data` can be kept as the final array, so no copy is needed.
+typedef struct {
+    void *data;
+    size_t len;
+    size_t cap;
+} ArenaVec;
+
+void *arena_vec_push(Arena *arena, ArenaVec *vec, size_t elem_size, size_t align);
+
+// `ARENA_VEC_PUSH(arena, vec, Type) = value;` appends one element
+#define ARENA_VEC_PUSH(arena, vec, Type) \
+    (*(Type *)arena_vec_push((arena), &(vec), sizeof(Type), _Alignof(Type)))
+
 // Canonical deduplicated string pointer (pointer equality == string equality)
 typedef const char *InternedStr;
 

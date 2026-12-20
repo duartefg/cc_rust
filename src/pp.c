@@ -19,6 +19,8 @@ void pp_init(Preprocessor *pp, Arena *arena, StringInterner *interner,
 
     pp->stack_top = 0;
     pp->cond_top = -1;
+    pp->cond_stack = NULL;
+    pp->cond_cap = 0;
     pp->macro_count = 0;
     pp->macro_capacity = 64;
     pp->macros = ARENA_ARRAY(arena, Macro, (size_t)pp->macro_capacity);
@@ -146,43 +148,32 @@ static void pp_handle_define(Preprocessor *pp) {
         m->is_function_like = true;
         pp_raw_next(pp); // consume '('
 
-        InternedStr temp_params[PP_MAX_MACRO_PARAMS];
-        int pcount = 0;
+        ArenaVec params = {0};
         for (;;) {
             Token param = pp_raw_next(pp);
             if (param.type == TOKEN_RPAREN) break;
-            if (param.type == TOKEN_IDENTIFIER && pcount < PP_MAX_MACRO_PARAMS) {
-                temp_params[pcount++] =
+            if (param.type == TOKEN_IDENTIFIER) {
+                ARENA_VEC_PUSH(pp->arena, params, InternedStr) =
                     intern_slice(pp->interner, param.start, (size_t)param.length);
             }
             Token next = pp_raw_next(pp);
             if (next.type == TOKEN_RPAREN) break;
         }
-        if (pcount > 0) {
-            m->params = ARENA_ARRAY(pp->arena, InternedStr, (size_t)pcount);
-            memcpy(m->params, temp_params, sizeof(InternedStr) * (size_t)pcount);
-            m->param_count = pcount;
-        }
+        m->params = params.data;
+        m->param_count = (int)params.len;
     }
 
-    Token temp_body[512];
-    int bcount = 0;
+    ArenaVec body = {0};
     while (pp->stack_top >= 0) {
         InputSource *top = &pp->stack[pp->stack_top];
         lexer_skip_whitespace(&top->lexer);
         if (top->lexer.at_bol || *top->lexer.current == '\0') break;
 
         Token body_tok = pp_raw_next(pp);
-        if (bcount < 512) {
-            temp_body[bcount++] = body_tok;
-        }
+        ARENA_VEC_PUSH(pp->arena, body, Token) = body_tok;
     }
-
-    if (bcount > 0) {
-        m->body = ARENA_ARRAY(pp->arena, Token, (size_t)bcount);
-        memcpy(m->body, temp_body, sizeof(Token) * (size_t)bcount);
-        m->body_count = bcount;
-    }
+    m->body = body.data;
+    m->body_count = (int)body.len;
 }
 
 static void pp_handle_include(Preprocessor *pp, Span include_span) {
@@ -234,8 +225,10 @@ static void pp_handle_include(Preprocessor *pp, Span include_span) {
         diag_register_source(pp->diag, path, file_content);
     }
 
-    if (pp->stack_top + 1 >= PP_MAX_INCLUDE_DEPTH) {
-        fprintf(stderr, "Error: #include nested too deeply\n");
+    if (pp->stack_top + 1 >= PP_MAX_INPUT_DEPTH) {
+        diag_emit(pp->diag, DIAG_ERROR, include_span,
+                  "`#include` nested too deeply (is a header including itself?)",
+                  "include depth limit reached here");
         return;
     }
 
@@ -250,32 +243,35 @@ static void pp_handle_include(Preprocessor *pp, Span include_span) {
 static bool pp_expand_macro(Preprocessor *pp, Macro *m, Token ident_tok) {
     if (m->is_expanding) return false;
 
-    Token arg_tokens[PP_MAX_MACRO_PARAMS][64];
-    int arg_counts[PP_MAX_MACRO_PARAMS] = {0};
+    if (pp->stack_top + 1 >= PP_MAX_INPUT_DEPTH) {
+        diag_emit(pp->diag, DIAG_ERROR, ident_tok.span,
+                  "macro expansion nested too deeply", "expansion depth limit reached here");
+        return false;
+    }
 
+    // One token list per argument, each grown as needed
+    ArenaVec args = {0};   // ArenaVec of Token
     if (m->is_function_like) {
         Token lparen = pp_raw_next(pp);
         if (lparen.type != TOKEN_LPAREN) return false;
 
-        int arg_idx = 0;
+        ARENA_VEC_PUSH(pp->arena, args, ArenaVec) = (ArenaVec){0};
         int paren_depth = 0;
         for (;;) {
             Token t = pp_raw_next(pp);
             if (t.type == TOKEN_EOF) break;
-            if (t.type == TOKEN_LPAREN) {
-                paren_depth++;
-                arg_tokens[arg_idx][arg_counts[arg_idx]++] = t;
-            } else if (t.type == TOKEN_RPAREN) {
-                if (paren_depth == 0) break;
-                paren_depth--;
-                arg_tokens[arg_idx][arg_counts[arg_idx]++] = t;
-            } else if (t.type == TOKEN_COMMA && paren_depth == 0) {
-                arg_idx++;
-            } else {
-                arg_tokens[arg_idx][arg_counts[arg_idx]++] = t;
+            if (t.type == TOKEN_RPAREN && paren_depth == 0) break;
+            if (t.type == TOKEN_COMMA && paren_depth == 0) {
+                ARENA_VEC_PUSH(pp->arena, args, ArenaVec) = (ArenaVec){0};
+                continue;
             }
+            if (t.type == TOKEN_LPAREN) paren_depth++;
+            if (t.type == TOKEN_RPAREN) paren_depth--;
+            ArenaVec *cur = (ArenaVec *)args.data + (args.len - 1);
+            ARENA_VEC_PUSH(pp->arena, *cur, Token) = t;
         }
     }
+    const ArenaVec *arg_list = args.data;
 
     int total_tokens = 0;
     for (int i = 0; i < m->body_count; i++) {
@@ -290,7 +286,11 @@ static bool pp_expand_macro(Preprocessor *pp, Macro *m, Token ident_tok) {
                 }
             }
         }
-        total_tokens += (matched >= 0) ? arg_counts[matched] : 1;
+        if (matched >= 0) {
+            total_tokens += (size_t)matched < args.len ? (int)arg_list[matched].len : 0;
+        } else {
+            total_tokens += 1;
+        }
     }
 
     Token *expanded = ARENA_ARRAY(pp->arena, Token, (size_t)(total_tokens > 0 ? total_tokens : 1));
@@ -310,8 +310,11 @@ static bool pp_expand_macro(Preprocessor *pp, Macro *m, Token ident_tok) {
         }
 
         if (matched >= 0) {
-            for (int k = 0; k < arg_counts[matched]; k++) {
-                expanded[exp_count++] = arg_tokens[matched][k];
+            if ((size_t)matched < args.len) {
+                const Token *arg = arg_list[matched].data;
+                for (size_t k = 0; k < arg_list[matched].len; k++) {
+                    expanded[exp_count++] = arg[k];
+                }
             }
         } else {
             expanded[exp_count++] = bt;
@@ -351,14 +354,21 @@ Token pp_next_token(Preprocessor *pp) {
 
                     bool parent_active = !pp_is_skipping(pp);
                     bool cond = is_ifndef ? !defined : defined;
-                    if (pp->cond_top + 1 < PP_MAX_IF_DEPTH) {
-                        pp->cond_top++;
-                        pp->cond_stack[pp->cond_top] = (CondFrame){
-                            .active = parent_active && cond,
-                            .seen_true = cond,
-                            .seen_else = false
-                        };
+                    if (pp->cond_top + 1 == pp->cond_cap) {
+                        int cap = pp->cond_cap ? pp->cond_cap * 2 : 16;
+                        CondFrame *grown = ARENA_ARRAY(pp->arena, CondFrame, (size_t)cap);
+                        if (pp->cond_top >= 0) {
+                            memcpy(grown, pp->cond_stack, sizeof(CondFrame) * (size_t)(pp->cond_top + 1));
+                        }
+                        pp->cond_stack = grown;
+                        pp->cond_cap = cap;
                     }
+                    pp->cond_top++;
+                    pp->cond_stack[pp->cond_top] = (CondFrame){
+                        .active = parent_active && cond,
+                        .seen_true = cond,
+                        .seen_else = false
+                    };
                     continue;
                 }
 

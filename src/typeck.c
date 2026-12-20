@@ -47,13 +47,10 @@ typedef struct {
     HirStructDef *va_tag;    // Built-in `struct __va_list_tag` (System V AMD64 layout)
 
     // Registered structs
-    HirStructDef **structs;
-    int struct_count;
-    int struct_cap;
+    ArenaVec structs;    // HirStructDef *
 
     // Registered typedefs
-    TypedefEntry typedefs[256];
-    int typedef_count;
+    ArenaVec typedefs;   // TypedefEntry
 
     // Lexical scopes
     Scope *current_scope;
@@ -312,15 +309,17 @@ static Symbol *insert_symbol(TypeChecker *tc, Symbol sym) {
 }
 
 static HirStructDef *find_struct(TypeChecker *tc, InternedStr name) {
-    for (int i = 0; i < tc->struct_count; i++) {
-        if (tc->structs[i]->name == name) return tc->structs[i];
+    HirStructDef **structs = tc->structs.data;
+    for (size_t i = 0; i < tc->structs.len; i++) {
+        if (structs[i]->name == name) return structs[i];
     }
     return NULL;
 }
 
 static HirType *find_typedef(const TypeChecker *tc, InternedStr alias) {
-    for (int i = 0; i < tc->typedef_count; i++) {
-        if (tc->typedefs[i].alias == alias) return tc->typedefs[i].target;
+    const TypedefEntry *typedefs = tc->typedefs.data;
+    for (size_t i = 0; i < tc->typedefs.len; i++) {
+        if (typedefs[i].alias == alias) return typedefs[i].target;
     }
     return NULL;
 }
@@ -1320,13 +1319,11 @@ HirModule *typeck_lower_ast(const AstTranslationUnit *tu, Arena *hir_arena,
         tag_ty->size = 24;
         tag_ty->align = 8;
         tag_ty->struct_def = tag;
-        tc.typedefs[tc.typedef_count++] = (TypedefEntry){
+        ARENA_VEC_PUSH(hir_arena, tc.typedefs, TypedefEntry) = (TypedefEntry){
             intern_cstr(interner, "va_list"), make_array_type(hir_arena, tag_ty, 1)
         };
     }
 
-    tc.struct_cap = 32;
-    tc.structs = ARENA_ARRAY(hir_arena, HirStructDef *, 32);
 
     push_scope(&tc); // Global scope
 
@@ -1343,12 +1340,10 @@ HirModule *typeck_lower_ast(const AstTranslationUnit *tu, Arena *hir_arena,
             HirStructDef *sdef = ARENA_NEW(hir_arena, HirStructDef);
             sdef->name = d->name;
             sdef->span = d->span;
-            tc.structs[tc.struct_count++] = sdef;
+            ARENA_VEC_PUSH(hir_arena, tc.structs, HirStructDef *) = sdef;
         } else if (d->kind == DECL_TYPEDEF) {
             HirType *target = resolve_ast_type(&tc, d->typedef_target, d->span);
-            if (tc.typedef_count < 256) {
-                tc.typedefs[tc.typedef_count++] = (TypedefEntry){ d->name, target };
-            }
+            ARENA_VEC_PUSH(hir_arena, tc.typedefs, TypedefEntry) = (TypedefEntry){ d->name, target };
         }
     }
 
@@ -1469,8 +1464,8 @@ HirModule *typeck_lower_ast(const AstTranslationUnit *tu, Arena *hir_arena,
     pop_scope(&tc);
 
     HirModule *mod = ARENA_NEW(hir_arena, HirModule);
-    mod->structs = tc.structs;
-    mod->struct_count = tc.struct_count;
+    mod->structs = tc.structs.data;
+    mod->struct_count = (int)tc.structs.len;
     mod->functions = funcs;
     mod->function_count = fn_count;
     return mod;

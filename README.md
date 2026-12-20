@@ -149,6 +149,8 @@ Safety checker tests are data-driven:
 
 To add a case, drop a new file into either directory.
 
+`tests/limits.py` generates programs far larger than any fixed-size table the compiler once had: 600-statement blocks, 400 functions, 150-field structs, 60 parameters, 200 `case` labels, 300 heap locals in one scope, 100 nested loops, 300 typedefs, macros with 50 parameters or arguments of 1,200 tokens, and 150 nested `#ifndef`s. Each must exit with the same status as its gcc build. The two depth limits that remain, 256 nested `#include`s or macro expansions, must be reported as errors.
+
 ### Differential testing against gcc
 
 `make test` also compiles every program in `tests/diff/` (plus `float_test.c` and `variadic_test.c`) with both cc_rust and gcc, and requires identical output and exit status. It then does the same for 40 randomly generated programs (`tests/fuzz/gen.py`, seeds 1–40). Random programs are first run under gcc's UndefinedBehaviorSanitizer and skipped if they hit undefined behavior, so only well-defined programs are compared.

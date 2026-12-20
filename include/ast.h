@@ -245,8 +245,7 @@ typedef struct {
     bool panic_mode;
     unsigned long tokens_consumed;   // Lets error recovery loops check that they made progress
 
-    InternedStr typedefs[256];
-    int typedef_count;
+    ArenaVec typedefs;   // InternedStr names declared with `typedef`
 } Parser;
 
 void parser_init(Parser *p, Preprocessor *pp, Arena *arena,

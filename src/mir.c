@@ -18,11 +18,39 @@ typedef struct {
     StringInterner *interner;
     MirBody *body;
     MirBlockId current_bb;
-    MirLocalId active_locals[256];
+    MirLocalId *active_locals;   // Locals in scope, innermost last (grows in the arena)
     int active_local_count;
-    ControlTarget ctrl_stack[64];
+    int active_local_cap;
+    ControlTarget *ctrl_stack;   // Enclosing loops / switches, innermost at `ctrl_top`
     int ctrl_top;
+    int ctrl_cap;
 } MirBuilder;
+
+static void push_active_local(MirBuilder *b, MirLocalId id) {
+    if (b->active_local_count == b->active_local_cap) {
+        int cap = b->active_local_cap ? b->active_local_cap * 2 : 32;
+        MirLocalId *grown = ARENA_ARRAY(b->arena, MirLocalId, (size_t)cap);
+        if (b->active_local_count > 0) {
+            memcpy(grown, b->active_locals, sizeof(MirLocalId) * (size_t)b->active_local_count);
+        }
+        b->active_locals = grown;
+        b->active_local_cap = cap;
+    }
+    b->active_locals[b->active_local_count++] = id;
+}
+
+static void push_ctrl(MirBuilder *b, ControlTarget target) {
+    if (b->ctrl_top + 1 == b->ctrl_cap) {
+        int cap = b->ctrl_cap ? b->ctrl_cap * 2 : 16;
+        ControlTarget *grown = ARENA_ARRAY(b->arena, ControlTarget, (size_t)cap);
+        if (b->ctrl_top >= 0) {
+            memcpy(grown, b->ctrl_stack, sizeof(ControlTarget) * (size_t)(b->ctrl_top + 1));
+        }
+        b->ctrl_stack = grown;
+        b->ctrl_cap = cap;
+    }
+    b->ctrl_stack[++b->ctrl_top] = target;
+}
 
 static MirLocalId mir_new_temp(MirBuilder *b, HirType *type, Span span) {
     MirBody *body = b->body;
@@ -521,9 +549,7 @@ static void lower_stmt(MirBuilder *b, const HirStmt *stmt) {
                     }
                 });
             }
-            if (b->active_local_count < 256) {
-                b->active_locals[b->active_local_count++] = id;
-            }
+            push_active_local(b, id);
             break;
         }
 
@@ -570,13 +596,11 @@ static void lower_stmt(MirBuilder *b, const HirStmt *stmt) {
             lower_cond(b, stmt->while_stmt.cond, body_bb, exit_bb, stmt->span);
 
             // Push loop targets (`continue` jumps to `step_bb` so `for`-loop `i++` still runs!)
-            if (b->ctrl_top + 1 < 64) {
-                b->ctrl_stack[++b->ctrl_top] = (ControlTarget){
-                    .break_bb = exit_bb,
-                    .continue_bb = step_bb,
-                    .active_local_depth = b->active_local_count
-                };
-            }
+            push_ctrl(b, (ControlTarget){
+                .break_bb = exit_bb,
+                .continue_bb = step_bb,
+                .active_local_depth = b->active_local_count
+            });
 
             // Loop body block -> jumps to step_bb (which is cond_bb if no step)
             b->current_bb = body_bb;
@@ -668,13 +692,11 @@ static void lower_stmt(MirBuilder *b, const HirStmt *stmt) {
             mir_terminate(b, (MirTerminator){ .kind = MIR_TERM_GOTO, .span = stmt->span, .goto_target = default_bb });
 
             // Push `switch` target (`break` exits switch; `continue` targets enclosing loop)
-            if (b->ctrl_top + 1 < 64) {
-                b->ctrl_stack[++b->ctrl_top] = (ControlTarget){
-                    .break_bb = exit_bb,
-                    .continue_bb = UINT32_MAX,
-                    .active_local_depth = b->active_local_count
-                };
-            }
+            push_ctrl(b, (ControlTarget){
+                .break_bb = exit_bb,
+                .continue_bb = UINT32_MAX,
+                .active_local_depth = b->active_local_count
+            });
 
             // Lower each case body; if it doesn't `break`/`return`, fall through to the next case!
             for (int c = 0; c < ccount; c++) {
@@ -1492,11 +1514,10 @@ typedef struct {
     char name[96];
 } Access;
 
-#define MAX_ACCESSES 64
-
 typedef struct {
-    Access items[MAX_ACCESSES];
+    Access *items;   // Grows with realloc; the owner frees it
     int count;
+    int cap;
 } AccessList;
 
 typedef struct {
@@ -1923,7 +1944,14 @@ static void borrow_begin_block(BorrowCk *bc, uint32_t b) {
 // ---- Conflict detection ----
 
 static void add_access(AccessList *list, BorrowPlace place, AccessKind kind, const char *name) {
-    if (list->count == MAX_ACCESSES) return;
+    if (list->count == list->cap) {
+        list->cap = list->cap ? list->cap * 2 : 16;
+        list->items = realloc(list->items, sizeof(Access) * (size_t)list->cap);
+        if (!list->items) {
+            fprintf(stderr, "Fatal: out of memory in borrow checker\n");
+            exit(1);
+        }
+    }
     Access *a = &list->items[list->count++];
     a->place = place;
     a->kind = kind;
@@ -2216,7 +2244,7 @@ static void borrow_check_stmt(BorrowCk *bc, uint32_t b, int i, const SlotInfo *s
             bc->loan_reported[l] = true;
         }
     } else {
-        AccessList list;
+        AccessList list = {0};
         collect_accesses(bc, st, &list);
         bool reported = false;
         for (int a = 0; a < list.count && !reported; a++) {
@@ -2230,6 +2258,7 @@ static void borrow_check_stmt(BorrowCk *bc, uint32_t b, int i, const SlotInfo *s
                 reported = true;
             }
         }
+        free(list.items);
     }
 
     holds_transfer(bc, bc->cur, st, created);
