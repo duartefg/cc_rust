@@ -1348,7 +1348,8 @@ typedef struct {
     // too. Other pointers to locals are followed by the borrow checker, as loans. (No implicit
     // padding here: the struct is compared with memcmp.)
     uint32_t in_array : 1;
-    uint32_t null_ptr : 31;  // 1 + the entry of `global_ptrs` it was read from, or 0
+    uint32_t may_own : 1;    // It owned memory on one of the paths that lead here
+    uint32_t null_ptr : 30;  // 1 + the entry of `global_ptrs` it was read from, or 0
     Span move_span;          // Exact source location where ownership was moved
     Span null_span;          // Where the value may have become null
     const char *null_fn;     // Allocation function that produced it, or NULL
@@ -1363,6 +1364,8 @@ typedef struct {
     // and `returned` ones may be in the result, also through functions we know nothing about
     uint64_t kept, returned;
     uint64_t numbered;   // Turned into numbers that may become pointers again, see becomes_number
+    uint64_t reached;    // The result may point into these, or into what they lead to
+    bool is_loaded;      // The result may be a pointer read from memory
 } ResultFlow;
 
 // A pointer in a global variable, `offset` bytes from its start
@@ -1419,6 +1422,7 @@ static SlotInfo join_slot(SlotInfo a, SlotInfo b) {
             out.state = STATE_MAYBE_UNINIT;
         }
     }
+    out.may_own = a.may_own || b.may_own || a.prov == PROV_HEAP || b.prov == PROV_HEAP;
     if (a.prov != b.prov) {
         // Keep the one that can dangle, if any
         static const PtrProvenance order[] = { PROV_LOCAL_STACK, PROV_LOCAL_LOAN, PROV_HEAP_BORROW };
@@ -1616,6 +1620,7 @@ static void slot_move_out(const CheckCtx *cx, SlotInfo *slots, uint32_t s, Span 
         release_borrows(cx, slots, s, false);
         slots[s].state = STATE_MOVED;
         slots[s].prov = PROV_UNKNOWN;
+        slots[s].may_own = 0;
         slots[s].move_span = span;
     }
 }
@@ -2252,7 +2257,7 @@ static void check_terminator(const CheckCtx *cx, const SlotInfo *slots, const Mi
 typedef struct {
     bool deref;          // true: the memory slot `key` points to (`*p`); false: stack bytes of local `key`
     uint32_t key;
-    size_t lo, hi;       // Byte range of a stack place
+    size_t lo, hi;       // The bytes of it, or all if `hi` is 0
 } BorrowPlace;
 
 typedef struct {
@@ -2275,6 +2280,8 @@ typedef struct {
     BorrowPlace place;
     AccessKind kind;
     bool is_unknown_call; // ACC_MOVE: passed to a function that may do anything with it
+    bool is_plain_data;   // ACC_BORROW_MUT: lent to a function, and there are no pointers in it
+    bool is_reassigned;   // ACC_WRITE: the memory that a pointer pointed to before it was set
     char name[96];
 } Access;
 
@@ -2284,6 +2291,14 @@ typedef struct {
     int cap;
 } AccessList;
 
+// How a slot holds a loan. A pointer that a function returned is a guess, going by types.
+typedef enum {
+    HOLD_ANY,                // It may point into the borrowed memory, or to what that leads to
+    HOLD_CERTAIN,            // Not only as the result of an unknown function
+    HOLD_INTO,               // It, or a pointer stored where it points, may point into that memory itself
+    HOLD_CLASSES
+} LoanClass;
+
 typedef struct {
     const MirBody *body;
     const SlotTable *t;
@@ -2292,8 +2307,8 @@ typedef struct {
     uint32_t n_slots;
     uint32_t n_blocks;
     uint32_t n_loans;
-    // A loan set has two bits for each loan. Bit `l`: the slot may hold loan `l`. Bit
-    // `n_loans + l`: other than as the result of an unknown function that got such a pointer.
+    // A loan set has a part of `cw` words for each LoanClass, with a bit for each loan
+    uint32_t cw;
     uint32_t lw;              // 64-bit words per loan set
     uint32_t sw;              // 64-bit words per slot set
     Loan *loans;
@@ -2303,6 +2318,7 @@ typedef struct {
     uint64_t **live_after;    // [block][stmt][sw]: slots live after each statement
     uint64_t *cur;            // [slot][lw]: holds while walking a block
     uint64_t *scratch;        // [lw]
+    bool *has_deref_loan;     // Per slot: some loan is on the memory that it points to
     bool *loan_reported;
     bool stmt_reported;
 } BorrowCk;
@@ -2315,7 +2331,12 @@ static uint64_t *holds(const BorrowCk *bc, uint64_t *base, uint32_t slot) {
     return base + (size_t)slot * bc->lw;
 }
 
+static bool holds_loan(const BorrowCk *bc, uint32_t slot, uint32_t loan, LoanClass how) {
+    return bit_get(holds(bc, bc->cur, slot) + how * bc->cw, loan);
+}
+
 // `*tmp` where `tmp` is a borrow temp really means `*s.buf`: key on the slot it copied
+static bool may_hold_pointer(const HirType *ty);
 static uint32_t deref_key(const BorrowCk *bc, MirLocalId local) {
     if (local < bc->t->n_locals && bc->borrow_src[local] != NO_SLOT) return bc->borrow_src[local];
     return local;
@@ -2365,19 +2386,20 @@ static void place_display_name(const BorrowCk *bc, MirPlace p, char *buf, size_t
     }
 }
 
-// The memory a place names: a stack range, or (for `*p` / `p->f`) all of `*p`
+// The memory a place names
 static BorrowPlace borrow_place_of(const BorrowCk *bc, MirPlace p) {
-    if (p.deref) return (BorrowPlace){ .deref = true, .key = deref_key(bc, p.local) };
+    if (p.deref && !p.field) return (BorrowPlace){ .deref = true, .key = deref_key(bc, p.local) };
     if (p.field) {
         size_t size = p.field->type ? p.field->type->size : 1;
-        return (BorrowPlace){ .key = p.local, .lo = p.field->offset, .hi = p.field->offset + size };
+        return (BorrowPlace){ .deref = p.deref, .key = p.deref ? deref_key(bc, p.local) : p.local,
+                              .lo = p.field->offset, .hi = p.field->offset + (size ? size : 1) };
     }
     return (BorrowPlace){ .key = p.local, .lo = 0, .hi = SIZE_MAX };
 }
 
 static bool places_overlap(BorrowPlace a, BorrowPlace b) {
     if (a.deref != b.deref || a.key != b.key) return false;
-    return a.deref || (a.lo < b.hi && b.lo < a.hi);
+    return a.hi == 0 || b.hi == 0 || (a.lo < b.hi && b.lo < a.hi);
 }
 
 // The loan a statement creates, if any
@@ -2520,12 +2542,45 @@ static void compute_liveness(BorrowCk *bc) {
 
 // ---- Which loans each slot may hold (forward) ----
 
-static void holds_add_operand(const BorrowCk *bc, uint64_t *H, MirOperand op, uint64_t *acc) {
+static void holds_add_classes(const BorrowCk *bc, uint64_t *H, MirOperand op, uint64_t *acc, const bool *gives) {
     if (op.kind != MIR_OP_COPY) return;
     uint32_t s = op.place.deref ? op.place.local : slot_of_place(bc->t, op.place);
     if (s == NO_SLOT) return;
     const uint64_t *src = holds(bc, H, s);
-    for (uint32_t w = 0; w < bc->lw; w++) acc[w] |= src[w];
+    for (uint32_t w = 0; w < bc->lw; w++) {
+        if (gives[w / bc->cw]) acc[w] |= src[w];
+    }
+}
+
+static void holds_add_operand(const BorrowCk *bc, uint64_t *H, MirOperand op, uint64_t *acc) {
+    static const bool all[HOLD_CLASSES] = { true, true, true };
+    holds_add_classes(bc, H, op, acc, all);
+}
+
+static const HirType *pointed_to(const HirType *ty) {
+    return !ty ? NULL : ty->kind == HIR_TY_POINTER ? ty->pointee : ty->kind == HIR_TY_ARRAY ? ty->array.elem : NULL;
+}
+
+// Whether a pointer to `inner` may point into a value of type `outer`: to a member of it,
+// or to a struct that starts with it. NULL and `void` are anything, as is a `char` buffer.
+static bool may_be_inside(const HirType *inner, const HirType *outer, int depth) {
+    if (!inner || !outer || depth > 8 || inner->kind == HIR_TY_VOID || outer->kind == HIR_TY_VOID ||
+        outer->kind == HIR_TY_CHAR) return true;
+    if (outer->kind == HIR_TY_ARRAY) return may_be_inside(inner, outer->array.elem, depth + 1);
+    if (inner->kind == HIR_TY_ARRAY) return may_be_inside(inner->array.elem, outer, depth + 1);
+    if (outer->kind == HIR_TY_STRUCT) {
+        const HirStructDef *def = outer->struct_def;
+        if (!def || def->field_count == 0 || (inner->kind == HIR_TY_STRUCT && inner->struct_def == def)) return true;
+        for (int i = 0; i < def->field_count; i++) {
+            if (may_be_inside(inner, def->fields[i].type, depth + 1)) return true;
+        }
+    }
+    if (inner->kind == HIR_TY_STRUCT) {
+        const HirStructDef *def = inner->struct_def;
+        if (!def || def->field_count == 0) return outer->kind == HIR_TY_STRUCT;
+        return outer->kind == HIR_TY_STRUCT && may_be_inside(def->fields[0].type, outer, depth + 1);
+    }
+    return inner->kind == outer->kind;
 }
 
 static void holds_transfer(const BorrowCk *bc, uint64_t *H, const MirStmt *st, int32_t loan) {
@@ -2564,8 +2619,7 @@ static void holds_transfer(const BorrowCk *bc, uint64_t *H, const MirStmt *st, i
     uint64_t *acc = bc->scratch;
     memset(acc, 0, lw * sizeof(uint64_t));
     if (loan >= 0) {
-        bit_set(acc, (uint32_t)loan);
-        bit_set(acc, bc->n_loans + (uint32_t)loan);
+        for (int c = 0; c < HOLD_CLASSES; c++) bit_set(acc + c * bc->cw, (uint32_t)loan);
     }
     // Only pointers carry borrows: `int v = *p` does not keep `p`'s loans alive
     HirType *dst_ty = mir_place_type(bc->body, lhs);
@@ -2591,19 +2645,36 @@ static void holds_transfer(const BorrowCk *bc, uint64_t *H, const MirStmt *st, i
             if (dst_ty->pointee && dst_ty->pointee->kind == HIR_TY_FUNC) break;
             for (int a = 0; a < rhs.call.arg_count; a++) {
                 // `strdup(p)` is known to be new memory
+                const ResultFlow *flow = find_flow(bc->flows, &rhs);
                 bool returned = arg_use(bc->flows, &rhs, a).returned;
-                if (!returned && (!find_flow(bc->flows, &rhs) ||
-                                  cannot_point_into(dst_ty, rhs.call.args[a].type))) continue;
-                holds_add_operand(bc, H, rhs.call.args[a], acc);
-            }
-            if (is_unknown_call(bc->flows, &rhs)) {
-                for (uint32_t l = bc->n_loans; l < 2 * bc->n_loans; l++) bit_clear(acc, l);
+                bool is_held = flow && a < 64 ? (flow->reached | flow->params) >> a & 1 : returned;
+                if (!is_held || cannot_point_into(dst_ty, rhs.call.args[a].type)) continue;
+                // It may also be in memory that the result points to: `parser = new_parser(&config)`
+                bool is_kept = arg_use(bc->flows, &rhs, a).kept || (!flow && find_borrowing_libc(&rhs) < 0);
+                bool is_captured = is_kept && (may_hold_pointer(dst_ty->pointee) || (flow && flow->is_loaded));
+                bool gives[HOLD_CLASSES] = {
+                    [HOLD_ANY] = true,
+                    [HOLD_CERTAIN] = !is_unknown_call(bc->flows, &rhs),
+                    [HOLD_INTO] = is_captured ||
+                                  (returned && may_be_inside(dst_ty->pointee, pointed_to(rhs.call.args[a].type), 0)),
+                };
+                holds_add_classes(bc, H, rhs.call.args[a], acc, gives);
             }
             break;
         default:
             break;
     }
     memcpy(holds(bc, H, dst), acc, lw * sizeof(uint64_t));
+
+    // `p = &curr->next; curr = *p;`: `*curr` names other memory now, and `p` still points into
+    // the old one. If `curr` owned that, borrow_check_stmt has reported the assignment.
+    if (!bc->has_deref_loan[dst]) return;
+    for (uint32_t l = 0; l < bc->n_loans; l++) {
+        if (!bc->loans[l].place.deref || bc->loans[l].place.key != dst) continue;
+        for (uint32_t s = 0; s < bc->n_slots; s++) {
+            for (int c = 0; c < HOLD_CLASSES; c++) bit_clear(holds(bc, H, s) + c * bc->cw, l);
+        }
+    }
 }
 
 static void compute_holds(BorrowCk *bc) {
@@ -2687,8 +2758,15 @@ static BorrowCk *borrow_ck_new(const MirBody *body, const SlotTable *t, const Re
         }
     }
 
-    bc->lw = (2 * bc->n_loans + 63) / 64;
-    if (bc->lw == 0) bc->lw = 1;
+    bc->cw = (bc->n_loans + 63) / 64;
+    if (bc->cw == 0) bc->cw = 1;
+    bc->lw = HOLD_CLASSES * bc->cw;
+    bc->has_deref_loan = calloc(bc->n_slots ? bc->n_slots : 1, sizeof(bool));
+    for (uint32_t l = 0; l < bc->n_loans; l++) {
+        if (bc->loans[l].place.deref && bc->loans[l].place.key < bc->n_slots) {
+            bc->has_deref_loan[bc->loans[l].place.key] = true;
+        }
+    }
     size_t block_words = (size_t)bc->n_slots * bc->lw;
     bc->hold_in = calloc(bc->n_blocks * block_words, sizeof(uint64_t));
     bc->cur = calloc(block_words, sizeof(uint64_t));
@@ -2715,6 +2793,7 @@ static void borrow_ck_free(BorrowCk *bc) {
     free(bc->cur);
     free(bc->scratch);
     free(bc->loan_reported);
+    free(bc->has_deref_loan);
     free(bc);
 }
 
@@ -2737,7 +2816,7 @@ static void add_access(AccessList *list, BorrowPlace place, AccessKind kind, con
     Access *a = &list->items[list->count++];
     a->place = place;
     a->kind = kind;
-    a->is_unknown_call = false;
+    a->is_unknown_call = a->is_plain_data = a->is_reassigned = false;
     snprintf(a->name, sizeof(a->name), "%s", name);
 }
 
@@ -2839,7 +2918,10 @@ static void collect_accesses(const BorrowCk *bc, const MirStmt *st, AccessList *
                 } else if (!is_free && !(rhs.call.has_varargs && a >= rhs.call.fixed_arg_count)) {
                     int before = list->count;
                     access_pointer_handoff(bc, list, arg, !arg_takes_ownership(&rhs, a));
-                    if (list->count > before) list->items[before].is_unknown_call = is_unknown_call(bc->flows, &rhs);
+                    if (list->count > before) {
+                        list->items[before].is_unknown_call = is_unknown_call(bc->flows, &rhs);
+                        list->items[before].is_plain_data = !may_hold_pointer(pointed_to(arg.type));
+                    }
                 }
             }
             break;
@@ -2859,6 +2941,7 @@ static void collect_accesses(const BorrowCk *bc, const MirStmt *st, AccessList *
         HirType *ty = mir_place_type(bc->body, lhs);
         if (s != NO_SLOT && ty && ty->kind == HIR_TY_POINTER) {
             add_access(list, (BorrowPlace){ .deref = true, .key = s }, ACC_WRITE, name);
+            list->items[list->count - 1].is_reassigned = true;
         }
     }
 }
@@ -2983,6 +3066,20 @@ static bool loan_holders(const BorrowCk *bc, uint32_t b, int i, const uint64_t *
     return any;
 }
 
+static bool slot_may_own(const SlotInfo *slots, uint32_t s) {
+    return slots[s].prov == PROV_HEAP || slots[s].may_own;
+}
+
+// Whether there is a pointer in local variable `place` that may own memory
+static bool owns_in(const BorrowCk *bc, const SlotInfo *slots, BorrowPlace place) {
+    if (place.deref || place.key >= bc->t->n_locals) return false;
+    if (slot_may_own(slots, place.key)) return true;
+    for (uint32_t i = 0; i < bc->t->count[place.key]; i++) {
+        if (slot_may_own(slots, bc->t->first[place.key] + i)) return true;
+    }
+    return false;
+}
+
 // `text = print(root); clear(root); puts(text);`, where both functions are in other files
 // and this one does not own `root`. Whether `text` points into `*root` is a guess, and so is
 // whether `clear` frees it. After such a call `root` itself may still be used, so `text` may.
@@ -2990,9 +3087,28 @@ static bool is_harmless_move(const BorrowCk *bc, const Access *acc, const SlotIn
                              const uint64_t *holders) {
     if (!acc->is_unknown_call || slots[acc->place.key].prov != PROV_UNKNOWN) return false;
     for (uint32_t s = 0; s < bc->n_slots; s++) {
-        if (bit_get(holders, s) && bit_get(holds(bc, bc->cur, s), bc->n_loans + l)) return false;
+        if (bit_get(holders, s) && holds_loan(bc, s, l, HOLD_CERTAIN)) return false;
     }
     return true;
+}
+
+// Whether nothing can go wrong when `acc` happens while `holders` have loan `l`
+static bool is_harmless_access(const BorrowCk *bc, const Access *acc, const SlotInfo *slots, uint32_t l,
+                               const uint64_t *holders) {
+    bool is_read = acc->kind == ACC_READ || acc->kind == ACC_BORROW_SHARED;
+    bool is_lent = acc->kind == ACC_BORROW_MUT && acc->is_plain_data;
+    bool may_free = acc->kind == ACC_WRITE && (acc->is_reassigned || owns_in(bc, slots, acc->place));
+    if (!is_read && !is_lent && (acc->kind != ACC_WRITE || may_free)) return false;
+    bool all_arguments = true, any_into = false;
+    for (uint32_t s = 0; s < bc->n_slots; s++) {
+        if (!bit_get(holders, s)) continue;
+        any_into = any_into || holds_loan(bc, s, l, HOLD_INTO);
+        all_arguments = all_arguments && s < bc->t->n_locals && bc->body->locals[s].is_temp;
+    }
+    // `f(&c, c.n)`, `f(p, length(p))`: the first argument is only used after that
+    if ((is_read || is_lent) && all_arguments) return true;
+    // `name = name_of(&item); item.id = 1;`: `name` may come from `item`, but is not in it
+    return !is_lent && !any_into;
 }
 
 // `free((char *)view)`, where the owner of the memory still has it and would free it again.
@@ -3051,8 +3167,10 @@ static void borrow_check_stmt(BorrowCk *bc, uint32_t b, int i, const SlotInfo *s
                         bit_clear(holders, s);
                     }
                 }
-                bool any = false;
-                for (uint32_t w = 0; w < sw; w++) any |= holders[w] != 0;
+                bool any = false, is_owner = owns_in(bc, slots, loan->place);
+                for (uint32_t s = 0; s < bc->n_slots; s++) {
+                    any = any || (bit_get(holders, s) && (is_owner || holds_loan(bc, s, l, HOLD_INTO)));
+                }
                 if (!any) continue;
             }
             char msg[320], label[200];
@@ -3086,11 +3204,10 @@ static void borrow_check_stmt(BorrowCk *bc, uint32_t b, int i, const SlotInfo *s
                 if ((int32_t)l == created || bc->loan_reported[l]) continue;
                 const Loan *loan = &bc->loans[l];
                 if (!places_overlap(acc->place, loan->place) || !access_conflicts(acc->kind, loan->mut)) continue;
-                // A temporary is set again on each pass of a loop. That frees nothing, so what
-                // the last pass borrowed through it is still there.
-                if (acc->kind == ACC_WRITE && acc->place.deref && loan->place.deref &&
-                    acc->place.key < bc->body->local_count && bc->body->locals[acc->place.key].is_temp) continue;
+                // `curr = *p` frees nothing if `curr` does not own what it pointed to
+                if (acc->is_reassigned && !slot_may_own(slots, acc->place.key)) continue;
                 if (!loan_holders(bc, b, i, defs, l, holders)) continue;
+                if (is_harmless_access(bc, acc, slots, l, holders)) continue;
                 if (acc->kind == ACC_MOVE && is_harmless_move(bc, acc, slots, l, holders)) continue;
                 report_conflict(bc, acc, l, st->span, b, i, holders);
                 reported = true;
@@ -3670,6 +3787,98 @@ static PointerUse compute_pointer_use(const ResultFlows *flows, const MirBody *b
     return use;
 }
 
+// What `op` leads to: like operand_flow, but a pointer read out of `*p` or `p->f` leads to
+// what `p` does, and to what was stored in memory
+static uint64_t operand_reach(const uint64_t *of, uint64_t stored, MirOperand op, bool *is_loaded) {
+    if (op.kind != MIR_OP_COPY || !(may_hold_pointer(op.type) || op.type->kind == HIR_TY_ARRAY)) return 0;
+    if (!op.place.deref) return of[op.place.local];
+    if (op.type->kind != HIR_TY_ARRAY) *is_loaded = true;
+    return of[op.place.local] | stored;
+}
+
+// Finds `reached` and `is_loaded` of `flow`. Returns whether they have changed.
+static bool compute_reach(const ResultFlows *flows, ResultFlow *flow) {
+    const MirBody *body = flow->body;
+    if (!may_hold_pointer(body->return_type)) return false;
+    uint32_t n = body->local_count;
+    uint64_t *of = calloc(n, sizeof(uint64_t));   // What each local may lead to, anywhere in the function
+    bool *was_loaded = calloc(n, sizeof(bool));
+    uint64_t stored = 0, reached = 0;
+    bool result_loaded = false;
+    for (uint32_t l = 0, param = 0; l < n; l++) {
+        if (body->locals[l].is_param) of[l] = param < 64 ? (uint64_t)1 << param++ : ~(uint64_t)0;
+    }
+    for (bool changed = true; changed;) {
+        changed = false;
+        for (uint32_t b = 0; b < body->block_count; b++) {
+            const MirBasicBlock *bb = &body->blocks[b];
+            for (int i = 0; i < bb->stmt_count; i++) {
+                const MirStmt *st = &bb->stmts[i];
+                if (st->kind != MIR_STMT_ASSIGN) continue;
+                const MirRvalue *rhs = &st->assign.rhs;
+                MirPlace lhs = st->assign.lhs;
+                uint64_t value = 0, put = 0;
+                bool loaded = false;
+                MirOperand from[2] = { { .kind = MIR_OP_CONST_INT }, { .kind = MIR_OP_CONST_INT } };
+                switch (rhs->kind) {
+                    case MIR_RV_USE:    from[0] = rhs->use; break;
+                    case MIR_RV_CAST:   from[0] = rhs->cast_from; break;
+                    case MIR_RV_BINARY: from[0] = rhs->binary.lhs; from[1] = rhs->binary.rhs; break;
+                    case MIR_RV_VA_ARG: from[0] = rhs->va_ap; loaded = true; break;
+                    case MIR_RV_REF:
+                        value = of[rhs->ref_place.local];
+                        if (!rhs->ref_place.deref) put = value;   // Now it can be changed and read as memory
+                        loaded = was_loaded[rhs->ref_place.local];
+                        break;
+                    case MIR_RV_CALL: {
+                        const ResultFlow *callee = find_flow(flows, rhs);
+                        loaded = callee ? callee->is_loaded : find_borrowing_libc(rhs) < 0;
+                        for (int a = 0; a < rhs->call.arg_count; a++) {
+                            bool arg_loaded = false;
+                            ArgUse use = arg_use(flows, rhs, a);
+                            uint64_t arg = operand_reach(of, stored, rhs->call.args[a], &arg_loaded);
+                            if (use.kept) put |= arg;
+                            if (callee && a < 64 ? callee->reached >> a & 1 : use.returned) {
+                                value |= arg;
+                                loaded = loaded || arg_loaded;
+                            }
+                        }
+                        if (loaded) value |= stored;
+                        break;
+                    }
+                    default: break;
+                }
+                for (int k = 0; k < 2; k++) {
+                    value |= operand_reach(of, stored, from[k], &loaded);
+                    if (from[k].kind == MIR_OP_COPY && !from[k].place.deref) loaded |= was_loaded[from[k].place.local];
+                }
+                if (!may_hold_pointer(mir_place_type(body, lhs))) value = 0;
+                if (lhs.deref) put |= value;
+                else if ((value & ~of[lhs.local]) || (loaded && !was_loaded[lhs.local])) {
+                    of[lhs.local] |= value;
+                    was_loaded[lhs.local] |= loaded;
+                    changed = true;
+                }
+                if (put & ~stored) {
+                    stored |= put;
+                    changed = true;
+                }
+            }
+            if (bb->terminator.kind == MIR_TERM_RETURN && bb->terminator.has_return_val) {
+                MirOperand result = bb->terminator.return_val;
+                reached |= operand_reach(of, stored, result, &result_loaded);
+                if (result.kind == MIR_OP_COPY && !result.place.deref) result_loaded |= was_loaded[result.place.local];
+            }
+        }
+    }
+    free(of);
+    free(was_loaded);
+    if (reached == flow->reached && result_loaded == flow->is_loaded) return false;
+    flow->reached = reached;
+    flow->is_loaded = result_loaded;
+    return true;
+}
+
 // Marks the arguments that calls in `body` only borrow: the callee does not keep them, and
 // if they may be in the result, this function does not keep or return that either. After
 // `return strcpy(p, s);`, the caller owns `p`.
@@ -4052,9 +4261,16 @@ static void infer_borrowed_args(MirModule *mir, Arena *arena) {
             PointerUse use = compute_pointer_use(flows, flow->body, NULL, 0);
             if (params == flow->params && use.kept == flow->kept && use.returned == flow->returned &&
                 use.numbered == flow->numbered) continue;
-            *flow = (ResultFlow){ flow->body, params, use.kept, use.returned, use.numbered };
+            flow->params = params;
+            flow->kept = use.kept;
+            flow->returned = use.returned;
+            flow->numbered = use.numbered;
             changed = true;
         }
+    }
+    for (bool changed = true; changed;) {
+        changed = false;
+        for (int i = 0; i < flows->count; i++) changed |= compute_reach(flows, &flows->items[i]);
     }
     for (int i = 0; i < mir->body_count; i++) {
         if (mir->bodies[i]->block_count == 0) continue;
@@ -4212,6 +4428,7 @@ static void mir_check_body(const MirModule *mir, const MirBody *body, DiagEngine
                 memcpy(edge, out_state[b], sizeof(edge));
                 if (n_tests > 0) apply_null_tests(&cx, edge, tests, n_tests, k == 0, bb->terminator.span);
                 for (uint32_t l = 0; l < n_slots; l++) {
+                    if (memcmp(&edge[l], &in_state[dst][l], sizeof(SlotInfo)) == 0) continue;   // Most of them
                     SlotInfo joined = join_slot(in_state[dst][l], edge[l]);
                     if (memcmp(&joined, &in_state[dst][l], sizeof(SlotInfo)) != 0) {
                         in_state[dst][l] = joined;
