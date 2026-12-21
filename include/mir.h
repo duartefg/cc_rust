@@ -108,6 +108,10 @@ typedef struct {
     // it may outlive them, so they give up their memory. Set by find_given_up.
     const uint32_t *given_up;
     int given_up_count;
+    // The statement turns an address in the memory of these slots into a number. They are not
+    // freed automatically after it. Set by find_given_up.
+    const uint32_t *numbered;
+    int numbered_count;
 } MirStmt;
 
 typedef enum {

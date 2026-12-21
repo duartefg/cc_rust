@@ -7,7 +7,7 @@
 // expect-error: cannot assign to non-lvalue expression
 // expect-error: `int (int)` is a function type, which has no values
 // expect-error: cannot take the size of `int (int)`
-// expect-error: cannot cast `int` to `int (*)(int)`
+// expect-error: cannot cast `double` to `int (*)(int)`
 // The type of a function pointer must match, down to the `const` that decides who owns an argument
 #include <stdlib.h>
 
@@ -25,6 +25,6 @@ int main(int argc, char **argv) {
     one = one;
     f++;
     int size = sizeof(one);
-    f = (int (*)(int))argc;
+    f = (int (*)(int))1.5;
     return 0;
 }

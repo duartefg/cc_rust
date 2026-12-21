@@ -623,6 +623,28 @@ static void lower_cond(MirBuilder *b, const HirExpr *cond, MirBlockId then_bb,
         lower_cond(b, cond->unary.operand, else_bb, then_bb, span);
         return;
     }
+    if (cond->kind == HIR_EXPR_CONDITIONAL && !cond->conditional.known) {
+        // `is_int(v) ? (n = v->i, 1) : 0`: each arm goes on by itself, so `n` is set in the
+        // code that only runs when the result is 1
+        MirBlockId arms[2] = { mir_new_block(b), mir_new_block(b) };
+        lower_cond(b, cond->conditional.cond, arms[0], arms[1], span);
+        for (int i = 0; i < 2; i++) {
+            const HirExpr *arm = i == 0 ? cond->conditional.then_expr : cond->conditional.else_expr;
+            b->current_bb = arms[i];
+            while (arm->kind == HIR_EXPR_COMMA) {
+                lower_expr_to_operand(b, arm->binary.lhs);
+                arm = arm->binary.rhs;
+            }
+            if (arm->kind == HIR_EXPR_INT_LIT) {
+                mir_terminate(b, (MirTerminator){
+                    .kind = MIR_TERM_GOTO, .span = span, .goto_target = arm->int_val != 0 ? then_bb : else_bb
+                });
+            } else {
+                lower_cond(b, arm, then_bb, else_bb, span);
+            }
+        }
+        return;
+    }
     MirOperand op = lower_expr_to_operand(b, cond);
     mir_terminate(b, (MirTerminator){
         .kind = MIR_TERM_SWITCH_INT,
@@ -1340,6 +1362,7 @@ typedef struct {
     // For ownership, on the safe side: `kept` parameters may be freed or stored somewhere,
     // and `returned` ones may be in the result, also through functions we know nothing about
     uint64_t kept, returned;
+    uint64_t numbered;   // Turned into numbers that may become pointers again, see becomes_number
 } ResultFlow;
 
 // A pointer in a global variable, `offset` bytes from its start
@@ -1354,6 +1377,7 @@ typedef struct GlobalPtr {
 typedef struct ResultFlows {
     ResultFlow *items;
     int count;
+    bool ints_become_pointers;   // The file casts integers to pointers somewhere
 } ResultFlows;
 
 typedef struct {
@@ -1838,6 +1862,7 @@ static uint64_t result_flow(const ResultFlows *flows, const MirRvalue *call) {
 typedef struct {
     bool kept;       // May be freed, or stored where it outlives the call
     bool returned;   // The result may point into it
+    bool numbered;   // Its address may become a number, see becomes_number
 } ArgUse;
 
 // Whether a pointer of type `result` cannot point into what an argument of type `arg` does,
@@ -1854,15 +1879,15 @@ static bool cannot_point_into(const HirType *result, const HirType *arg) {
 // What `call` may do with the pointer in argument `a`, on the safe side
 static ArgUse arg_use(const ResultFlows *flows, const MirRvalue *call, int a) {
     if (call->call.has_varargs && a >= call->call.fixed_arg_count) return (ArgUse){0};
-    if (a >= 64) return (ArgUse){ true, true };
+    if (a >= 64) return (ArgUse){ .kept = true, .returned = true };
     const ResultFlow *flow = find_flow(flows, call);
-    if (flow) return (ArgUse){ flow->kept >> a & 1, flow->returned >> a & 1 };
+    if (flow) return (ArgUse){ flow->kept >> a & 1, flow->returned >> a & 1, flow->numbered >> a & 1 };
     int k = find_borrowing_libc(call);
-    if (k >= 0) return (ArgUse){ false, borrowing_libc[k].returned == a };
+    if (k >= 0) return (ArgUse){ .returned = borrowing_libc[k].returned == a };
     // Unknown: only a pointer to `const` is a borrow for certain
     const HirType *ty = call->call.args[a].type;
     bool is_const = ty && ty->kind == HIR_TY_POINTER && ty->pointee && ty->pointee->is_const;
-    return (ArgUse){ !is_const, !cannot_point_into(call->call.result_type, ty) };
+    return (ArgUse){ .kept = !is_const, .returned = !cannot_point_into(call->call.result_type, ty) };
 }
 
 // Whether pointer value `op` points into a local. PROV_LOCAL_STACK: into an array inside it,
@@ -3554,12 +3579,22 @@ static uint64_t compute_result_flow(const ResultFlows *flows, const MirBody *bod
 // What a function does with some of its pointers, each with its own bit
 typedef struct {
     uint64_t kept, returned;
+    uint64_t numbered;   // See becomes_number
 } PointerUse;
 
 // Follows pointers through `body` and what is computed from them: its parameters, or, if
 // `calls` is not NULL, the results of up to 64 calls. A pointer is kept if it may be freed,
 // or put anywhere but in a plain local: in a field, through a pointer, or in a local whose
 // address is taken.
+// Whether `st` turns an address into a number that the file may turn back into a pointer,
+// and then free. A leak is better than a second free(), so what owns the memory is not freed
+// automatically from there on. It can still be used.
+static bool becomes_number(const ResultFlows *flows, const MirBody *body, const MirStmt *st) {
+    if (!flows->ints_become_pointers || st->assign.rhs.kind != MIR_RV_CAST) return false;
+    const HirType *to = mir_place_type(body, st->assign.lhs);
+    return type_is_pointer(st->assign.rhs.cast_from.type) && hir_is_integer(to) && to->size == 8;
+}
+
 static PointerUse compute_pointer_use(const ResultFlows *flows, const MirBody *body,
                                       const MirStmt *const *calls, int call_count) {
     uint32_t n = body->local_count;
@@ -3598,6 +3633,7 @@ static PointerUse compute_pointer_use(const ResultFlows *flows, const MirBody *b
                         if (!arg) continue;
                         ArgUse au = arg_use(flows, rhs, a);
                         if (au.kept) use.kept |= arg;
+                        if (au.numbered) use.numbered |= arg;
                         if (au.returned) value |= arg;
                     }
                     for (int c = 0; c < call_count; c++) {
@@ -3607,6 +3643,7 @@ static PointerUse compute_pointer_use(const ResultFlows *flows, const MirBody *b
                     value = rvalue_flow(flows, cur, rhs);
                 }
                 bool is_plain = !lhs.deref && !lhs.field;
+                if (becomes_number(flows, body, st)) use.numbered |= value;
                 if (!may_hold_pointer(mir_place_type(body, lhs))) value = 0;
                 if (!is_plain || is_exposed[lhs.local]) use.kept |= value;
                 if (is_plain) cur[lhs.local] = value;
@@ -3754,6 +3791,21 @@ static int stored_args(const ResultFlows *flows, const MirBody *body, const Slot
     return n;
 }
 
+// The slots with an address that `st` turns into a number, itself or in the function it calls
+static int numbered_sources(const ResultFlows *flows, const MirBody *body, const SlotTable *t, const MirStmt *st,
+                            PointerSource *out) {
+    const MirRvalue *rhs = &st->assign.rhs;
+    if (becomes_number(flows, body, st)) return operand_source(t, rhs->cast_from, true, out);
+    int n = 0;
+    for (int a = 0; rhs->kind == MIR_RV_CALL && flows->ints_become_pointers && a < rhs->call.arg_count; a++) {
+        if (!arg_use(flows, rhs, a).numbered) continue;
+        n += operand_source(t, rhs->call.args[a], true, out + n);
+        n += struct_sources(t, rhs->call.args[a], out + n);
+    }
+    for (int i = 0; i < n; i++) out[i].is_derived = true;
+    return n;
+}
+
 // The pointer fields of the struct that `st` copies: `count` slots from `from`, to those
 // from `to`, or to memory if that is NO_SLOT
 static uint32_t copied_fields(const MirBody *body, const SlotTable *t, const MirStmt *st, uint32_t *from, uint32_t *to) {
@@ -3796,10 +3848,15 @@ static void copy_derived(const StoreCtx *sc, uint64_t *of, uint32_t to, uint32_t
 }
 
 // `of` has, for each slot, the owners that its pointer is computed from. Returns those
-// that `st` takes the memory from.
-static uint64_t derived_transfer(const StoreCtx *sc, uint64_t *of, const MirStmt *st, int first) {
+// that `st` takes the memory from, and in `numbered` those that becomes_number is about.
+static uint64_t derived_transfer(const StoreCtx *sc, uint64_t *of, const MirStmt *st, int first, uint64_t *numbered) {
+    *numbered = 0;
     if (st->kind != MIR_STMT_ASSIGN) return 0;
     uint64_t taken = 0, value = 0;
+    int numbers = numbered_sources(sc->flows, sc->body, sc->t, st, sc->sources);
+    for (int i = 0; i < numbers; i++) {
+        *numbered |= of[sc->sources[i].slot] | owner_bit(sc, sc->sources[i].slot, first);
+    }
     int n = stored_args(sc->flows, sc->body, sc->t, st, sc->sources);
     for (int i = 0; i < n; i++) taken |= of[sc->sources[i].slot];
 
@@ -3855,6 +3912,10 @@ static void find_store_owners(StoreCtx *sc) {
                         int n = stored_args(sc->flows, sc->body, sc->t, st, sc->sources);
                         for (int a = 0; a < n; a++) changed |= mark_slot(sc->is_stored, sc->sources[a].slot);
                     }
+                    int numbers = numbered_sources(sc->flows, body, sc->t, st, sc->sources);
+                    for (int a = 0; a < numbers; a++) {
+                        changed |= mark_slot(pass == 0 ? sc->is_stored : is_owner, sc->sources[a].slot);
+                    }
                     int n = pointer_sources(sc->flows, body, sc->t, st, sc->sources);
                     bool reaches_memory = dst == NO_SLOT || sc->is_stored[dst];
                     for (int a = 0; a < n; a++) {
@@ -3875,17 +3936,19 @@ static void find_store_owners(StoreCtx *sc) {
     free(is_owner);
 }
 
-static void record_given_up(const StoreCtx *sc, MirStmt *st, uint64_t taken, int first, Arena *arena) {
+// Adds the owners in `taken` to the `count` slots in `list`
+static void record_owners(const StoreCtx *sc, const uint32_t **list, int *count, uint64_t taken, int first, Arena *arena) {
     int extra = 0;
     for (uint64_t rest = taken; rest; rest &= rest - 1) extra++;
-    uint32_t *slots = ARENA_ARRAY(arena, uint32_t, (size_t)(st->given_up_count + extra));
+    if (extra == 0) return;
+    uint32_t *slots = ARENA_ARRAY(arena, uint32_t, (size_t)(*count + extra));
     int n = 0;
-    for (; n < st->given_up_count; n++) slots[n] = st->given_up[n];
+    for (; n < *count; n++) slots[n] = (*list)[n];
     for (uint32_t s = 0; s < sc->t->n_slots; s++) {
         if (taken & owner_bit(sc, s, first)) slots[n++] = s;
     }
-    st->given_up = slots;
-    st->given_up_count = n;
+    *list = slots;
+    *count = n;
 }
 
 static void find_given_up(const ResultFlows *flows, MirBody *body, Arena *arena) {
@@ -3915,7 +3978,7 @@ static void find_given_up(const ResultFlows *flows, MirBody *body, Arena *arena)
     find_store_owners(&sc);
     size_t row = n * sizeof(uint64_t);
     uint64_t *in = sc.owner_count ? malloc(body->block_count * row) : NULL;
-    uint64_t *cur = malloc(row);
+    uint64_t *cur = malloc(row), numbered;
     for (int first = 0; first < sc.owner_count; first += 64) {
         memset(in, 0, body->block_count * row);
         for (bool changed = true; changed;) {
@@ -3923,7 +3986,7 @@ static void find_given_up(const ResultFlows *flows, MirBody *body, Arena *arena)
             for (uint32_t b = 0; b < body->block_count; b++) {
                 const MirBasicBlock *bb = &body->blocks[b];
                 memcpy(cur, in + (size_t)b * n, row);
-                for (int i = 0; i < bb->stmt_count; i++) derived_transfer(&sc, cur, &bb->stmts[i], first);
+                for (int i = 0; i < bb->stmt_count; i++) derived_transfer(&sc, cur, &bb->stmts[i], first, &numbered);
                 MirBlockId succs[2];
                 int count = block_succs(bb, succs);
                 for (int k = 0; k < count; k++) {
@@ -3940,8 +4003,10 @@ static void find_given_up(const ResultFlows *flows, MirBody *body, Arena *arena)
             MirBasicBlock *bb = &body->blocks[b];
             memcpy(cur, in + (size_t)b * n, row);
             for (int i = 0; i < bb->stmt_count; i++) {
-                uint64_t taken = derived_transfer(&sc, cur, &bb->stmts[i], first);
-                if (taken) record_given_up(&sc, &bb->stmts[i], taken, first, arena);
+                MirStmt *st = &bb->stmts[i];
+                uint64_t taken = derived_transfer(&sc, cur, st, first, &numbered);
+                record_owners(&sc, &st->given_up, &st->given_up_count, taken, first, arena);
+                record_owners(&sc, &st->numbered, &st->numbered_count, numbered, first, arena);
             }
         }
     }
@@ -3953,8 +4018,24 @@ static void find_given_up(const ResultFlows *flows, MirBody *body, Arena *arena)
     slot_table_free(&table);
 }
 
+static bool casts_int_to_pointer(const MirBody *body) {
+    for (uint32_t b = 0; b < body->block_count; b++) {
+        const MirBasicBlock *bb = &body->blocks[b];
+        for (int i = 0; i < bb->stmt_count; i++) {
+            const MirStmt *st = &bb->stmts[i];
+            if (st->kind == MIR_STMT_ASSIGN && st->assign.rhs.kind == MIR_RV_CAST &&
+                hir_is_integer(st->assign.rhs.cast_from.type) &&
+                type_is_pointer(mir_place_type(body, st->assign.lhs))) return true;
+        }
+    }
+    return false;
+}
+
 static void infer_borrowed_args(MirModule *mir, Arena *arena) {
     ResultFlows *flows = ARENA_NEW(arena, ResultFlows);
+    for (int i = 0; i < mir->body_count; i++) {
+        flows->ints_become_pointers = flows->ints_become_pointers || casts_int_to_pointer(mir->bodies[i]);
+    }
     flows->items = ARENA_ARRAY(arena, ResultFlow, (size_t)mir->body_count + 1);
     for (int i = 0; i < mir->body_count; i++) {
         const MirBody *body = mir->bodies[i];
@@ -3969,8 +4050,9 @@ static void infer_borrowed_args(MirModule *mir, Arena *arena) {
             if (flow->body->param_count == 0) continue;
             uint64_t params = compute_result_flow(flows, flow->body);
             PointerUse use = compute_pointer_use(flows, flow->body, NULL, 0);
-            if (params == flow->params && use.kept == flow->kept && use.returned == flow->returned) continue;
-            *flow = (ResultFlow){ flow->body, params, use.kept, use.returned };
+            if (params == flow->params && use.kept == flow->kept && use.returned == flow->returned &&
+                use.numbered == flow->numbered) continue;
+            *flow = (ResultFlow){ flow->body, params, use.kept, use.returned, use.numbered };
             changed = true;
         }
     }
@@ -4486,6 +4568,7 @@ static void drop_transfer_stmt(DropCtx *dc, OwnershipState *own, MirStmt stmt) {
     }
 
     for (int i = 0; i < stmt.given_up_count; i++) own_move_out(dc, own, stmt.given_up[i]);
+    for (int i = 0; i < stmt.numbered_count; i++) own_move_out(dc, own, stmt.numbered[i]);
 
     // 3. `&x` escapes every pointer stored in `x`
     if (rhs.kind == MIR_RV_REF && !rhs.ref_place.deref) {

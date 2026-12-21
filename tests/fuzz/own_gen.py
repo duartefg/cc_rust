@@ -91,6 +91,9 @@ class Gen:
                     f"{{ const char *k = {e}; char *m = (char *)k; if (m) touch(m); }}",
                     f"{{ const char *k = {e}; g1 = (char *)k; }}", f"{{ const char *k = {e}; free((char *)k); }}",
                     f"{{ const char *k = {e}; {v} = (char *)k; }}",
+                    f"{{ long n1 = (long){e}; {v} = (char *)n1; }}", f"free((char *)(long){e});",
+                    f"{{ long n1 = (long){e}; g0 = (char *)n1; }}", f"{{ char *k = (char *)((long){e} + 1); touch(k); }}",
+                    f"{{ long n1 = (long){e}; if (n1) free((char *)n1); }}",
                     f"{{ struct Box b = {{ {e}, 0, \"\" }}; gb = b; }}",
                     f"{{ struct Box *q = &gb; q->p = {e}; }}"]))
             elif k < 0.765:

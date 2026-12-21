@@ -1,6 +1,10 @@
-// expect-error: cannot cast `int` to `int*`
-// Only the null pointer constant `0` can become a pointer.
+// expect-error: cannot cast `double` to `int*`
+// expect-error: cannot cast `struct S` to `int*`
+// Integers can be cast to pointers. Other values cannot.
+struct S { int x; };
 int main() {
-    int *p = (int *)4096;
-    return *p;
+    struct S s = { 1 };
+    int *a = (int *)1.5;
+    int *b = (int *)s;
+    return a == b;
 }

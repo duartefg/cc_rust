@@ -1774,9 +1774,8 @@ static HirExpr *check_expr_kind(TypeChecker *tc, const AstExpr *expr) {
             }
 
             if (target->kind == HIR_TY_POINTER) {
-                if (is_func_ptr(target) && is_integer_type(from)) {
-                    // Function pointers have special constants, such as <signal.h>'s
-                    // `SIG_IGN`, `((void (*)(int))1)`: values to compare, not to call
+                if (is_integer_type(from)) {
+                    // Constants such as `(void *)-1` or <signal.h>'s `((void (*)(int))1)`
                     ConstVal v;
                     const char *why = NULL;
                     if (eval_const(operand, &v, &why) && !v.is_float) {
@@ -1795,17 +1794,11 @@ static HirExpr *check_expr_kind(TypeChecker *tc, const AstExpr *expr) {
                     out->unary.operand = operand;
                     return out;
                 }
-                if (is_integer_type(from) && operand->kind == HIR_EXPR_INT_LIT && operand->int_val == 0) {
-                    // `(T *)0` is the null pointer constant
-                    out->kind = HIR_EXPR_INT_LIT;
-                    out->type = target;
-                    out->int_val = 0;
-                    return out;
-                }
                 if (is_integer_type(from)) {
-                    snprintf(msg, sizeof(msg), "cannot cast `%s` to `%s`", fbuf, tbuf);
-                    diag_emit(tc->diag, DIAG_ERROR, expr->span, msg,
-                              "only the null pointer constant `0` can become a pointer");
+                    // Trusted, like a pointer from a function in another file
+                    out->kind = HIR_EXPR_CAST;
+                    out->type = target;
+                    out->unary.operand = coerce_numeric(tc, operand, tc->ty_long);
                     return out;
                 }
             }
@@ -3231,8 +3224,9 @@ static bool fold_constant(TypeChecker *tc, const HirGlobal *g, HirType *ty, size
     while (is_integer_type(ty) && ty->size == 8 && address->kind == HIR_EXPR_CAST &&
            is_integer_type(address->type) && address->type->size == 8) address = address->unary.operand;
     if ((ty->kind == HIR_TY_POINTER || is_address_type(address->type)) &&
-        eval_address(address, &out->str_val, &out->int_val) && (out->str_val || out->int_val == 0)) {
-        if (out->str_val) out->kind = HIR_INIT_ADDR;   // Else a null pointer: `(char *)NULL`
+        eval_address(address, &out->str_val, &out->int_val) && 
+        (out->str_val || out->int_val == 0 || lit->kind == HIR_EXPR_INT_LIT)) {
+        if (out->str_val) out->kind = HIR_INIT_ADDR;   // Else a number: `(char *)NULL`, `(char *)1`
         return true;
     }
 
