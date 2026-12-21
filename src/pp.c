@@ -271,7 +271,7 @@ static bool macros_identical(const Macro *a, const Macro *b) {
 // ============================================================================
 
 static void push_file(Preprocessor *pp, InternedStr path, const char *source,
-                      int search_index, Span call_site) {
+                      int search_index, bool is_system, Span call_site) {
     if (pp->diag) diag_register_source(pp->diag, path, source);
     PPFile *f = &pp->files[++pp->file_top];
     memset(f, 0, sizeof(PPFile));
@@ -280,6 +280,7 @@ static void push_file(Preprocessor *pp, InternedStr path, const char *source,
     const char *slash = strrchr(path, '/');
     f->dir = slash ? intern_slice(pp->interner, path, (size_t)(slash - path + 1)) : "";
     f->search_index = search_index;
+    f->is_system = is_system;
     f->call_site = call_site;
     f->cond_base = pp->cond_top;
 }
@@ -1191,6 +1192,16 @@ static void handle_define(Preprocessor *pp, Token directive) {
         }
     }
 
+    // glibc and others define `__attribute__(x)` as nothing for compilers that do not say
+    // they are GCC. That would drop `packed` and `aligned` and give structs the wrong
+    // layout, so system headers cannot; a program that does it is only warned.
+    if (m->is_function_like && m->body_count == 0 &&
+        (strcmp(m->name, "__attribute__") == 0 || strcmp(m->name, "__attribute") == 0)) {
+        if (pp->files[pp->file_top].is_system) return;
+        pp_warning(pp, name.span, pp_format(pp, "this makes every `%s` disappear, even `packed` and `aligned`", m->name),
+                   "cc_rust supports attributes: this is not needed");
+    }
+
     MacroSlot *slot = macro_slot(pp, m->name, true);
     if (slot->macro && !macros_identical(slot->macro, m)) {
         pp_warning(pp, name.span, pp_format(pp, "macro `%s` redefined", m->name),
@@ -1324,7 +1335,8 @@ static void handle_include(Preprocessor *pp, Token hash, Token directive, bool i
                  "include depth limit reached here");
         return;
     }
-    push_file(pp, path, content, index, hash.span);
+    bool is_system = index >= 0 ? index >= pp->first_system_dir : pp->files[pp->file_top].is_system;
+    push_file(pp, path, content, index, is_system, hash.span);
 }
 
 // `#line N "file"` and gcc's `# N "file"` line markers
@@ -1551,7 +1563,7 @@ void pp_init(Preprocessor *pp, Arena *arena, StringInterner *interner,
     define_builtin(pp, "__has_include_next", MACRO_HAS_INCLUDE_NEXT);
     define_builtin(pp, "_Pragma", MACRO_PRAGMA);
 
-    push_file(pp, intern_cstr(interner, filename), source, -1, (Span){0});
+    push_file(pp, intern_cstr(interner, filename), source, -1, false, (Span){0});
 }
 
 void pp_add_include_dir(Preprocessor *pp, const char *dir) {
@@ -1581,6 +1593,7 @@ void pp_undef(Preprocessor *pp, const char *name) {
 // predefined macros and -D/-U are read as a file ahead of the program
 static void pp_start(Preprocessor *pp) {
     pp->started = true;
+    pp->first_system_dir = (int)pp->include_dirs.len;
     ARENA_VEC_PUSH(pp->arena, pp->include_dirs, InternedStr) = BUILTIN_DIR;
     static const char *const system_dirs[] = {
         "/usr/local/include", "/usr/include/x86_64-linux-gnu", "/usr/include",
@@ -1594,7 +1607,7 @@ static void pp_start(Preprocessor *pp) {
 
     ARENA_VEC_PUSH(pp->arena, pp->command_line, char) = '\0';
     const char *text = pp_format(pp, "%s%s", PREDEFINED, (const char *)pp->command_line.data);
-    push_file(pp, intern_cstr(pp->interner, "<command line>"), text, -1, (Span){0});
+    push_file(pp, intern_cstr(pp->interner, "<command line>"), text, -1, false, (Span){0});
 }
 
 Token pp_next_token(Preprocessor *pp) {

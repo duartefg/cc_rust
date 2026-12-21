@@ -151,7 +151,8 @@ typedef struct {
     FILE *out;
     const MirBody *body;
     int *local_offsets;   // Negative byte offset from %rbp for each MirLocalId
-    int frame_size;       // 16-byte aligned stack frame size
+    int frame_size;       // Size of the stack frame, which leaves %rsp aligned for calls
+    int entry_off;        // Realigned frames: %rbp offset of the saved entry stack pointer, else 0
     int string_lit_count;
     int label_count;      // For unique local labels (e.g. va_arg branches)
 
@@ -162,14 +163,21 @@ typedef struct {
     int va_save_off;      // %rbp offset of the 176-byte register save area
     int va_gp_offset;     // Bytes of the GPR save area used by named params (8 each)
     int va_fp_offset;     // 48 + 16 * SSE registers used by named params
-    int va_overflow_off;  // %rbp offset of the first stack-passed variadic argument
+    int va_overflow_off;  // Where variadic arguments start among the stack arguments
 } CodegenCtx;
 
 #define VA_GP_AREA 48     // 6 GPRs * 8 bytes
 #define VA_SAVE_AREA 176  // + 8 XMM registers * 16 bytes
 
-static size_t align_up_16(size_t n) {
-    return (n + 15) & ~((size_t)15);
+static size_t align_up(size_t n, size_t align) {
+    return (n + align - 1) & ~(align - 1);
+}
+
+// The first offset below %rbp, `used` bytes or further, whose address is a multiple of
+// `align`. In every frame %rbp + 16 is a multiple of 16 and of any larger alignment the
+// function needs (see emit_function).
+static int frame_offset(int used, size_t align) {
+    return (int)align_up((size_t)used + 16, align < 16 ? 16 : align) - 16;
 }
 
 // Computes the effective memory address of `place` into `%rcx`
@@ -309,8 +317,13 @@ static AbiClass merge_class(AbiClass a, AbiClass b) {
     return CLASS_SSE;
 }
 
-// Merges the classes of the parts of a `t` at byte `off` into the two eightbytes
-static void classify_at(const HirType *t, size_t off, AbiClass cls[2]) {
+// Merges the classes of the parts of a `t` at byte `off` into the two eightbytes. A
+// misaligned part, which only `packed` allows, puts the whole struct in memory.
+static void classify_at(const HirType *t, size_t off, AbiClass outer[2]) {
+    // Each struct, union and array is classified by itself before it is merged with what
+    // surrounds it: a `float` beside an `int` is INTEGER by the time a union merges that
+    // with a `long double`, though `float` with `long double` alone would mean memory
+    AbiClass cls[2] = { CLASS_NONE, CLASS_NONE };
     if (t->kind == HIR_TY_STRUCT) {
         for (int i = 0; i < t->struct_def->field_count; i++) {
             const HirField *f = &t->struct_def->fields[i];
@@ -329,12 +342,17 @@ static void classify_at(const HirType *t, size_t off, AbiClass cls[2]) {
         for (int i = 0; i < t->array.length; i++) {
             classify_at(t->array.elem, off + (size_t)i * t->array.elem->size, cls);
         }
+    } else if (off % t->size != 0) {
+        cls[0] = CLASS_MEMORY;
     } else if (t->kind == HIR_TY_LONG_DOUBLE) {
-        cls[0] = merge_class(cls[0], CLASS_X87);
-        cls[1] = merge_class(cls[1], CLASS_X87UP);
+        cls[0] = CLASS_X87;
+        cls[1] = CLASS_X87UP;
     } else {
-        cls[off / 8] = merge_class(cls[off / 8], is_fp(t) ? CLASS_SSE : CLASS_INTEGER);
+        cls[off / 8] = is_fp(t) ? CLASS_SSE : CLASS_INTEGER;
     }
+    if (cls[1] == CLASS_X87UP && cls[0] != CLASS_X87) cls[0] = CLASS_MEMORY;
+    outer[0] = merge_class(outer[0], cls[0]);
+    outer[1] = merge_class(outer[1], cls[1]);
 }
 
 static bool is_struct(const HirType *t) {
@@ -352,8 +370,7 @@ static int classify_value(const HirType *t, AbiClass cls[2]) {
     if (t->size == 0) return 0;
     if (t->size <= 16) {
         classify_at(t, 0, cls);
-        bool lone_x87up = cls[1] == CLASS_X87UP && cls[0] != CLASS_X87;
-        if (cls[0] != CLASS_MEMORY && cls[1] != CLASS_MEMORY && !lone_x87up) return (int)((t->size + 7) / 8);
+        if (cls[0] != CLASS_MEMORY && cls[1] != CLASS_MEMORY) return (int)((t->size + 7) / 8);
     }
     cls[0] = CLASS_MEMORY;
     return 0;
@@ -377,13 +394,20 @@ typedef struct {
     int gpr_used;
     int sse_used;
     size_t stack_size;
+    size_t stack_align; // What the first stack argument must be aligned to: 16 or more
 } ArgSummary;
+
+// The alignment of `t` as an argument. That of the struct itself: a typedef or variable
+// that raises it does not change how the struct is passed.
+static size_t arg_align(const HirType *t) {
+    return is_struct(t) && t->struct_def->align > 8 ? t->struct_def->align : 8;
+}
 
 // Assigns every argument its registers or stack space. A struct goes in registers whole
 // or not at all; later arguments can still take registers that one did not fit in.
 static ArgSummary classify_args(int argc, const MirOperand *args, HirType *const *types,
                                 bool hidden_pointer, ArgLoc *locs) {
-    ArgSummary sum = { .gpr_used = hidden_pointer ? 1 : 0 };
+    ArgSummary sum = { .gpr_used = hidden_pointer ? 1 : 0, .stack_align = 16 };
     for (int i = 0; i < argc; i++) {
         const HirType *t = types ? types[i] : args[i].type;
         ArgLoc *loc = &locs[i];
@@ -397,7 +421,9 @@ static ArgSummary classify_args(int argc, const MirOperand *args, HirType *const
         if (loc->cls[0] == CLASS_MEMORY || loc->cls[0] == CLASS_X87 ||
             sum.gpr_used + gpr > MAX_GPR_ARG_REGS || sum.sse_used + sse > MAX_SSE_ARG_REGS) {
             loc->on_stack = true;
-            if (is_struct(t) && t->align > 8) sum.stack_size = align_up_16(sum.stack_size);
+            size_t align = arg_align(t);
+            if (align > sum.stack_align) sum.stack_align = align;
+            sum.stack_size = align_up(sum.stack_size, align);
             loc->stack_off = sum.stack_size;
             sum.stack_size += is_struct(t) ? (t->size + 7) & ~(size_t)7 : 8;
             continue;
@@ -451,13 +477,14 @@ static void emit_call(CodegenCtx *cg, MirPlace lhs, const HirType *lhs_ty, MirRv
 
     // Reserve one area below the frame: the stack arguments, at %rsp when the call is
     // made, then the words for registers, which are loaded last because evaluating an
-    // argument clobbers some of them. Its size keeps %rsp 16-byte aligned.
+    // argument clobbers some of them. Its size keeps %rsp aligned: the frame is aligned
+    // for every call in the function.
     size_t area = sum.stack_size;
     for (int i = 0; i < argc; i++) {
         locs[i].staging_off = area;
         if (!locs[i].on_stack) area += 8 * (size_t)locs[i].words;
     }
-    area = align_up_16(area);
+    area = align_up(area, sum.stack_align);
     if (area > 0) fprintf(cg->out, "    subq $%zu, %%rsp\n", area);
 
     for (int i = 0; i < argc; i++) {
@@ -534,7 +561,12 @@ static void emit_stmt(CodegenCtx *cg, MirStmt stmt) {
             emit_load_operand(cg, rhs.va_ap);  // %rax = address of the va_list
             fprintf(cg->out, "    movl $%d, (%%rax)\n", cg->va_gp_offset);
             fprintf(cg->out, "    movl $%d, 4(%%rax)\n", cg->va_fp_offset);
-            fprintf(cg->out, "    leaq %d(%%rbp), %%rdx\n", cg->va_overflow_off);
+            if (cg->entry_off) {
+                fprintf(cg->out, "    movq %d(%%rbp), %%rdx\n", cg->entry_off);
+                fprintf(cg->out, "    addq $%d, %%rdx\n", cg->va_overflow_off);
+            } else {
+                fprintf(cg->out, "    leaq %d(%%rbp), %%rdx\n", 16 + cg->va_overflow_off);
+            }
             fprintf(cg->out, "    movq %%rdx, 8(%%rax)\n");
             fprintf(cg->out, "    leaq %d(%%rbp), %%rdx\n", cg->va_save_off);
             fprintf(cg->out, "    movq %%rdx, 16(%%rax)\n");
@@ -851,6 +883,27 @@ static void emit_terminator(CodegenCtx *cg, MirTerminator term) {
     }
 }
 
+// The largest alignment, 16 or more, of anything `body` keeps in its frame or passes on
+// the stack
+static size_t frame_alignment(const MirBody *body) {
+    size_t align = 16;
+    for (uint32_t i = 0; i < body->local_count; i++) {
+        const HirType *ty = body->locals[i].type;
+        if (ty && ty->align > align) align = ty->align;
+    }
+    for (uint32_t b = 0; b < body->block_count; b++) {
+        for (int s = 0; s < body->blocks[b].stmt_count; s++) {
+            const MirStmt *stmt = &body->blocks[b].stmts[s];
+            if (stmt->kind != MIR_STMT_ASSIGN || stmt->assign.rhs.kind != MIR_RV_CALL) continue;
+            for (int a = 0; a < stmt->assign.rhs.call.arg_count; a++) {
+                size_t n = arg_align(stmt->assign.rhs.call.args[a].type);
+                if (n > align) align = n;
+            }
+        }
+    }
+    return align;
+}
+
 static void emit_function(CodegenCtx *cg, const MirBody *body) {
     // Skip forward declarations with empty bodies (e.g., `void *malloc(int size);`)
     if (body->block_count == 0 ||
@@ -864,13 +917,19 @@ static void emit_function(CodegenCtx *cg, const MirBody *body) {
 
     // Assign stack offsets from %rbp for every local and parameter
     int current_offset = 0;
+    size_t frame_align = frame_alignment(body);
+    cg->entry_off = 0;
+    if (frame_align > 16) {
+        current_offset = 8;
+        cg->entry_off = -8;
+    }
     bool has_struct = is_struct(body->return_type);
     for (uint32_t i = 0; i < body->local_count; i++) {
         const HirType *ty = body->locals[i].type;
         // Whole 8-byte words, so a register holding a struct's last bytes can be stored
         size_t sz = ty && ty->size > 0 ? (ty->size + 7) & ~(size_t)7 : 8;
         current_offset += (int)sz;
-        if (ty && ty->align > 8) current_offset = (int)align_up_16((size_t)current_offset);
+        if (ty && ty->align > 8) current_offset = frame_offset(current_offset, ty->align);
         cg->local_offsets[i] = -current_offset;
         has_struct = has_struct || is_struct(ty);
     }
@@ -887,20 +946,34 @@ static void emit_function(CodegenCtx *cg, const MirBody *body) {
         current_offset += VA_SAVE_AREA;
         cg->va_save_off = -current_offset;
     }
-    cg->frame_size = (int)align_up_16((size_t)current_offset);
+    cg->frame_size = frame_offset(current_offset, frame_align);
 
     const char *sym = body->link_name;
     if (!body->is_static) fprintf(cg->out, "    .globl %s\n", sym);
     fprintf(cg->out, "    .type %s, @function\n", sym);
     fprintf(cg->out, "%s:\n", sym);
+    // The stack arguments start at `args_base`(`args_reg`)
+    const char *args_reg = "%rbp";
+    size_t args_base = 16;
+    if (cg->entry_off) {
+        // The ABI only promises 16-byte alignment. Align the stack further, then build a
+        // usual frame there with a copy of the return address, so that debuggers can
+        // follow it. %r10, which the ABI leaves free here, keeps the entry position.
+        args_reg = "%r10";
+        args_base = 0;
+        fprintf(cg->out, "    leaq 8(%%rsp), %%r10\n");
+        fprintf(cg->out, "    andq $-%zu, %%rsp\n", frame_align);
+        fprintf(cg->out, "    pushq -8(%%r10)\n");
+    }
     fprintf(cg->out, "    pushq %%rbp\n");
     fprintf(cg->out, "    movq %%rsp, %%rbp\n");
     if (cg->frame_size > 0) {
         fprintf(cg->out, "    subq $%d, %%rsp\n", cg->frame_size);
     }
+    if (cg->entry_off) fprintf(cg->out, "    movq %%r10, %d(%%rbp)\n", cg->entry_off);
 
     // Spill incoming parameters into their stack slots: GPR and SSE registers first,
-    // then stack-passed ones from the caller's frame at 16(%rbp), 24(%rbp), ...
+    // then stack-passed ones from the caller's frame
     int pc = body->param_count;
     HirType **ptypes = calloc(pc > 0 ? (size_t)pc : 1, sizeof(HirType *));
     ArgLoc *plocs = calloc(pc > 0 ? (size_t)pc : 1, sizeof(ArgLoc));
@@ -912,7 +985,7 @@ static void emit_function(CodegenCtx *cg, const MirBody *body) {
         // Save every argument register so va_arg can walk the unnamed ones
         cg->va_gp_offset = 8 * sum.gpr_used;
         cg->va_fp_offset = VA_GP_AREA + 16 * sum.sse_used;
-        cg->va_overflow_off = 16 + (int)sum.stack_size;
+        cg->va_overflow_off = (int)sum.stack_size;
         for (int r = 0; r < 6; r++) {
             fprintf(cg->out, "    movq %s, %d(%%rbp)\n", ARG_REGS_64[r], cg->va_save_off + 8 * r);
         }
@@ -930,7 +1003,7 @@ static void emit_function(CodegenCtx *cg, const MirBody *body) {
         snprintf(dst, sizeof(dst), "%d(%%rbp)", off);
         if (is_struct(pty)) {
             if (plocs[p].on_stack) {
-                fprintf(cg->out, "    leaq %zu(%%rbp), %%rsi\n", 16 + plocs[p].stack_off);
+                fprintf(cg->out, "    leaq %zu(%s), %%rsi\n", args_base + plocs[p].stack_off, args_reg);
                 fprintf(cg->out, "    leaq %d(%%rbp), %%rcx\n", off);
                 emit_copy_bytes(cg, pty->size);
                 continue;
@@ -943,7 +1016,7 @@ static void emit_function(CodegenCtx *cg, const MirBody *body) {
                 }
             }
         } else if (plocs[p].on_stack) {
-            fprintf(cg->out, "    movq %zu(%%rbp), %%rax\n", 16 + plocs[p].stack_off);
+            fprintf(cg->out, "    movq %zu(%s), %%rax\n", args_base + plocs[p].stack_off, args_reg);
             emit_store_rax(cg->out, pty, dst);
         } else if (plocs[p].cls[0] == CLASS_INTEGER) {
             // Only the low bytes of the register are defined, and only those are stored
@@ -968,7 +1041,9 @@ static void emit_function(CodegenCtx *cg, const MirBody *body) {
     }
 
     fprintf(cg->out, ".L_%s_epilogue:\n", body->name);
+    if (cg->entry_off) fprintf(cg->out, "    movq %d(%%rbp), %%r10\n", cg->entry_off);
     fprintf(cg->out, "    leave\n");
+    if (cg->entry_off) fprintf(cg->out, "    leaq -8(%%r10), %%rsp\n");
     fprintf(cg->out, "    ret\n");
     fprintf(cg->out, "    .size %s, .-%s\n\n", sym, sym);
 

@@ -64,6 +64,7 @@ typedef struct {
     InternedStr path;   // As shown in diagnostics and `__FILE__`
     InternedStr dir;    // Searched first by `#include "..."`, with a trailing '/' (or "")
     int search_index;   // Search directory it was found in, or -1 (for `#include_next`)
+    bool is_system;     // From a system directory, or included next to such a file
     Span call_site;     // The `#include` that opened it (file NULL for the main file)
     int cond_base;      // Conditional depth when it was opened
 } PPFile;
@@ -92,6 +93,7 @@ typedef struct {
     int cond_cap;
 
     ArenaVec include_dirs;      // InternedStr: `-I` dirs, then the built-in and system dirs
+    int first_system_dir;       // Where the built-in and system ones start in `include_dirs`
     ArenaVec once_files;        // InternedStr paths seen with `#pragma once`
     ArenaVec command_line;      // char: `#define`/`#undef` lines from -D and -U
     bool started;

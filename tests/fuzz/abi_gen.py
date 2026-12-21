@@ -20,15 +20,32 @@ FLOATS = ["float", "double"]
 VARIADIC = ["int", "long", "unsigned long", "double"]
 
 
+def attributes(rng, chance, packed=0.5):
+    """`packed` and `aligned` in some spelling, or nothing"""
+    if rng.random() >= chance:
+        return ""
+    words = []
+    if rng.random() < packed:
+        words.append(rng.choice(["packed", "__packed__"]))
+    if not words or rng.random() < 0.3:
+        words.append(rng.choice(["aligned", "aligned(1)", "aligned(2)", "__aligned__(4)", "aligned(8)",
+                                 "aligned(sizeof(double) * 2)", "aligned(32)", "aligned(64)"]))
+    rng.shuffle(words)
+    if rng.random() < 0.3:
+        return "".join(f" __attribute__(({word}))" for word in words)
+    return f" __attribute__(({', '.join(words)}))"
+
+
 class Anonymous:
     """An unnamed struct or union member: its members are reached without a name"""
     def __init__(self, rng, prefix):
         self.is_union = rng.random() < 0.5
         self.members = [(rng.choice(INTS + FLOATS * 3), f"{prefix}_{k}") for k in range(rng.randint(1, 3))]
+        self.attrs = attributes(rng, 0.15)
 
     def declaration(self):
         body = " ".join(f"{ty} {name};" for ty, name in self.members)
-        return f"{'union' if self.is_union else 'struct'} {{ {body} }}"
+        return f"{'union' if self.is_union else 'struct'} {{ {body} }}{self.attrs}"
 
     def names(self):
         return [name for _, name in (self.members[-1:] if self.is_union else self.members)]
@@ -65,12 +82,37 @@ class Aggregate:
                 self.members.append((f"{ty} {name}[{n}]", (ty, n), name))
             else:
                 self.members.append((f"{ty} {name}", ty, name))
+        # Half the types have no attributes at all, to keep testing the plain layouts
+        some = rng.random() < 0.5
+        self.members = [(decl + (attributes(rng, 0.2) if some else ""), kind, name)
+                        for decl, kind, name in self.members]
+        self.before = attributes(rng, 0.1 if some else 0)
+        self.after = attributes(rng, 0.35 if some else 0, 0.8)
+        # An alias with its own alignment, which must not change how the struct is passed
+        self.alias = f"A{index}"
+        self.alias_attrs = attributes(rng, 0.3 if some else 0, 0)
         self.flexible = self.name.startswith("struct") and rng.random() < 0.08
 
     def definition(self):
         body = "".join(f"    {decl};\n" for decl, _, _ in self.members)
         body += "    int tail[];\n" if self.flexible else ""
-        return f"{self.name} {{\n{body}}};\n"
+        kind, tag = self.name.split()
+        return (f"{kind}{self.before} {tag} {{\n{body}}}{self.after};\n"
+                f"typedef {self.name} {self.alias}{self.alias_attrs};\n"
+                f"struct P{tag} {{ char c; {self.name} t; }};\n"
+                f"struct Q{tag} {{ char c; {self.alias} t; }};\n")
+
+    def layout(self):
+        """Expressions that show where everything is"""
+        tag = self.name.split()[1]
+        yield f"sizeof({self.name})"
+        yield f"__builtin_offsetof(struct P{tag}, t)"
+        yield f"__builtin_offsetof(struct Q{tag}, t)"
+        for _, kind, name in self.members:
+            if isinstance(kind, Anonymous):
+                yield from (f"__builtin_offsetof({self.name}, {inner})" for _, inner in kind.members)
+            elif kind != "bits":
+                yield f"__builtin_offsetof({self.name}, {name})"
 
     def leaves(self, prefix):
         # One member of a union: writing another would overwrite it
@@ -97,12 +139,15 @@ def main():
 
     header = "#include <stdarg.h>\n\n" + "\n".join(t.definition() for t in types) + "\n"
     header += "void note_long(long v);\nvoid note_double(double v);\n"
+    header += "void check_aligned(const void *p, long align);\n"
     for t in types:
         header += f"void fill{tag[t.name]}({t.name} *s, int seed);\nvoid note{tag[t.name]}(const {t.name} *s);\n"
 
     support = "#include <stdio.h>\n" + header
     support += 'void note_long(long v) { printf("%ld\\n", v); }\n'
     support += 'void note_double(double v) { printf("%.17g\\n", v); }\n'
+    support += ('void check_aligned(const void *p, long align) {\n'
+                '    if ((unsigned long)p % align) printf("misaligned for %ld\\n", align);\n}\n')
     for t in types:
         i = tag[t.name]
         support += f"void fill{i}({t.name} *s, int seed) {{\n    (void)s; (void)seed;\n"
@@ -114,6 +159,8 @@ def main():
         support += '    printf("%.17g\\n", h);\n}\n'
 
     protos, callee, caller = "", "", "int main(void) {\n"
+    for t in types:
+        caller += "".join(f"    note_long({e});\n" for e in t.layout())
     for f in range(20):
         params = []
         for _ in range(rng.choice([0, 1, 2, 3, 4, 6, 9, 12])):
@@ -137,6 +184,7 @@ def main():
             callee += f"    va_list ap;\n    va_start(ap, a{len(params) - 1});\n"
         for i, t in enumerate(params):
             if isinstance(t, Aggregate):
+                callee += f"    check_aligned(&a{i}, __builtin_offsetof(struct P{t.name.split()[1]}, t));\n"
                 callee += f"    note{tag[t.name]}(&a{i});\n"
             else:
                 callee += f"    note_{'double' if t in FLOATS else 'long'}(a{i});\n"
@@ -157,7 +205,10 @@ def main():
         args = []
         for i, t in enumerate(params):
             if isinstance(t, Aggregate):
-                caller += f"        {t.name} a{i};\n        fill{tag[t.name]}(&a{i}, {f * 20 + i});\n"
+                aligned = rng.choice([0, 0, 0, 16, 32, 128])
+                attr = f" __attribute__((aligned({aligned})))" if aligned else ""
+                caller += f"        {rng.choice([t.name, t.alias])} a{i}{attr};\n"
+                caller += f"        check_aligned(&a{i}, {aligned or 1});\n        fill{tag[t.name]}(&a{i}, {f * 20 + i});\n"
                 args.append(f"a{i}")
             else:
                 args.append(f"({t}){rng.randint(0, 100)}{'.5' if t in FLOATS else ''}")

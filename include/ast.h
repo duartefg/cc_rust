@@ -32,6 +32,16 @@ struct AstExpr;
 struct AstField;
 struct HirType;
 
+// `packed` or `aligned` from an `__attribute__`: the attributes that change a layout.
+// Lists run from the last one written to the first.
+typedef struct AstAttr {
+    bool is_packed;            // Else `aligned`
+    struct AstExpr *align;     // `aligned(N)`; NULL for plain `aligned`, which means 16
+    long long cached_align;    // Set by the type checker on first use; 0 before, -1 if invalid
+    Span span;
+    struct AstAttr *next;
+} AstAttr;
+
 typedef struct {
     InternedStr name;
     struct AstExpr *value;     // NULL: one more than the previous enumerator
@@ -46,6 +56,7 @@ typedef struct AstEnum {
     AstEnumerator *items;
     int count;
     bool is_defined;           // `{ ... }` was seen, not just `enum T`
+    bool is_packed;            // `packed`: the smallest type that holds the values
     struct HirType *resolved;  // Set by the type checker at the definition; NULL before
 } AstEnum;
 
@@ -229,6 +240,7 @@ typedef struct AstStmt {
             AstType *type;
             InternedStr name;
             AstExpr *init;
+            AstAttr *attrs;
         } var_decl;
 
         struct {
@@ -280,6 +292,7 @@ typedef struct AstField {
     InternedStr name;      // NULL for an unnamed parameter or bit-field
     Span span;
     AstExpr *bit_width;    // Members only: the width of a bit-field, else NULL
+    AstAttr *attrs;        // Members only
 } AstField;
 
 typedef enum {
@@ -313,15 +326,20 @@ typedef struct AstDecl {
             int field_count;
             bool is_union;
             bool is_anonymous; // `struct { ... }`: `name` is made up
+            AstAttr *attrs;
         } struct_decl;
 
         AstEnum *enum_def;
 
-        AstType *typedef_target;
+        struct {
+            AstType *target;
+            AstAttr *attrs;
+        } type_def;
 
         struct {
             AstType *type;
             AstExpr *init;     // Constant initializer, or NULL (zero-initialized)
+            AstAttr *attrs;
         } var;
     };
 } AstDecl;

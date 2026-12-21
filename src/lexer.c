@@ -208,6 +208,14 @@ static TokenType identifier_type(Lexer *lexer) {
             }
             break;
         case 'w': return check_keyword(lexer, 1, 4, "hile", TOKEN_WHILE);
+        case '_':
+            // GNU spellings that work even in a strict C89 mode; the kernel's headers use them
+            if (check_keyword(lexer, 0, 10, "__signed__", TOKEN_SIGNED) == TOKEN_SIGNED ||
+                check_keyword(lexer, 0, 8, "__signed", TOKEN_SIGNED) == TOKEN_SIGNED) {
+                return TOKEN_SIGNED;
+            }
+            if (check_keyword(lexer, 0, 9, "__const__", TOKEN_CONST) == TOKEN_CONST) return TOKEN_CONST;
+            return check_keyword(lexer, 0, 7, "__const", TOKEN_CONST);
     }
     return TOKEN_IDENTIFIER;
 }

@@ -196,35 +196,102 @@ static bool is_attribute_start(Token tok) {
     return token_is(tok, "__attribute__") || token_is(tok, "__attribute");
 }
 
-// Skips `__attribute__((...))`. Attributes only give hints to gcc (`nonnull`, `format`,
-// `nothrow`, ...), except those that change a type's layout, which are refused rather
-// than silently ignored.
-static bool skip_attribute(Parser *p) {
-    if (!is_attribute_start(p->current)) return false;
-    advance(p);
-    if (!consume(p, TOKEN_LPAREN, "expected `((` after `__attribute__`", "expected `(`")) return true;
-    static const char *const layout[] = {
-        "packed", "__packed__", "aligned", "__aligned__", "vector_size", "__vector_size__",
-        "mode", "__mode__"
+// The attributes that change how a type is laid out or passed, other than `packed` and
+// `aligned`. They are refused, not silently ignored.
+static const char *unsupported_attribute(Token name) {
+    static const char *const names[] = {
+        "vector_size", "mode", "transparent_union", "ms_struct", "scalar_storage_order", "ms_abi"
     };
-    int depth = 1;
-    while (depth > 0 && !check(p, TOKEN_EOF)) {
-        if (check(p, TOKEN_LPAREN)) depth++;
-        if (check(p, TOKEN_RPAREN)) depth--;
-        for (size_t i = 0; i < sizeof(layout) / sizeof(layout[0]); i++) {
-            if (!token_is(p->current, layout[i])) continue;
-            char msg[96];
-            snprintf(msg, sizeof(msg), "`__attribute__((%.*s))` is not supported",
-                     p->current.length, p->current.start);
-            parser_error_at(p, p->current, msg, "it changes the layout of a type");
-        }
-        advance(p);
+    for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+        char alternate[40];
+        snprintf(alternate, sizeof(alternate), "__%s__", names[i]);
+        if (token_is(name, names[i]) || token_is(name, alternate)) return names[i];
     }
-    return true;
+    return NULL;
 }
 
-static void skip_attributes(Parser *p) {
-    while (skip_attribute(p)) {}
+static AstExpr *parse_constant_operand(Parser *p);
+
+// One attribute inside `__attribute__((...))`. `packed` and `aligned` are added to
+// `attrs`; the others only give hints to gcc (`nonnull`, `format`, `nothrow`, ...).
+static void parse_attribute(Parser *p, AstAttr **attrs) {
+    Token name = p->current;
+    advance(p);
+    bool is_packed = token_is(name, "packed") || token_is(name, "__packed__");
+    if (is_packed || token_is(name, "aligned") || token_is(name, "__aligned__")) {
+        AstAttr *attr = ARENA_NEW(p->arena, AstAttr);
+        attr->is_packed = is_packed;
+        attr->span = name.span;
+        attr->next = *attrs;
+        *attrs = attr;
+        if (!is_packed && match(p, TOKEN_LPAREN)) {
+            attr->align = parse_constant_operand(p);
+            consume(p, TOKEN_RPAREN, "expected `)` after the alignment", "expected `)`");
+        }
+        return;
+    }
+    const char *unsupported = unsupported_attribute(name);
+    if (unsupported) {
+        char msg[96];
+        snprintf(msg, sizeof(msg), "`__attribute__((%s))` is not supported", unsupported);
+        parser_error_at(p, name, msg, "it changes how a type is laid out or passed");
+    }
+    if (!match(p, TOKEN_LPAREN)) return;
+    for (int depth = 1; depth > 0 && !check(p, TOKEN_EOF); advance(p)) {
+        if (check(p, TOKEN_LPAREN)) depth++;
+        if (check(p, TOKEN_RPAREN)) depth--;
+    }
+}
+
+// Parses any `__attribute__((...))`s here
+static void parse_attributes(Parser *p, AstAttr **attrs) {
+    while (is_attribute_start(p->current)) {
+        advance(p);
+        if (!consume(p, TOKEN_LPAREN, "expected `((` after `__attribute__`", "expected `(`") ||
+            !consume(p, TOKEN_LPAREN, "expected `((` after `__attribute__`", "expected `(`")) {
+            return;
+        }
+        while (!check(p, TOKEN_RPAREN) && !check(p, TOKEN_EOF)) {   // Any may be empty: `((, a,))`
+            if (match(p, TOKEN_COMMA)) continue;
+            parse_attribute(p, attrs);
+            if (!check(p, TOKEN_COMMA) && !check(p, TOKEN_RPAREN)) break;
+        }
+        if (!consume(p, TOKEN_RPAREN, "expected `))` after an attribute", "expected `)`") ||
+            !consume(p, TOKEN_RPAREN, "expected `))` after an attribute", "expected `)`")) {
+            return;
+        }
+    }
+}
+
+// Warns about attributes that mean nothing where they are, which gcc ignores as well.
+// `packed_only`: `aligned` does work there.
+static void warn_ignored_attributes(Parser *p, const AstAttr *attrs, bool packed_only, const char *label) {
+    for (; attrs; attrs = attrs->next) {
+        if (packed_only && !attrs->is_packed) continue;
+        diag_emit(p->diag, DIAG_WARNING, attrs->span,
+                  attrs->is_packed ? "`packed` has no effect here" : "`aligned` has no effect here", label);
+    }
+}
+
+#define PACKED_PLACEMENT "to pack a struct, write it right after the struct's `}`"
+
+// For places where `aligned` would change something, but is not supported
+static void refuse_aligned(Parser *p, const AstAttr *attrs, const char *where) {
+    warn_ignored_attributes(p, attrs, true, PACKED_PLACEMENT);
+    for (; attrs; attrs = attrs->next) {
+        if (attrs->is_packed) continue;
+        char msg[96];
+        snprintf(msg, sizeof(msg), "`aligned` is not supported on %s", where);
+        diag_emit(p->diag, DIAG_ERROR, attrs->span, msg, "remove it");
+        p->had_error = true;
+    }
+}
+
+// Parses attributes where neither `packed` nor `aligned` can be honored
+static void skip_attributes(Parser *p, const char *where) {
+    AstAttr *attrs = NULL;
+    parse_attributes(p, &attrs);
+    refuse_aligned(p, attrs, where);
 }
 
 // `__asm__("name")` after a declarator: the symbol to use instead of the C name. glibc
@@ -344,6 +411,8 @@ typedef struct {
     AstStorage storage;
     bool is_typedef;
     Token storage_tok;  // The storage class or `typedef`, for diagnostics
+    AstAttr *attrs;     // They apply to every name declared
+    bool only_attributes;   // `__attribute__((fallthrough));` declares nothing
 } DeclSpecs;
 
 typedef enum {
@@ -359,7 +428,6 @@ typedef struct {
 
 static AstType *parse_declarator(Parser *p, AstType *base, DeclName *out, DeclaratorMode mode);
 static void parse_decl_specs(Parser *p, DeclSpecs *specs);
-static AstExpr *parse_constant_operand(Parser *p);
 
 // Anonymous structs get a made-up tag that no source tag can equal
 static bool is_anonymous_tag(InternedStr tag) {
@@ -373,7 +441,8 @@ static void parse_struct_or_union(Parser *p, AstType *type) {
     const char *kw = is_union ? "union" : "struct";
     Span span = p->current.span;
     advance(p);
-    skip_attributes(p);
+    AstAttr *attrs = NULL;
+    parse_attributes(p, &attrs);
 
     InternedStr tag = NULL;
     if (match(p, TOKEN_IDENTIFIER)) {
@@ -390,6 +459,7 @@ static void parse_struct_or_union(Parser *p, AstType *type) {
             parser_error_at(p, p->current, msg, "expected identifier or `{`");
             type->kind = TYPE_INT;
         }
+        warn_ignored_attributes(p, attrs, false, "it belongs on the definition of the type");
         type->struct_name = tag;
         return;
     }
@@ -415,7 +485,9 @@ static void parse_struct_or_union(Parser *p, AstType *type) {
         if (match(p, TOKEN_SEMICOLON)) {
             // `struct { union { ... }; };`: a C11 anonymous member
             if (fs.type->kind == TYPE_STRUCT && is_anonymous_tag(fs.type->struct_name)) {
-                ARENA_VEC_PUSH(p->arena, fields, AstField) = (AstField){ .type = fs.type, .span = start.span };
+                ARENA_VEC_PUSH(p->arena, fields, AstField) = (AstField){
+                    .type = fs.type, .span = start.span, .attrs = fs.attrs
+                };
             } else {
                 parser_error_at(p, p->previous, "expected a member name", "expected identifier");
             }
@@ -430,15 +502,18 @@ static void parse_struct_or_union(Parser *p, AstType *type) {
             }
             AstExpr *width = NULL;
             if (match(p, TOKEN_COLON)) width = parse_constant_operand(p);
-            skip_attributes(p);
-            ARENA_VEC_PUSH(p->arena, fields, AstField) = (AstField){ ftype, name.name, name.span, width };
+            AstAttr *field_attrs = fs.attrs;
+            parse_attributes(p, &field_attrs);
+            ARENA_VEC_PUSH(p->arena, fields, AstField) = (AstField){
+                ftype, name.name, name.span, width, field_attrs
+            };
         } while (match(p, TOKEN_COMMA));
         consume(p, TOKEN_SEMICOLON, "expected `;` after struct field", "expected `;`");
         ensure_progress(p, before);
     }
     consume(p, TOKEN_RBRACE, is_union ? "expected `}` after union members" : "expected `}` after struct fields",
             "expected `}`");
-    skip_attributes(p);
+    parse_attributes(p, &attrs);
 
     AstDecl *decl = ARENA_NEW(p->arena, AstDecl);
     decl->kind = DECL_STRUCT;
@@ -448,6 +523,7 @@ static void parse_struct_or_union(Parser *p, AstType *type) {
     decl->struct_decl.field_count = (int)fields.len;
     decl->struct_decl.is_union = is_union;
     decl->struct_decl.is_anonymous = anonymous;
+    decl->struct_decl.attrs = attrs;
     ARENA_VEC_PUSH(p->arena, p->pending, AstDecl *) = decl;
 }
 
@@ -465,7 +541,8 @@ static AstEnum *find_enum_tag(Parser *p, InternedStr tag, size_t from) {
 static void parse_enum(Parser *p, AstType *type) {
     Span span = p->current.span;
     advance(p);
-    skip_attributes(p);
+    AstAttr *attrs = NULL;
+    parse_attributes(p, &attrs);
     InternedStr tag = NULL;
     if (match(p, TOKEN_IDENTIFIER)) {
         tag = intern_slice(p->interner, p->previous.start, (size_t)p->previous.length);
@@ -503,7 +580,10 @@ static void parse_enum(Parser *p, AstType *type) {
     }
     type->kind = TYPE_ENUM;
     type->enum_def = def;
-    if (!is_definition) return;
+    if (!is_definition) {
+        warn_ignored_attributes(p, attrs, false, "it belongs on the definition of the type");
+        return;
+    }
 
     def->is_defined = true;
     def->span = span;
@@ -516,7 +596,7 @@ static void parse_enum(Parser *p, AstType *type) {
         AstEnumerator item = { .span = p->current.span };
         item.name = intern_slice(p->interner, p->current.start, (size_t)p->current.length);
         advance(p);
-        skip_attributes(p);
+        skip_attributes(p, "an enumerator");
         if (match(p, TOKEN_EQUAL)) item.value = parse_constant_operand(p);
         ARENA_VEC_PUSH(p->arena, items, AstEnumerator) = item;
         if (!match(p, TOKEN_COMMA)) break;   // A comma may follow the last one
@@ -525,7 +605,15 @@ static void parse_enum(Parser *p, AstType *type) {
         parser_error_at(p, p->current, "an enum needs at least one enumerator", "nothing declared here");
     }
     consume(p, TOKEN_RBRACE, "expected `,` or `}` after an enumerator", "expected `}`");
-    skip_attributes(p);
+    parse_attributes(p, &attrs);
+    for (AstAttr *attr = attrs; attr; attr = attr->next) {
+        if (attr->is_packed) {
+            def->is_packed = true;
+            continue;
+        }
+        diag_emit(p->diag, DIAG_ERROR, attr->span, "`aligned` is not supported on an enum", "remove it");
+        p->had_error = true;
+    }
     def->items = items.data;
     def->count = (int)items.len;
 
@@ -542,12 +630,16 @@ static void parse_decl_specs(Parser *p, DeclSpecs *specs) {
     *specs = (DeclSpecs){ .type = type, .storage = STORAGE_NONE };
     TypeSpecWords w = { .first = p->current };
     int words = 0;
-    bool is_const = false;
+    bool is_const = false, has_attributes = false;
 
     for (;;) {
         if (match(p, TOKEN_CONST)) { is_const = true; continue; }
         if (is_ignored_word(p->current)) { advance(p); continue; }
-        if (skip_attribute(p)) continue;
+        if (is_attribute_start(p->current)) {
+            parse_attributes(p, &specs->attrs);
+            has_attributes = true;
+            continue;
+        }
 
         TokenType t = p->current.type;
         if (t == TOKEN_TYPEDEF || t == TOKEN_EXTERN || t == TOKEN_STATIC ||
@@ -607,7 +699,10 @@ static void parse_decl_specs(Parser *p, DeclSpecs *specs) {
         break;
     }
 
-    if (words == 0) {
+    if (words == 0 && has_attributes && check(p, TOKEN_SEMICOLON)) {
+        specs->only_attributes = true;
+        type->kind = TYPE_INT;
+    } else if (words == 0) {
         parser_error_at(p, p->current, "expected type specifier", "expected a type here");
         type->kind = TYPE_INT;
     } else if (w.n_other > 1 || (w.n_other && words > 1)) {
@@ -639,10 +734,11 @@ static void parse_param_list(Parser *p, ArenaVec *params, bool *out_variadic) {
         }
         DeclName name = { .span = start };
         AstType *ptype = parse_declarator(p, ps.type, &name, DECLARATOR_EITHER);
-        skip_attributes(p);
+        parse_attributes(p, &ps.attrs);
+        refuse_aligned(p, ps.attrs, "a parameter");
         // `f(void)`: no parameters
         if (params->len == 0 && ptype->kind == TYPE_VOID && !name.name && check(p, TOKEN_RPAREN)) break;
-        ARENA_VEC_PUSH(p->arena, *params, AstField) = (AstField){ ptype, name.name, name.span, NULL };
+        ARENA_VEC_PUSH(p->arena, *params, AstField) = (AstField){ .type = ptype, .name = name.name, .span = name.span };
     } while (match(p, TOKEN_COMMA));
 }
 
@@ -712,7 +808,8 @@ static AstType *parse_declarator(Parser *p, AstType *base, DeclName *out, Declar
         for (;;) {
             if (match(p, TOKEN_CONST)) ptr->is_const = true;
             else if (is_ignored_word(p->current)) advance(p);
-            else if (!skip_attribute(p)) break;
+            else if (is_attribute_start(p->current)) skip_attributes(p, "a pointer; write it after the name");
+            else break;
         }
         type = ptr;
     }
@@ -721,7 +818,7 @@ static AstType *parse_declarator(Parser *p, AstType *base, DeclName *out, Declar
     AstType *inner = NULL;   // The parenthesized declarator, built on `hole`
     if (check(p, TOKEN_LPAREN) && paren_starts_declarator(p, mode)) {
         advance(p);
-        skip_attributes(p);
+        skip_attributes(p, "a nested declarator; write it at the end");
         hole = ARENA_NEW(p->arena, AstType);
         inner = parse_declarator(p, hole, out, mode);
         consume(p, TOKEN_RPAREN, "expected `)` to close the declarator", "expected `)`");
@@ -761,6 +858,7 @@ static AstType *parse_type(Parser *p) {
     if (specs.storage != STORAGE_NONE || specs.is_typedef) {
         parser_error_at(p, specs.storage_tok, "a type name cannot have a storage class", "not allowed here");
     }
+    refuse_aligned(p, specs.attrs, "a type name; use a typedef");
     return parse_declarator(p, specs.type, NULL, DECLARATOR_ABSTRACT);
 }
 
@@ -1394,16 +1492,21 @@ static AstStmt *parse_local_declaration(Parser *p) {
     }
 
     ArenaVec decls = {0};
-    if (!check(p, TOKEN_SEMICOLON)) {   // `struct P { ... };` declares only the struct
+    if (check(p, TOKEN_SEMICOLON)) {   // `struct P { ... };` declares only the struct
+        warn_ignored_attributes(p, specs.attrs, false, PACKED_PLACEMENT);
+    } else {
         do {
             DeclName name = { .span = p->current.span };
             AstType *type = parse_declarator(p, specs.type, &name, DECLARATOR_NAMED);
-            skip_attributes(p);
+            AstAttr *attrs = specs.attrs;
+            parse_attributes(p, &attrs);
+            warn_ignored_attributes(p, attrs, true, PACKED_PLACEMENT);
             AstStmt *stmt = ARENA_NEW(p->arena, AstStmt);
             stmt->kind = STMT_VAR_DECL;
             stmt->span = decls.len == 0 ? start_span : name.span;
             stmt->var_decl.type = type;
             stmt->var_decl.name = name.name;
+            stmt->var_decl.attrs = attrs;
             stmt->var_decl.init = match(p, TOKEN_EQUAL) ? parse_expression(p) : NULL;
             if (name.name) ARENA_VEC_PUSH(p->arena, decls, AstStmt *) = stmt;
         } while (match(p, TOKEN_COMMA));
@@ -1636,26 +1739,37 @@ static void parse_external_declaration(Parser *p, ArenaVec *out) {
     DeclSpecs specs;
     parse_decl_specs(p, &specs);
     flush_pending(p, out);
-    if (match(p, TOKEN_SEMICOLON)) return;   // `struct T { ... };` or `struct T;`
+    if (match(p, TOKEN_SEMICOLON)) {   // `struct T { ... };` or `struct T;`
+        warn_ignored_attributes(p, specs.attrs, false, PACKED_PLACEMENT);
+        return;
+    }
 
     for (bool first = true;; first = false) {
         DeclName name = { .span = p->current.span };
         AstType *type = parse_declarator(p, specs.type, &name, DECLARATOR_NAMED);
         InternedStr asm_name = parse_asm_label(p);
-        skip_attributes(p);
+        AstAttr *attrs = specs.attrs;
+        parse_attributes(p, &attrs);
         flush_pending(p, out);   // Structs defined in parameter lists
         if (!name.name) return;  // Reported by parse_declarator
 
         if (specs.is_typedef) {
             ARENA_VEC_PUSH(p->arena, p->typedefs, InternedStr) = name.name;
             AstDecl *decl = new_decl(p, DECL_TYPEDEF, &name);
-            decl->typedef_target = type;
+            decl->type_def.target = type;
+            // One alignment counts for a type. As in gcc, one before the name wins over
+            // one after it.
+            const AstAttr *before = specs.attrs;
+            while (before && before->is_packed) before = before->next;
+            decl->type_def.attrs = before ? specs.attrs : attrs;
+            warn_ignored_attributes(p, attrs, true, PACKED_PLACEMENT);
             ARENA_VEC_PUSH(p->arena, *out, AstDecl *) = decl;
         } else if (type->kind == TYPE_FUNCTION) {
             AstDecl *decl = new_decl(p, DECL_FUNCTION, &name);
             decl->storage = specs.storage;
             decl->asm_name = asm_name;
             decl->func.type = type;
+            refuse_aligned(p, attrs, "a function");
             ARENA_VEC_PUSH(p->arena, *out, AstDecl *) = decl;
             if (first && match(p, TOKEN_LBRACE)) {
                 decl->func.body = parse_block(p);
@@ -1670,6 +1784,8 @@ static void parse_external_declaration(Parser *p, ArenaVec *out) {
             AstDecl *decl = new_decl(p, DECL_VAR, &name);
             decl->storage = specs.storage;
             decl->var.type = type;
+            decl->var.attrs = attrs;
+            warn_ignored_attributes(p, attrs, true, PACKED_PLACEMENT);
             if (asm_name) {
                 parser_error_at(p, p->previous, "`__asm__` labels are only supported on functions",
                                 "remove the label");
@@ -1983,7 +2099,7 @@ void ast_print(const AstTranslationUnit *tu) {
         const AstDecl *d = tu->decls[i];
         if (d->kind == DECL_TYPEDEF) {
             printf("Typedef `%s` = ", d->name);
-            print_type(d->typedef_target);
+            print_type(d->type_def.target);
             printf(";\n\n");
         } else if (d->kind == DECL_STRUCT || d->kind == DECL_ENUM) {
             print_tag_decl(d, 0);

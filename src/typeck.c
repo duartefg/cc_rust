@@ -35,6 +35,8 @@ typedef struct {
     InternedStr alias;
     HirType *target;        // Resolved when declared (checks it, and fixed built-ins)
     const AstType *ast;     // Re-resolved on each use, so struct sizes are final
+    AstAttr *attrs;
+    bool was_incomplete;    // Names a struct that was defined later, or not at all
     Span span;
 } TypedefEntry;
 
@@ -82,6 +84,8 @@ static bool eval_const(const HirExpr *e, ConstVal *out, const char **why);
 static HirExpr *check_expr(TypeChecker *tc, const AstExpr *expr);
 static bool eval_int_constant(TypeChecker *tc, const AstExpr *e, const char *what, long long *out);
 static void define_tag(TypeChecker *tc, const AstDecl *d);
+
+#define MAX_ALIGNMENT (1LL << 28)   // gcc's limit
 
 static size_t align_up_sz(size_t val, size_t align) {
     if (align == 0) return val;
@@ -493,6 +497,73 @@ static HirType *adjust_param_type(TypeChecker *tc, HirType *t) {
     return t;
 }
 
+// The alignment that `aligned` attribute `attr` asks for, or 0 after an error
+static size_t attr_value(TypeChecker *tc, AstAttr *attr) {
+    if (!attr->align) return 16;   // The largest alignment of any x86-64 type
+    if (!attr->cached_align) {
+        long long n = 0;
+        attr->cached_align = -1;
+        if (eval_int_constant(tc, attr->align, "alignment", &n)) {
+            if (n <= 0 || (n & (n - 1)) != 0) {
+                diag_emit(tc->diag, DIAG_ERROR, attr->align->span, "an alignment must be a positive power of 2",
+                          "invalid alignment");
+            } else if (n > MAX_ALIGNMENT) {
+                diag_emit(tc->diag, DIAG_ERROR, attr->align->span, "alignment is too large",
+                          "the limit is 268435456 bytes");
+            } else {
+                attr->cached_align = n;
+            }
+        }
+    }
+    return attr->cached_align > 0 ? (size_t)attr->cached_align : 0;
+}
+
+// The largest alignment in `attrs`, for a variable or member; 0 if there is none
+static size_t largest_alignment(TypeChecker *tc, AstAttr *attrs) {
+    size_t largest = 0;
+    for (; attrs; attrs = attrs->next) {
+        size_t n = attrs->is_packed ? 0 : attr_value(tc, attrs);
+        if (n > largest) largest = n;
+    }
+    return largest;
+}
+
+// The last alignment in `attrs`, which is the one that counts for a type; 0 if none
+static size_t last_alignment(TypeChecker *tc, AstAttr *attrs) {
+    while (attrs && attrs->is_packed) attrs = attrs->next;
+    return attrs ? attr_value(tc, attrs) : 0;
+}
+
+static bool is_packed(const AstAttr *attrs) {
+    while (attrs && !attrs->is_packed) attrs = attrs->next;
+    return attrs != NULL;
+}
+
+// `t` with alignment `align`. Values keep the same type; only where they are placed changes.
+static HirType *with_alignment(TypeChecker *tc, HirType *t, size_t align) {
+    if (align == 0 || align == t->align || t->kind == HIR_TY_ERROR) return t;
+    HirType *copy = ARENA_NEW(tc->arena, HirType);
+    *copy = *t;
+    copy->align = align;
+    return copy;
+}
+
+// The type of a variable declared with `attrs`, which can only raise its alignment
+static HirType *variable_type(TypeChecker *tc, HirType *t, AstAttr *attrs) {
+    size_t align = largest_alignment(tc, attrs);
+    return align > t->align ? with_alignment(tc, t, align) : t;
+}
+
+// The type that `typedef ast ... attrs` names. Unlike elsewhere, `aligned` can lower the
+// alignment, except that of a struct not defined before the typedef, as in gcc.
+static HirType *resolve_typedef(TypeChecker *tc, const AstType *ast, AstAttr *attrs,
+                                bool was_incomplete, Span span) {
+    HirType *t = resolve_ast_type(tc, ast, span);
+    size_t align = last_alignment(tc, attrs);
+    if (was_incomplete && align < t->align) return t;
+    return with_alignment(tc, t, align);
+}
+
 // Typedefs are declared before struct layouts are computed, so a type resolved at the
 // `typedef` would keep a struct's size as 0. Resolving again on each use sees the
 // final layout. A typedef can only name earlier typedefs, so this cannot loop.
@@ -501,7 +572,8 @@ static HirType *find_typedef(TypeChecker *tc, InternedStr alias) {
     for (size_t i = 0; i < tc->typedefs.len; i++) {
         if (typedefs[i].alias != alias) continue;
         if (typedefs[i].ast && typedefs[i].target->kind != HIR_TY_ERROR) {
-            return resolve_ast_type(tc, typedefs[i].ast, typedefs[i].span);
+            return resolve_typedef(tc, typedefs[i].ast, typedefs[i].attrs,
+                                   typedefs[i].was_incomplete, typedefs[i].span);
         }
         return typedefs[i].target;
     }
@@ -511,6 +583,18 @@ static HirType *find_typedef(TypeChecker *tc, InternedStr alias) {
 // ============================================================================
 // 3. AST TYPE -> CANONICAL HIR TYPE RESOLUTION
 // ============================================================================
+
+// Array elements are `sizeof(T)` apart, so each is aligned only if that is a multiple of
+// the alignment of `T`; an `aligned` typedef can break this
+static bool check_element_alignment(TypeChecker *tc, const HirType *elem, Span span) {
+    if (elem->size % elem->align == 0) return true;
+    char tbuf[128], msg[256];
+    format_type_name(elem, tbuf, sizeof(tbuf));
+    snprintf(msg, sizeof(msg), "array elements of type `%s` would be misaligned: its size is %zu and its alignment %zu",
+             tbuf, elem->size, elem->align);
+    diag_emit(tc->diag, DIAG_ERROR, span, msg, "the size must be a multiple of the alignment");
+    return false;
+}
 
 static HirType *resolve_ast_type(TypeChecker *tc, const AstType *ast_ty, Span span) {
     if (!ast_ty) return tc->ty_error;
@@ -538,6 +622,7 @@ static HirType *resolve_ast_type(TypeChecker *tc, const AstType *ast_ty, Span sp
                 report_incomplete(tc, elem, span, "array elements need a complete type");
                 return tc->ty_error;
             }
+            if (!check_element_alignment(tc, elem, span)) return tc->ty_error;
             long long length = array_length(tc, ast_ty, span);
             if (length <= 0) return tc->ty_error;
             return make_array_type(tc->arena, elem, (int)length);
@@ -1596,7 +1681,8 @@ static HirStmt *check_stmt(TypeChecker *tc, const AstStmt *stmt) {
         }
 
         case STMT_VAR_DECL: {
-            HirType *var_ty = resolve_ast_type(tc, stmt->var_decl.type, stmt->span);
+            HirType *var_ty = variable_type(tc, resolve_ast_type(tc, stmt->var_decl.type, stmt->span),
+                                            stmt->var_decl.attrs);
             if (var_ty->kind == HIR_TY_VOID) {
                 diag_emit(tc->diag, DIAG_ERROR, stmt->span,
                           "variable declared with incomplete type `void`", "cannot have type `void`");
@@ -2165,13 +2251,29 @@ static HirType *flexible_array(TypeChecker *tc, const AstDecl *d, int f, bool ha
         report_incomplete(tc, elem, af->span, "array elements need a complete type");
         return tc->ty_error;
     }
+    if (!check_element_alignment(tc, elem, af->span)) return tc->ty_error;
     return make_array_type(tc->arena, elem, 0);
+}
+
+// GNU `T name[0]`: like a flexible array member, but allowed anywhere in a struct
+static bool is_zero_length_array(TypeChecker *tc, AstType *t) {
+    if (t->kind != TYPE_ARRAY || !t->array.length || t->array.cached_length) return false;
+    long long n;
+    if (!eval_int_constant(tc, t->array.length, "array size", &n)) {
+        t->array.cached_length = -1;   // Reported
+        return false;
+    }
+    return n == 0;
 }
 
 // Lays out struct or union `sdef` from its definition `d`, as gcc does on x86-64: each
 // member at the next multiple of its alignment, and each bit-field in the next bits
 // that do not cross a boundary of its type's size. Unnamed bit-fields are padding:
 // they leave no field behind and do not raise the alignment.
+//
+// `packed`, on the struct or on one member, drops the member's alignment to 1, and lets a
+// bit-field cross any boundary. `aligned` on a member then raises it, and on the struct
+// raises that of the whole. A struct inside a packed one keeps its own layout.
 static void layout_struct(TypeChecker *tc, const AstDecl *d, HirStructDef *sdef) {
     int fcount = d->struct_decl.field_count;
     sdef->fields = ARENA_ARRAY(tc->arena, HirField, (size_t)(fcount > 0 ? fcount : 1));
@@ -2179,12 +2281,18 @@ static void layout_struct(TypeChecker *tc, const AstDecl *d, HirStructDef *sdef)
     size_t bits = 0;       // Structs: the next free bit
     size_t largest = 0;    // Unions: the largest member
     size_t max_align = 1;
+    bool all_packed = is_packed(d->struct_decl.attrs);
 
     for (int f = 0; f < fcount; f++) {
         const AstField *af = &d->struct_decl.fields[f];
         HirType *fty;
         if (af->type->kind == TYPE_ARRAY && !af->type->array.length) {
             fty = flexible_array(tc, d, f, n > 0);
+        } else if (is_zero_length_array(tc, af->type)) {
+            fty = resolve_ast_type(tc, af->type->array.elem, af->span);
+            if (fty->kind != HIR_TY_ERROR && fty->kind != HIR_TY_VOID && !is_incomplete(fty)) {
+                fty = make_array_type(tc->arena, fty, 0);
+            }
         } else {
             fty = resolve_ast_type(tc, af->type, af->span);
         }
@@ -2200,6 +2308,11 @@ static void layout_struct(TypeChecker *tc, const AstDecl *d, HirStructDef *sdef)
         sdef->field_count = n;   // Those before this one
         check_duplicate_members(tc, sdef, af->name, af->name ? NULL : fty, af->span);
 
+        bool packed = all_packed || is_packed(af->attrs);
+        size_t asked = largest_alignment(tc, af->attrs);
+        size_t falign = packed ? 1 : fty->align;
+        if (asked > falign) falign = asked;
+
         HirField hf = { .name = af->name, .type = fty, .span = af->span };
         if (af->bit_width) {
             int w = bit_field_width(tc, af, fty);
@@ -2208,7 +2321,12 @@ static void layout_struct(TypeChecker *tc, const AstDecl *d, HirStructDef *sdef)
             if (sdef->is_union) {
                 if ((size_t)(w + 7) / 8 > largest) largest = (size_t)(w + 7) / 8;
             } else {
-                if (w == 0 || bits / unit != (bits + (size_t)w - 1) / unit) bits = align_up_sz(bits, unit);
+                // An `aligned` typedef moves the boundaries, but not how many bytes may be spanned
+                size_t boundary = fty->align * 8;
+                if (asked) bits = align_up_sz(bits, asked * 8);
+                if (w == 0 || (!packed && (bits % boundary + (size_t)w + boundary - 1) / boundary > unit / boundary)) {
+                    bits = align_up_sz(bits, boundary);
+                }
                 hf.offset = bits / unit * fty->size;
                 hf.bit_offset = (int)(bits % unit);
                 bits += (size_t)w;
@@ -2218,13 +2336,15 @@ static void layout_struct(TypeChecker *tc, const AstDecl *d, HirStructDef *sdef)
         } else if (sdef->is_union) {
             if (fty->size > largest) largest = fty->size;
         } else {
-            hf.offset = align_up_sz((bits + 7) / 8, fty->align);
+            hf.offset = align_up_sz((bits + 7) / 8, falign);
             bits = (hf.offset + fty->size) * 8;
         }
-        if (fty->align > max_align) max_align = fty->align;
+        if (falign > max_align) max_align = falign;
         sdef->fields[n++] = hf;
     }
 
+    size_t asked = last_alignment(tc, d->struct_decl.attrs);
+    if (asked > max_align) max_align = asked;
     sdef->field_count = n;
     sdef->align = max_align;
     sdef->size = align_up_sz(sdef->is_union ? largest : (bits + 7) / 8, max_align);
@@ -2317,7 +2437,7 @@ static void report_conflicting_types(TypeChecker *tc, InternedStr name, const Hi
 static void check_global(TypeChecker *tc, const AstDecl *d) {
     // `extern int x = 1;` is a definition
     bool is_extern = d->storage == STORAGE_EXTERN && !d->var.init;
-    HirType *ty = resolve_ast_type(tc, d->var.type, d->span);
+    HirType *ty = variable_type(tc, resolve_ast_type(tc, d->var.type, d->span), d->var.attrs);
     if (ty->kind == HIR_TY_FUNC) {
         diag_emit(tc->diag, DIAG_ERROR, d->span,
                   "declaring a function with a typedef of a function type is not supported yet",
@@ -2350,6 +2470,9 @@ static void check_global(TypeChecker *tc, const AstDecl *d) {
             return;
         }
         if (!g) return;   // Its first declaration was invalid
+        // Either declaration can raise the alignment
+        if (ty->align > g->type->align) g->type = with_alignment(tc, g->type, ty->align);
+        else ty = with_alignment(tc, ty, g->type->align);
         if (d->storage == STORAGE_STATIC) g->is_static = true;
         if (is_extern) return;
         // The definition of an earlier `extern` declaration
@@ -2487,13 +2610,15 @@ static void define_struct(TypeChecker *tc, const AstDecl *d) {
 
 // Declares the enumerators of `d` in the current scope and picks its integer type, as
 // gcc does: `unsigned int`, or `int` when a value is negative, or the 64-bit type of
-// that signedness when one does not fit. Enumerators are `int`, unless a value of the
+// that signedness when one does not fit. A `packed` enum takes the smallest type that
+// holds its values instead. Enumerators are `int`, unless a value of the
 // enum does not fit in one; then they all have the enum's type.
 static void define_enum(TypeChecker *tc, const AstDecl *d) {
     AstEnum *e = d->enum_def;
     long long value = -1;
     bool is_huge = false;       // `value` holds the bits of a number above LLONG_MAX
     bool any_huge = false, any_negative = false, all_int = true, all_uint = true;
+    long long lowest = 0, highest = 0;
     for (int i = 0; i < e->count; i++) {
         const AstEnumerator *item = &e->items[i];
         if (item->value) {
@@ -2514,6 +2639,8 @@ static void define_enum(TypeChecker *tc, const AstDecl *d) {
         any_negative = any_negative || (value < 0 && !is_huge);
         all_int = all_int && fits_int;
         all_uint = all_uint && fits_uint;
+        if (!is_huge && value < lowest) lowest = value;
+        if (!is_huge && value > highest) highest = value;
 
         if (lookup_in_current_scope(tc, item->name)) {
             char msg[160];
@@ -2535,6 +2662,13 @@ static void define_enum(TypeChecker *tc, const AstDecl *d) {
     }
     e->resolved = any_negative ? (all_int ? tc->ty_int : tc->ty_long)
                                : (all_uint ? tc->ty_uint : tc->ty_ulong);
+    static const HirTypeKind narrow[] = { HIR_TY_CHAR, HIR_TY_SHORT };
+    for (int i = 0; e->is_packed && !any_huge && i < 2; i++) {
+        long long top = any_negative ? (i ? INT16_MAX : INT8_MAX) : (i ? UINT16_MAX : UINT8_MAX);
+        if (highest > top || lowest < (i ? INT16_MIN : INT8_MIN)) continue;
+        e->resolved = int_type_of(tc, narrow[i], !any_negative);
+        break;
+    }
     for (int i = 0; !all_int && i < e->count; i++) {
         Symbol *sym = lookup_in_current_scope(tc, e->items[i].name);
         if (sym && sym->kind == SYM_ENUMERATOR) sym->type = e->resolved;
@@ -2611,7 +2745,7 @@ HirModule *typeck_lower_ast(const AstTranslationUnit *tu, Arena *hir_arena,
         if (d->kind == DECL_STRUCT || d->kind == DECL_ENUM) {
             define_tag(&tc, d);
         } else if (d->kind == DECL_TYPEDEF) {
-            HirType *target = resolve_ast_type(&tc, d->typedef_target, d->span);
+            HirType *target = resolve_typedef(&tc, d->type_def.target, d->type_def.attrs, false, d->span);
             // C11 allows repeating a typedef with the same type, which headers do
             HirType *earlier = find_typedef(&tc, d->name);
             if (earlier) {
@@ -2623,7 +2757,7 @@ HirModule *typeck_lower_ast(const AstTranslationUnit *tu, Arena *hir_arena,
                 continue;
             }
             ARENA_VEC_PUSH(hir_arena, tc.typedefs, TypedefEntry) = (TypedefEntry){
-                d->name, target, d->typedef_target, d->span
+                d->name, target, d->type_def.target, d->type_def.attrs, is_incomplete(target), d->span
             };
         }
     }
