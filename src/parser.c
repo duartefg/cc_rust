@@ -196,6 +196,15 @@ static bool is_ignored_word(Token tok) {
     return false;
 }
 
+static bool is_typeof(Token tok) {
+    return token_is(tok, "__typeof__") || token_is(tok, "__typeof") || token_is(tok, "typeof");
+}
+
+// `__extension__` in front of an expression, which may be in parentheses: `(__extension__ ({ ... }))`
+static void skip_extension(Parser *p) {
+    while (token_is(p->current, "__extension__")) advance(p);
+}
+
 static bool is_attribute_start(Token tok) {
     return token_is(tok, "__attribute__") || token_is(tok, "__attribute");
 }
@@ -343,7 +352,7 @@ static bool is_type_start(const Parser *p) {
         case TOKEN_ENUM:
             return true;
         case TOKEN_IDENTIFIER:
-            return is_typedef_name(p, p->current) || is_ignored_word(p->current) ||
+            return is_typedef_name(p, p->current) || is_ignored_word(p->current) || is_typeof(p->current) ||
                    is_attribute_start(p->current);
         default:
             return false;
@@ -377,6 +386,7 @@ static bool type_from_words(Parser *p, const TypeSpecWords *w, AstType *type) {
     int sign = w->n_signed + w->n_unsigned;
     int ints = w->n_short + w->n_long + w->n_int + w->n_char;
     type->is_unsigned = w->n_unsigned > 0;
+    type->is_twin = w->n_long > 1 || (w->n_char && w->n_signed);
 
     const char *bad = NULL;
     if (w->n_signed > 1 || w->n_unsigned > 1 || w->n_int > 1 || w->n_char > 1 ||
@@ -435,6 +445,7 @@ typedef struct {
 
 static AstType *parse_declarator(Parser *p, AstType *base, DeclName *out, DeclaratorMode mode);
 static void parse_decl_specs(Parser *p, DeclSpecs *specs);
+static void parse_typeof(Parser *p, AstType *type);
 
 // Anonymous structs get a made-up tag that no source tag can equal
 static bool is_anonymous_tag(InternedStr tag) {
@@ -694,6 +705,13 @@ static void parse_decl_specs(Parser *p, DeclSpecs *specs) {
         if (t == TOKEN_ENUM) {
             if (words == 0) w.first = p->current;
             parse_enum(p, type);
+            w.n_other++;
+            words++;
+            continue;
+        }
+        if (words == 0 && is_typeof(p->current)) {
+            w.first = p->current;
+            parse_typeof(p, type);
             w.n_other++;
             words++;
             continue;
@@ -960,8 +978,20 @@ static Precedence get_infix_precedence(TokenType type) {
 
 static AstExpr *parse_expression_prec(Parser *p, Precedence min_prec);
 static AstExpr *parse_initializer(Parser *p);
+static AstStmt *parse_block(Parser *p);
 static AstExpr *parse_operators(Parser *p, AstExpr *lhs, Precedence min_prec);
 static AstExpr *finish_expr(Parser *p, AstExpr *e);
+
+// The type operand of `e`. Later passes go into the expressions in it (array lengths,
+// `typeof`), so they count for the height of `e`.
+static AstType *parse_type_of(Parser *p, AstExpr *e) {
+    int outer = p->tallest;
+    p->tallest = 0;
+    AstType *type = parse_type(p);
+    if (p->tallest > e->type_depth) e->type_depth = p->tallest;
+    if (outer > p->tallest) p->tallest = outer;
+    return type;
+}
 
 // A full expression, which the comma operator may join from several
 static AstExpr *parse_expression(Parser *p) {
@@ -1042,6 +1072,7 @@ static long long parse_int_literal(Parser *p, Token tok, int *flags) {
     }
     if (is_unsigned) *flags |= INT_LIT_UNSIGNED;
     if (longs > 0) *flags |= INT_LIT_LONG;
+    if (longs > 1) *flags |= INT_LIT_LONG_LONG;
     return (long long)v;
 }
 
@@ -1135,7 +1166,44 @@ static void unescape_string(Parser *p, Token tok, ArenaVec *buf) {
     }
 }
 
+// `_Generic(expr, int: a, char *: b, default: c)`
+static AstExpr *parse_generic(Parser *p) {
+    AstExpr *expr = ARENA_NEW(p->arena, AstExpr);
+    expr->kind = EXPR_GENERIC;
+    expr->span = p->current.span;
+    advance(p);
+    consume(p, TOKEN_LPAREN, "expected `(` after `_Generic`", "expected `(`");
+    expr->generic.operand = parse_assignment(p);
+    ArenaVec cases = {0};
+    while (match(p, TOKEN_COMMA)) {
+        AstGenericCase one = { .span = p->current.span };
+        if (!match(p, TOKEN_DEFAULT)) one.type = parse_type_of(p, expr);
+        consume(p, TOKEN_COLON, "expected `:` after the type in `_Generic`", "expected `:`");
+        one.value = parse_assignment(p);
+        ARENA_VEC_PUSH(p->arena, cases, AstGenericCase) = one;
+    }
+    if (cases.len == 0) {
+        parser_error_at(p, p->current, "`_Generic` needs at least one `type: value`", "expected `,` and a type");
+    }
+    consume(p, TOKEN_RPAREN, "expected `)` after `_Generic`", "expected `)`");
+    expr->generic.cases = cases.data;
+    expr->generic.count = (int)cases.len;
+    return expr;
+}
+
+// `typeof(int *)` or `typeof(x + 1)`
+static void parse_typeof(Parser *p, AstType *type) {
+    type->kind = TYPE_TYPEOF;
+    advance(p);
+    consume(p, TOKEN_LPAREN, "expected `(` after `typeof`", "expected `(`");
+    skip_extension(p);
+    if (is_type_start(p)) type->type_of.type = parse_type(p);
+    else type->type_of.expr = parse_expression(p);
+    consume(p, TOKEN_RPAREN, "expected `)` after the operand of `typeof`", "expected `)`");
+}
+
 static AstExpr *parse_prefix(Parser *p) {
+    skip_extension(p);
     Token tok = p->current;
 
     if (match(p, TOKEN_NUMBER)) {
@@ -1185,7 +1253,7 @@ static AstExpr *parse_prefix(Parser *p) {
         AstExpr *expr = ARENA_NEW(p->arena, AstExpr);
         expr->kind = EXPR_OFFSETOF;
         expr->span = tok.span;
-        expr->offset_of.type = parse_type(p);
+        expr->offset_of.type = parse_type_of(p, expr);
         consume(p, TOKEN_COMMA, "expected `,` after the type in `offsetof`", "expected `,`");
         ArenaVec steps = {0};
         for (bool first = true;; first = false) {
@@ -1221,10 +1289,12 @@ static AstExpr *parse_prefix(Parser *p) {
         expr->span = tok.span;
         expr->va_arg.ap = parse_expression_prec(p, PREC_ASSIGN + 1);
         consume(p, TOKEN_COMMA, "expected `,` between `va_arg` operands", "expected `,`");
-        expr->va_arg.type = parse_type(p);
+        expr->va_arg.type = parse_type_of(p, expr);
         consume(p, TOKEN_RPAREN, "expected `)` after `va_arg` type", "expected `)`");
         return expr;
     }
+
+    if (token_is(tok, "_Generic")) return parse_generic(p);
 
     if (match(p, TOKEN_IDENTIFIER)) {
         AstExpr *expr = ARENA_NEW(p->arena, AstExpr);
@@ -1235,12 +1305,25 @@ static AstExpr *parse_prefix(Parser *p) {
     }
 
     if (match(p, TOKEN_LPAREN)) {
+        skip_extension(p);
+        if (match(p, TOKEN_LBRACE)) {
+            AstExpr *expr = ARENA_NEW(p->arena, AstExpr);
+            expr->kind = EXPR_STMT;
+            expr->span = tok.span;
+            int outer = p->tallest;
+            p->tallest = 0;
+            expr->stmt = parse_block(p);
+            expr->type_depth = p->tallest;
+            if (outer > p->tallest) p->tallest = outer;
+            consume(p, TOKEN_RPAREN, "expected `)` after the block of a statement expression", "expected `)`");
+            return expr;
+        }
         // `(T)expr`: a type name right after `(` makes it a cast
         if (is_type_start(p)) {
             AstExpr *expr = ARENA_NEW(p->arena, AstExpr);
             expr->kind = EXPR_CAST;
             expr->span = tok.span;
-            AstType *type = parse_type(p);
+            AstType *type = parse_type_of(p, expr);
             consume(p, TOKEN_RPAREN, "expected `)` after the type in a cast", "expected `)` here");
             if (check(p, TOKEN_LBRACE)) {
                 expr->kind = EXPR_COMPOUND;
@@ -1261,10 +1344,12 @@ static AstExpr *parse_prefix(Parser *p) {
         AstExpr *expr = ARENA_NEW(p->arena, AstExpr);
         expr->kind = EXPR_SIZEOF;
         expr->span = tok.span;
-        if (match(p, TOKEN_LPAREN)) {
+        bool is_statement = check(p, TOKEN_LPAREN) && peek(p)->type == TOKEN_LBRACE;   // `sizeof ({ ... })`
+        if (!is_statement && match(p, TOKEN_LPAREN)) {
             AstExpr *operand = NULL;
+            skip_extension(p);
             if (is_type_start(p)) {
-                expr->size_of.type = parse_type(p);
+                expr->size_of.type = parse_type_of(p, expr);
             } else {
                 operand = parse_expression(p);
             }
@@ -1274,6 +1359,7 @@ static AstExpr *parse_prefix(Parser *p) {
                 operand->kind = EXPR_COMPOUND;
                 operand->span = tok.span;
                 operand->compound.type = expr->size_of.type;
+                operand->type_depth = expr->type_depth;
                 operand->compound.init = parse_initializer(p);
                 expr->size_of.type = NULL;
                 finish_expr(p, operand);
@@ -1286,7 +1372,7 @@ static AstExpr *parse_prefix(Parser *p) {
         return expr;
     }
 
-    if (match(p, TOKEN_MINUS) || match(p, TOKEN_BANG) || match(p, TOKEN_TILDE) ||
+    if (match(p, TOKEN_MINUS) || match(p, TOKEN_PLUS) || match(p, TOKEN_BANG) || match(p, TOKEN_TILDE) ||
         match(p, TOKEN_STAR)  || match(p, TOKEN_AMPERSAND)) {
         Token op = p->previous;
         AstExpr *operand = parse_expression_prec(p, PREC_UNARY);
@@ -1430,6 +1516,10 @@ static AstExpr *finish_expr(Parser *p, AstExpr *e) {
         case EXPR_CAST:    h = expr_height(e->cast.operand); break;
         case EXPR_COMPOUND: h = e->compound.init->depth; break;
         case EXPR_SIZEOF:  h = expr_height(e->size_of.operand); break;
+        case EXPR_GENERIC:
+            h = expr_height(e->generic.operand);
+            for (int i = 0; i < e->generic.count; i++) h = max_int(h, expr_height(e->generic.cases[i].value));
+            break;
         case EXPR_CALL:
             h = expr_height(e->call.callee);
             for (int i = 0; i < e->call.arg_count; i++) h = max_int(h, expr_height(e->call.args[i]));
@@ -1437,7 +1527,8 @@ static AstExpr *finish_expr(Parser *p, AstExpr *e) {
         default:
             break;
     }
-    e->depth = h + 1;
+    e->depth = max_int(h, e->type_depth) + 1;
+    p->tallest = max_int(p->tallest, e->depth);
     if (e->depth > PARSER_MAX_NESTING) nesting_error(p, e->span);
     return e;
 }
@@ -1647,6 +1738,7 @@ static AstStmt *parse_statement_node(Parser *p) {
         return stmt;
     }
 
+    skip_extension(p);
     if (is_decl_start(p)) return parse_local_declaration(p);
 
     if (match(p, TOKEN_IF)) {
@@ -1989,6 +2081,7 @@ static void print_indent(int depth) {
 }
 
 static void print_expr(const AstExpr *e);
+static void print_stmt(const AstStmt *s, int depth);
 
 static const char *storage_prefix(AstStorage storage) {
     return storage == STORAGE_EXTERN ? "extern " : storage == STORAGE_STATIC ? "static " : "";
@@ -2003,16 +2096,22 @@ static void print_type(const AstType *t) {
     switch (t->kind) {
         case TYPE_VOID:         printf("void"); break;
         case TYPE_BOOL:         printf("_Bool"); break;
-        case TYPE_CHAR:         printf("%schar", t->is_unsigned ? "unsigned " : ""); break;
+        case TYPE_CHAR:         printf("%schar", t->is_unsigned ? "unsigned " : t->is_twin ? "signed " : ""); break;
         case TYPE_SHORT:        printf("%sshort", t->is_unsigned ? "unsigned " : ""); break;
         case TYPE_INT:          printf("%sint", t->is_unsigned ? "unsigned " : ""); break;
-        case TYPE_LONG:         printf("%slong", t->is_unsigned ? "unsigned " : ""); break;
+        case TYPE_LONG:         printf("%slong%s", t->is_unsigned ? "unsigned " : "", t->is_twin ? " long" : ""); break;
         case TYPE_FLOAT:        printf("float"); break;
         case TYPE_DOUBLE:       printf("double"); break;
         case TYPE_LONG_DOUBLE:  printf("long double"); break;
         case TYPE_STRUCT:       printf("%s %s", t->is_union ? "union" : "struct", t->struct_name); break;
         case TYPE_ENUM:         printf("enum %s", t->enum_def->tag ? t->enum_def->tag : "(anonymous)"); break;
         case TYPE_TYPEDEF_NAME: printf("%s", t->typedef_name); break;
+        case TYPE_TYPEOF:
+            printf("typeof(");
+            if (t->type_of.type) print_type(t->type_of.type);
+            else print_expr(t->type_of.expr);
+            printf(")");
+            break;
         case TYPE_POINTER:      print_type(t->pointee); printf("*"); break;
         case TYPE_ARRAY:
             print_type(t->array.elem);
@@ -2059,6 +2158,7 @@ static void print_expr(const AstExpr *e) {
             printf("(%s", e->unary.op == TOKEN_STAR ? "*" :
                           e->unary.op == TOKEN_AMPERSAND ? "&" :
                           e->unary.op == TOKEN_MINUS ? "-" :
+                          e->unary.op == TOKEN_PLUS ? "+" :
                           e->unary.op == TOKEN_TILDE ? "~" : "!");
             print_expr(e->unary.operand);
             printf(")");
@@ -2138,6 +2238,23 @@ static void print_expr(const AstExpr *e) {
             printf(", ");
             print_designator(e->offset_of.steps, e->offset_of.step_count, false);
             printf(")");
+            break;
+        case EXPR_GENERIC:
+            printf("_Generic(");
+            print_expr(e->generic.operand);
+            for (int i = 0; i < e->generic.count; i++) {
+                printf(", ");
+                if (e->generic.cases[i].type) print_type(e->generic.cases[i].type);
+                else printf("default");
+                printf(": ");
+                print_expr(e->generic.cases[i].value);
+            }
+            printf(")");
+            break;
+        case EXPR_STMT:
+            printf("({\n");
+            for (int i = 0; i < e->stmt->block.stmt_count; i++) print_stmt(e->stmt->block.stmts[i], 2);
+            printf("  })");
             break;
         case EXPR_COMPOUND:
             printf("(");

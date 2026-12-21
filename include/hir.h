@@ -56,6 +56,7 @@ struct HirType {
     HirTypeKind kind;
     bool is_const;
     bool is_unsigned;   // Integer kinds only
+    bool is_twin;       // `signed char` or `long long`: the same as `char` or `long`, except to `_Generic`
     size_t size;
     size_t align;
     union {
@@ -117,7 +118,8 @@ typedef enum {
     HIR_EXPR_VA_ARG,      // va_arg(unary.operand, type): fetch the next variadic argument
     HIR_EXPR_VA_END,      // va_end(unary.operand): no-op on x86_64
     HIR_EXPR_VA_COPY,   // va_copy(binary.lhs, binary.rhs)
-    HIR_EXPR_COMPOUND      // `(T){ ... }`: a local without a name, set when this is evaluated
+    HIR_EXPR_COMPOUND,    // `(T){ ... }`: a local without a name, set when this is evaluated
+    HIR_EXPR_STMT,        // `({ ... })`: runs `block`, and gives `block.value`, if not NULL
 } HirExprKind;
 
 typedef struct HirExpr {
@@ -156,6 +158,11 @@ typedef struct HirExpr {
         } conditional;
 
         struct HirStmt *compound;   // The HIR_STMT_LOCAL_DECL of its variable
+
+        struct {
+            struct HirStmt *body;   // A HIR_STMT_BLOCK
+            struct HirExpr *value;  // The last statement, evaluated in the scope of `body`, or NULL
+        } block;
 
         struct {
             TokenType op;

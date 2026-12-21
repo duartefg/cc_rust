@@ -11,7 +11,11 @@ static int jumps(void) { volatile int n = 1; int t = 0; if (setjmp(env)) return 
 static struct S make(int n) { struct S s = { (char)n, (short)(n * 300), 9, -3, n * 5000000000L, { n, n + 1, n + 2 }, NULL }; return s; }
 typedef volatile int vint;
 static int flags(void) { vint x = 3; int y = x + x; x = 4; return y * x; }
+static int unary_plus(char c, unsigned short s) { return +c * 2 + (int)sizeof(+c) + (int)sizeof(+s) + +3; }
+enum { PLUS = +7 };
+
 int main(void) {
+    printf("%d %d %.1f\n", unary_plus(5, 1), PLUS, +2.5);
     int x = 7, y = -3, zero = 0; unsigned u = 0xfffffff0u; long l = LONG_MIN; unsigned char uc = 250; signed char sc = -100; short sh = -30000;
     printf("%d %u %ld %d %d\n", ~0, ~0u, ~0L, -(-5), !0 + !5);
     printf("%d %d %u %u\n", INT_MIN / 2, -7 % 3, 0u - 1, 4000000000u / 7 * 3 >> 2);

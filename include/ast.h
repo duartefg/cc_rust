@@ -26,7 +26,8 @@ typedef enum {
     TYPE_POINTER,
     TYPE_ARRAY,
     TYPE_FUNCTION,     // `int (int, char *)`: only behind a pointer, or naming a function
-    TYPE_TYPEDEF_NAME
+    TYPE_TYPEDEF_NAME,
+    TYPE_TYPEOF        // `typeof(T)` or `typeof(expr)`
 } AstTypeKind;
 
 struct AstExpr;
@@ -65,11 +66,17 @@ typedef struct AstType {
     AstTypeKind kind;
     bool is_const;
     bool is_unsigned;              // Integer kinds only
+    bool is_twin;                  // `signed char` or `long long`, see HirType
     bool is_union;                 // TYPE_STRUCT: `union T`
     union {
         InternedStr struct_name;   // TYPE_STRUCT: the tag (made up for an anonymous one)
         InternedStr typedef_name;  // TYPE_TYPEDEF_NAME
         AstEnum *enum_def;         // TYPE_ENUM
+        struct {
+            struct AstType *type;     // NULL for `typeof(expr)`
+            struct AstExpr *expr;     // Never evaluated
+            struct HirType *resolved; // Type of `expr`: set by the type checker on first use
+        } type_of;                 // TYPE_TYPEOF
         struct AstType *pointee;   // TYPE_POINTER
         struct {
             struct AstType *elem;
@@ -108,6 +115,8 @@ typedef enum {
     EXPR_SIZEOF,      // sizeof(T) or sizeof expr
     EXPR_OFFSETOF,    // __builtin_offsetof(T, member.designator[3])
     EXPR_COMPOUND,    // (T){ 1, 2 }
+    EXPR_GENERIC,     // _Generic(expr, int: a, default: b)
+    EXPR_STMT,        // ({ int x = f(); x + 1; })
     EXPR_INIT_LIST    // { 1, .x = 2, [3] = 4 }: only as (part of) a variable's initializer
 } AstExprKind;
 
@@ -128,12 +137,21 @@ typedef struct {
 // Suffix and base of an integer literal, which pick its type (C11 6.4.4.1)
 #define INT_LIT_UNSIGNED 1   // `u` / `U` suffix
 #define INT_LIT_LONG     2   // `l`, `L`, `ll` or `LL` suffix
+#define INT_LIT_LONG_LONG 8  // `ll` or `LL`; INT_LIT_LONG is set as well
 #define INT_LIT_NOT_DEC  4   // Hex, octal or binary: may also take an unsigned type
+
+// `int: value` in `_Generic`
+typedef struct {
+    AstType *type;                 // NULL for `default`
+    struct AstExpr *value;
+    Span span;
+} AstGenericCase;
 
 typedef struct AstExpr {
     AstExprKind kind;
     Span span;
     int depth;         // Height of this expression tree (1 for a leaf), bounded by the parser
+    int type_depth;    // Height of the tallest expression inside its type operand
     int int_lit_flags; // EXPR_INT_LIT: INT_LIT_* bits
     size_t str_len;    // EXPR_STRING_LIT: its length, which counts any `\0` inside
     union {
@@ -144,7 +162,7 @@ typedef struct AstExpr {
         InternedStr ident;
 
         struct {
-            TokenType op;      // TOKEN_MINUS, TOKEN_BANG, TOKEN_STAR, TOKEN_AMPERSAND
+            TokenType op;      // TOKEN_MINUS, TOKEN_PLUS, TOKEN_BANG, TOKEN_STAR, TOKEN_AMPERSAND
             struct AstExpr *operand;
         } unary;
 
@@ -203,6 +221,15 @@ typedef struct AstExpr {
             AstType *type;
             struct AstExpr *init;     // An EXPR_INIT_LIST
         } compound;
+
+        struct {
+            struct AstExpr *operand;  // Never evaluated
+            AstGenericCase *cases;
+            int count;
+            struct AstExpr *picked;   // Set by the type checker
+        } generic;
+
+        struct AstStmt *stmt;         // EXPR_STMT: the block
 
         struct {
             struct AstType *type;     // `sizeof(T)`; NULL for `sizeof expr`
@@ -406,6 +433,7 @@ typedef struct {
     bool panic_mode;
     unsigned long tokens_consumed;   // Lets error recovery loops check that they made progress
     int nesting;                     // Current recursion depth of the parser
+    int tallest;                     // Height of the tallest expression so far, see parse_type_of
     bool too_deep;                   // PARSER_MAX_NESTING was exceeded: parsing has stopped
 
     ArenaVec typedefs;   // InternedStr names declared with `typedef`

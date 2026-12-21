@@ -137,6 +137,14 @@ static bool mir_block_terminated(const MirBuilder *b, MirBlockId id) {
 // 2. HIR -> MIR LOWERING (Places, Operands, Statements & Control Flow)
 // ============================================================================
 
+// Ends the scope of the locals declared since there were `count`, last one first
+static void end_scope(MirBuilder *b, int count, Span span) {
+    for (int i = b->active_local_count - 1; i >= count; i--) {
+        mir_push_stmt(b, (MirStmt){ .kind = MIR_STMT_STORAGE_DEAD, .span = span, .dead_local = b->active_locals[i] });
+    }
+    b->active_local_count = count;
+}
+
 static MirOperand lower_expr_to_operand(MirBuilder *b, const HirExpr *expr);
 static void lower_stmt(MirBuilder *b, const HirStmt *stmt);
 static void lower_cond(MirBuilder *b, const HirExpr *cond, MirBlockId then_bb,
@@ -436,6 +444,31 @@ static MirOperand lower_expr_to_operand(MirBuilder *b, const HirExpr *expr) {
             return (MirOperand){
                 .kind = MIR_OP_COPY, .type = expr->type, .place = { .local = expr->compound->local_decl.local_id }
             };
+        case HIR_EXPR_STMT: {
+            int outer = b->active_local_count;
+            const HirStmt *body = expr->block.body;
+            for (int i = 0; i < body->block.stmt_count; i++) lower_stmt(b, body->block.stmts[i]);
+            MirOperand value = { .kind = MIR_OP_CONST_INT, .type = expr->type, .int_val = 0 };
+            if (expr->block.value) value = lower_expr_to_operand(b, expr->block.value);
+            // Copied out before the locals that it is in, or leads to, are gone
+            if (value.kind == MIR_OP_COPY && expr->type->kind != HIR_TY_VOID) {
+                MirPlace from = value.place;
+                if (from.deref || from.field || !b->body->locals[from.local].is_temp) {
+                    value.place = (MirPlace){ .local = mir_new_temp(b, expr->type, expr->span) };
+                    mir_push_stmt(b, (MirStmt){
+                        .kind = MIR_STMT_ASSIGN,
+                        .span = expr->block.value->span,
+                        .assign = { .lhs = value.place,
+                                    .rhs = { .kind = MIR_RV_USE,
+                                             .use = { .kind = MIR_OP_COPY, .type = value.type, .place = from } } }
+                    });
+                    value.type = expr->type;
+                }
+                b->body->locals[value.place.local].name = "({ ... })";   // For messages
+            }
+            end_scope(b, outer, expr->span);
+            return value;
+        }
         case HIR_EXPR_CONDITIONAL: {
             if (expr->conditional.known) {
                 return lower_expr_to_operand(b, expr->conditional.known == 1 ? expr->conditional.then_expr
@@ -804,15 +837,7 @@ static void lower_stmt(MirBuilder *b, const HirStmt *stmt) {
                 lower_stmt(b, stmt->block.stmts[i]);
             }
             if (stmt->block.is_decl_group) break;   // Its locals belong to the enclosing block
-            // Emit StorageDead in reverse declaration order (LIFO) when leaving block
-            for (int i = b->active_local_count - 1; i >= saved_active; i--) {
-                mir_push_stmt(b, (MirStmt){
-                    .kind = MIR_STMT_STORAGE_DEAD,
-                    .span = stmt->span,
-                    .dead_local = b->active_locals[i]
-                });
-            }
-            b->active_local_count = saved_active;
+            end_scope(b, saved_active, stmt->span);
             break;
         }
 
