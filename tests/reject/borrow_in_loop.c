@@ -1,4 +1,4 @@
-// expect-error: cannot use `x` because it is mutably borrowed
+// expect-error: cannot assign to `x` because it is borrowed
 void *malloc(int size);
 void free(void *p);
 

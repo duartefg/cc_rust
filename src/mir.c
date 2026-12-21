@@ -2427,6 +2427,8 @@ typedef struct {
     bool is_plain_data;   // ACC_BORROW_MUT: lent to a function, and there are no pointers in it
     bool frees_nothing;   // ACC_BORROW_MUT: only lent to a function that frees no memory
     bool is_reassigned;   // ACC_WRITE: the memory that a pointer pointed to before it was set
+    bool is_handoff;      // ACC_READ: a copy of the pointer is handed out, see access_pointer_handoff
+    bool ends_with_call;  // ACC_READ, ACC_BORROW_SHARED: only lent to calls that keep nothing of it
     char name[96];
 } Access;
 
@@ -2450,8 +2452,14 @@ enum {
     TEMP_COMPARED = 1,       // Compared with another pointer
     TEMP_READ = 2,           // Passed to a function that only reads through it
     TEMP_LENT = 4,           // Passed to a function that frees nothing
-    TEMP_OTHER = 8
+    TEMP_OTHER = 8,
+    TEMP_KEPT = 16           // Passed to a function that may keep it, or return it
 };
+
+// Only lent to calls, which keep nothing of it: the borrow ends with them
+static bool ends_with_calls(uint8_t use) {
+    return use && !(use & (TEMP_COMPARED | TEMP_OTHER | TEMP_KEPT));
+}
 
 typedef struct {
     const MirBody *body;
@@ -2523,8 +2531,16 @@ static void place_display_name(const BorrowCk *bc, MirPlace p, char *buf, size_t
     if (p.deref) {
         uint32_t key = deref_key(bc, p.local);
         const char *kn = slot_name(bc->body, bc->t, key);
-        if (p.field) snprintf(buf, cap, "%s->%s", kn, p.field->name);
-        else         snprintf(buf, cap, "*%s", kn);
+        const HirType *ptr = bc->body->locals[p.local].type;
+        char path[96];
+        if (p.field && ptr && ptr->kind == HIR_TY_POINTER &&
+            field_path(ptr->pointee, p.field->offset, p.field->type, path, sizeof(path))) {
+            snprintf(buf, cap, "%s->%s", kn, path + 1);   // Without the first `.`
+        } else if (p.field) {
+            snprintf(buf, cap, "%s->%s", kn, p.field->name);
+        } else {
+            snprintf(buf, cap, "*%s", kn);
+        }
     } else if (p.field) {
         uint32_t s = slot_of_place(bc->t, p);
         char path[96];
@@ -2558,6 +2574,18 @@ static bool places_overlap(BorrowPlace a, BorrowPlace b) {
 }
 
 static bool only_reads_arg(const ResultFlows *flows, const MirRvalue *call, int a);
+
+// Whether `call` may keep the pointer in argument `a` after it returns, or return a pointer
+// into what it points to, or into what that leads to: `first(&v)` may return `v.data`
+static bool call_may_keep(const ResultFlows *flows, const MirRvalue *call, int a) {
+    if (call->call.has_varargs && a >= call->call.fixed_arg_count) return true;
+    ArgUse use = arg_use(flows, call, a);
+    if (use.kept || use.numbered) return true;
+    if (!may_hold_pointer(call->call.result_type)) return false;
+    const ResultFlow *flow = find_flow(flows, call);
+    return flow ? use.returned || (a < 64 && (flow->reached >> a & 1)) || flow->is_loaded : true;
+}
+
 static void add_temp_use(BorrowCk *bc, MirOperand op, uint8_t use) {
     if (op.kind == MIR_OP_COPY) bc->temp_use[op.place.local] |= op.place.deref || op.place.field ? TEMP_OTHER : use;
 }
@@ -2580,7 +2608,8 @@ static void find_temp_uses(BorrowCk *bc) {
             } else if (is_plain && rhs->kind == MIR_RV_CALL && !rhs->call.is_indirect) {
                 uint8_t lent = frees_nothing(bc->flows, rhs) ? TEMP_LENT : TEMP_OTHER;
                 for (int a = 0; a < rhs->call.arg_count; a++) {
-                    add_temp_use(bc, rhs->call.args[a], only_reads_arg(bc->flows, rhs, a) ? TEMP_READ : lent);
+                    uint8_t use = only_reads_arg(bc->flows, rhs, a) ? TEMP_READ : lent;
+                    add_temp_use(bc, rhs->call.args[a], call_may_keep(bc->flows, rhs, a) ? use | TEMP_KEPT : use);
                 }
             } else {
                 mir_visit_stmt(st, other_temp_use, bc);
@@ -2593,10 +2622,15 @@ static void find_temp_uses(BorrowCk *bc) {
     }
 }
 
-// How the address that `st` takes is used
-static uint8_t address_use(const BorrowCk *bc, const MirStmt *st) {
+// How the address that `st` takes is used, with TEMP_KEPT
+static uint8_t address_use_all(const BorrowCk *bc, const MirStmt *st) {
     MirPlace lhs = st->assign.lhs;
     return lhs.deref || lhs.field ? TEMP_OTHER : bc->temp_use[lhs.local];
+}
+
+// The same without TEMP_KEPT
+static uint8_t address_use(const BorrowCk *bc, const MirStmt *st) {
+    return address_use_all(bc, st) & ~TEMP_KEPT;
 }
 
 // The loan a statement creates, if any
@@ -3079,6 +3113,7 @@ static void add_access(AccessList *list, BorrowPlace place, AccessKind kind, con
     a->place = place;
     a->kind = kind;
     a->is_unknown_call = a->is_plain_data = a->frees_nothing = a->is_reassigned = false;
+    a->is_handoff = a->ends_with_call = false;
     snprintf(a->name, sizeof(a->name), "%s", name);
 }
 
@@ -3108,6 +3143,7 @@ static void access_pointer_handoff(const BorrowCk *bc, AccessList *list, MirOper
     snprintf(name, sizeof(name), "%s%s", is_borrow ? "*" : "", slot_name(bc->body, bc->t, s));
     AccessKind kind = is_borrow ? ACC_BORROW_MUT : ACC_MOVE;
     add_access(list, (BorrowPlace){ .deref = true, .key = s }, type_is_ptr_to_const(op.type) ? ACC_READ : kind, name);
+    list->items[list->count - 1].is_handoff = true;
 }
 
 static void collect_accesses(const BorrowCk *bc, const MirStmt *st, AccessList *list) {
@@ -3135,6 +3171,7 @@ static void collect_accesses(const BorrowCk *bc, const MirStmt *st, AccessList *
             add_access(list, borrow_place_of(bc, rhs.ref_place),
                        mut ? ACC_BORROW_MUT : ACC_BORROW_SHARED, name);
             list->items[list->count - 1].frees_nothing = !(use & TEMP_OTHER);
+            list->items[list->count - 1].ends_with_call = ends_with_calls(address_use_all(bc, st));
             break;
         }
         case MIR_RV_CAST:
@@ -3145,6 +3182,7 @@ static void collect_accesses(const BorrowCk *bc, const MirStmt *st, AccessList *
                 if (s != NO_SLOT) {
                     snprintf(name, sizeof(name), "*%s", slot_name(bc->body, bc->t, s));
                     add_access(list, (BorrowPlace){ .deref = true, .key = s }, ACC_BORROW_SHARED, name);
+                    list->items[list->count - 1].ends_with_call = ends_with_calls(address_use_all(bc, st));
                 }
             }
             break;
@@ -3186,6 +3224,7 @@ static void collect_accesses(const BorrowCk *bc, const MirStmt *st, AccessList *
                     if (list->count > before) {
                         Access *lent = &list->items[before];
                         if (lent->kind == ACC_BORROW_MUT && only_reads_arg(bc->flows, &rhs, a)) lent->kind = ACC_BORROW_SHARED;
+                        lent->ends_with_call = !call_may_keep(bc->flows, &rhs, a);
                         lent->frees_nothing = frees_nothing(bc->flows, &rhs);
                         list->items[before].is_unknown_call = is_unknown_call(bc->flows, &rhs);
                         list->items[before].is_plain_data = !may_hold_pointer(pointed_to(arg.type));
@@ -3364,6 +3403,10 @@ static bool is_harmless_move(const BorrowCk *bc, const Access *acc, const SlotIn
 static bool is_harmless_access(const BorrowCk *bc, const Access *acc, const SlotInfo *slots, uint32_t l,
                                const uint64_t *holders) {
     bool is_read = acc->kind == ACC_READ || acc->kind == ACC_BORROW_SHARED;
+    // Reading memory that a pointer may change is no danger in C: the reader sees the
+    // value as it is then. A copy of a pointer to it, or a `const` view of it, is safe
+    // too while only a call has it: `n = count(list)` while `item = &list->first` is in use.
+    if ((acc->kind == ACC_READ && !acc->is_handoff) || (is_read && acc->ends_with_call)) return true;
     bool is_lent = acc->kind == ACC_BORROW_MUT && acc->is_plain_data;
     bool may_free = acc->kind == ACC_WRITE && (acc->is_reassigned || owns_in(bc, slots, acc->place));
     if (acc->kind == ACC_BORROW_MUT) {

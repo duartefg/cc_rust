@@ -113,7 +113,7 @@ What `-std=c11` does *not* mean: the language the compiler **accepts** is a C su
   - Per-field ownership: a heap pointer stored in a struct field (`s.buf`, or nested `o.in.buf`) is tracked like a local, so it is auto-freed when the struct goes out of scope, and use-after-free, double-free and use-after-move are caught on the field. Copying a struct (`b = a`), passing it by value, or returning it moves its owned fields; using the source afterwards is an error.
   - Shared & mutable borrows, checked like Rust's non-lexical lifetimes. A pointer to `const T` is a shared borrow; `&x` or `&*p` stored in a plain `T *` is a mutable borrow (a reborrow when taken from `p`); converting an owned `p` to `const T *` (`const int *r = p;`, or passing `p` to a `const int *` parameter) lends it instead of moving it. A borrow lasts until the last use of any pointer derived from it. While it is alive:
     - a shared borrow forbids assigning, mutably borrowing, moving or `free()`ing the borrowed memory, but allows reads and more shared borrows;
-    - a mutable borrow forbids any other access to it, including reads (``cannot use `x` because it is mutably borrowed``);
+    - a mutable borrow forbids writing, moving, `free()`ing or borrowing the memory through anything else (``cannot assign to `x` because it is borrowed``). Reading it is allowed, since in C that can do no harm: the reader sees the value as it is then. So is lending it as `const` to a call that keeps nothing of it, such as liburing's `head = load_head(ring)` while `sq = &ring->sq` is in use. A `const` pointer that outlives the statement is still an error (``cannot borrow `x` as shared because it is also borrowed as mutable``);
     - the owner must outlive it (`` `x` does not live long enough ``, or `` `*p` is freed when `p` goes out of scope, but it is still borrowed ``).
     Borrows are tracked per struct field, so disjoint fields can be borrowed independently, also through a pointer (`&p->a` and `p->b`). For a function in the same file, the compiler works out which arguments the result may come from. A function in another file is assumed to return a borrow from all its pointer arguments, like Rust's lifetime elision, except where the types rule it out: the result of `const char *name(int id, size_t *len)` does not point into `len`. The types also say whether the result may keep the address it got, as `parser = new_parser(&config)` may: a struct with no body, a `void *` result, or a member that may point to the argument's type count, also through members that point to other structs. A `void *` or `char *` member keeps only a `void *` or `char *` argument, so `v = get_value(doc, path, &err)` with an error struct `err` borrows nothing from `err`, while `opts = add_flag(opts, &flag)`, whose result has an `int *` member, keeps `flag` borrowed. A struct is taken to point into another only at its start, as `struct sockaddr` may into a `struct sockaddr_in`. An argument passed as another pointer type to a `void *` parameter is judged by its own type, so `list = prepend(list, &x)` with `int x` is not seen to keep `x`. After `int *e = at(&v, 0);`, `push(&v, 1)` is an error while `e` is still used, since it may move the elements. But if the types say that the result cannot be inside `v` itself, `v` can still be read, assigned to, and go out of scope. Whether a function in another file returns its argument is a guess, and so is whether it frees what it gets. So after `char *text = print(root);`, a call to `clear(root)` is an error only if this function owns `*root` (it called `malloc`), or if `text` surely points into it, like `const char *text = root;`. Otherwise both functions are trusted, as `root` itself is after the call. Converting `const T *` to `T *` is a type error, so a shared borrow cannot be upgraded. Setting a pointer that owns nothing ends no borrow: after `p = &curr->next; curr = *p;`, `p` can still be used. An argument that is evaluated before the call may still read what another one borrows (`f(&c, c.n)`). For functions in the same file, the compiler looks closer. One that only reads through a `T *` parameter borrows it as shared, so `sum(&x, &x)` is fine if `sum` writes to neither. After `Node *n = find(t, key);`, `n` can still be used after a call like `free_slot(t)` if that function cannot free any memory, also through what it calls. An address that is only compared (`if (p != &x)`) borrows nothing. Memory behind a member of the caller's struct is followed as well: after `int *p = v->data; clear(v);`, using `p` is an error if `clear` frees `v->data`, or may move it with `realloc()`, and so is using or freeing `v->data` again before it is set, here or in a function that always does so. This is only reported if the memory is gone on every path to the use. Array elements are not tracked (`a[i]` is pointer arithmetic), so `swap(&a[i], &a[j])` is allowed.
   - Address escape: once `&x` is taken, code the checker cannot see may free the pointers in `x`, so they are no longer auto-freed (this prevents a double free with cleanup functions like `release(&s)`)
@@ -445,26 +445,26 @@ error: cannot return reference to local variable `count` (dangling stack pointer
 error: aborting due to 1 previous error(s)
 ```
 
-### Reading a mutably borrowed variable
+### Writing to a mutably borrowed variable
 
-A plain `T *` taken with `&x` is a mutable borrow: until its last use, `x` itself cannot be read or written.
+A plain `T *` taken with `&x` is a mutable borrow: until its last use, `x` itself cannot be written, moved or borrowed again. Reading `x` is allowed, as in C: the reader sees what `*m` last stored.
 
 ```c
 int main() {
     int x = 1;
     int *m = &x;      // mutable borrow
-    int y = x;        // read while m is still in use
+    x = 5;            // write while m is still in use
     *m = 2;
-    return y;
+    return x;
 }
 ```
 
 ```
-error: cannot use `x` because it is mutably borrowed
-  --> mut_bad.c:4:5
+error: cannot assign to `x` because it is borrowed
+  --> mut_bad.c:4:7
    |
- 4 |     int y = x;        // read while m is still in use
-   |     ^^^ use of borrowed `x`
+ 4 |     x = 5;            // write while m is still in use
+   |       ^ `x` is assigned to here but it was already borrowed
 
 note: `x` is borrowed here
   --> mut_bad.c:3:14
