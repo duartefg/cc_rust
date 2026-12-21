@@ -5,6 +5,7 @@
 
 // System V AMD64 integer/pointer argument registers
 static const char *ARG_REGS_64[6] = { "%rdi", "%rsi", "%rdx", "%rcx", "%r8", "%r9" };
+#define MAX_GPR_ARG_REGS 6
 #define MAX_SSE_ARG_REGS 8  // %xmm0-%xmm7
 
 // Value convention in %rax: an integer is extended to 64 bits by its signedness (so
@@ -154,6 +155,9 @@ typedef struct {
     int string_lit_count;
     int label_count;      // For unique local labels (e.g. va_arg branches)
 
+    int sret_off;         // %rbp offset of the saved hidden pointer to the return value
+    int scratch_off;      // %rbp offset of 16 bytes for moving a struct to or from registers
+
     // Variadic functions only: register save area and va_start initial values
     int va_save_off;      // %rbp offset of the 176-byte register save area
     int va_gp_offset;     // Bytes of the GPR save area used by named params (8 each)
@@ -289,25 +293,207 @@ static void emit_copy_bytes(CodegenCtx *cg, size_t size) {
     }
 }
 
-typedef enum { ARG_GPR, ARG_SSE, ARG_STACK } ArgLocKind;
-typedef struct { ArgLocKind kind; int reg; } ArgLoc;
+// ----------------------------------------------------------------------------
+// System V AMD64 parameter classification (psABI section 3.2.3)
+// ----------------------------------------------------------------------------
 
-// Assigns each argument (by `args[i].type` or `types[i]`) a GPR, an SSE register, or a stack slot
-static void classify_args(int argc, const MirOperand *args, HirType *const *types,
-                          ArgLoc *locs, int *stack_argc, int *sse_used) {
-    int gpr = 0, sse = 0, stack = 0;
+// The class of one 8-byte piece ("eightbyte") of a value
+typedef enum { CLASS_NONE, CLASS_INTEGER, CLASS_SSE, CLASS_X87, CLASS_X87UP, CLASS_MEMORY } AbiClass;
+
+static AbiClass merge_class(AbiClass a, AbiClass b) {
+    if (a == b || b == CLASS_NONE) return a;
+    if (a == CLASS_NONE) return b;
+    if (a == CLASS_MEMORY || b == CLASS_MEMORY) return CLASS_MEMORY;
+    if (a == CLASS_INTEGER || b == CLASS_INTEGER) return CLASS_INTEGER;
+    if (a != CLASS_SSE || b != CLASS_SSE) return CLASS_MEMORY;   // x87 with SSE
+    return CLASS_SSE;
+}
+
+// Merges the classes of the parts of a `t` at byte `off` into the two eightbytes
+static void classify_at(const HirType *t, size_t off, AbiClass cls[2]) {
+    if (t->kind == HIR_TY_STRUCT) {
+        for (int i = 0; i < t->struct_def->field_count; i++) {
+            const HirField *f = &t->struct_def->fields[i];
+            if (f->bit_width) {
+                // Only the eightbytes holding the field's bits, not its whole unit
+                size_t first = (off + f->offset) * 8 + (size_t)f->bit_offset;
+                for (size_t w = first / 64; w <= (first + (size_t)f->bit_width - 1) / 64; w++) {
+                    cls[w] = merge_class(cls[w], CLASS_INTEGER);
+                }
+            } else {
+                classify_at(f->type, off + f->offset, cls);
+            }
+        }
+    } else if (t->kind == HIR_TY_ARRAY) {
+        if (t->array.elem->size == 0) return;
+        for (int i = 0; i < t->array.length; i++) {
+            classify_at(t->array.elem, off + (size_t)i * t->array.elem->size, cls);
+        }
+    } else if (t->kind == HIR_TY_LONG_DOUBLE) {
+        cls[0] = merge_class(cls[0], CLASS_X87);
+        cls[1] = merge_class(cls[1], CLASS_X87UP);
+    } else {
+        cls[off / 8] = merge_class(cls[off / 8], is_fp(t) ? CLASS_SSE : CLASS_INTEGER);
+    }
+}
+
+static bool is_struct(const HirType *t) {
+    return t && t->kind == HIR_TY_STRUCT;
+}
+
+// Classifies a value being passed or returned. Returns its number of eightbytes, or 0 if
+// it goes in memory (cls[0] is CLASS_MEMORY) or is an empty struct (CLASS_NONE).
+static int classify_value(const HirType *t, AbiClass cls[2]) {
+    cls[0] = cls[1] = CLASS_NONE;
+    if (!is_struct(t)) {   // An array is passed as its address
+        cls[0] = is_fp(t) ? CLASS_SSE : CLASS_INTEGER;
+        return 1;
+    }
+    if (t->size == 0) return 0;
+    if (t->size <= 16) {
+        classify_at(t, 0, cls);
+        bool lone_x87up = cls[1] == CLASS_X87UP && cls[0] != CLASS_X87;
+        if (cls[0] != CLASS_MEMORY && cls[1] != CLASS_MEMORY && !lone_x87up) return (int)((t->size + 7) / 8);
+    }
+    cls[0] = CLASS_MEMORY;
+    return 0;
+}
+
+static bool returns_in_memory(const HirType *t) {
+    AbiClass cls[2];
+    return is_struct(t) && classify_value(t, cls) == 0 && cls[0] == CLASS_MEMORY;
+}
+
+typedef struct {
+    bool on_stack;
+    int words;          // In registers: how many eightbytes, 0 for an empty struct
+    AbiClass cls[2];    // Register class of each: CLASS_INTEGER, CLASS_SSE, or CLASS_NONE (padding)
+    int reg[2];         // Index in ARG_REGS_64, or %xmm number
+    size_t stack_off;   // On the stack: byte offset from the first stack argument
+    size_t staging_off; // Calls only: where the register words are gathered
+} ArgLoc;
+
+typedef struct {
+    int gpr_used;
+    int sse_used;
+    size_t stack_size;
+} ArgSummary;
+
+// Assigns every argument its registers or stack space. A struct goes in registers whole
+// or not at all; later arguments can still take registers that one did not fit in.
+static ArgSummary classify_args(int argc, const MirOperand *args, HirType *const *types,
+                                bool hidden_pointer, ArgLoc *locs) {
+    ArgSummary sum = { .gpr_used = hidden_pointer ? 1 : 0 };
     for (int i = 0; i < argc; i++) {
         const HirType *t = types ? types[i] : args[i].type;
-        if (is_fp(t) && sse < MAX_SSE_ARG_REGS) {
-            locs[i] = (ArgLoc){ ARG_SSE, sse++ };
-        } else if (!is_fp(t) && gpr < 6) {
-            locs[i] = (ArgLoc){ ARG_GPR, gpr++ };
-        } else {
-            locs[i] = (ArgLoc){ ARG_STACK, stack++ };
+        ArgLoc *loc = &locs[i];
+        *loc = (ArgLoc){0};
+        loc->words = classify_value(t, loc->cls);
+        int gpr = 0, sse = 0;
+        for (int w = 0; w < loc->words; w++) {
+            if (loc->cls[w] == CLASS_INTEGER) gpr++;
+            if (loc->cls[w] == CLASS_SSE) sse++;
+        }
+        if (loc->cls[0] == CLASS_MEMORY || loc->cls[0] == CLASS_X87 ||
+            sum.gpr_used + gpr > MAX_GPR_ARG_REGS || sum.sse_used + sse > MAX_SSE_ARG_REGS) {
+            loc->on_stack = true;
+            if (is_struct(t) && t->align > 8) sum.stack_size = align_up_16(sum.stack_size);
+            loc->stack_off = sum.stack_size;
+            sum.stack_size += is_struct(t) ? (t->size + 7) & ~(size_t)7 : 8;
+            continue;
+        }
+        for (int w = 0; w < loc->words; w++) {
+            if (loc->cls[w] == CLASS_INTEGER) loc->reg[w] = sum.gpr_used++;
+            if (loc->cls[w] == CLASS_SSE) loc->reg[w] = sum.sse_used++;
         }
     }
-    *stack_argc = stack;
-    *sse_used = sse;
+    return sum;
+}
+
+// Moves a returned struct of up to 16 bytes between the scratch slot and the registers
+// it is returned in: %rax and %rdx for integer words, %xmm0 and %xmm1 for SSE ones, in
+// order, or %st(0) for a `long double`
+static void emit_return_regs(CodegenCtx *cg, const HirType *ty, bool load) {
+    static const char *int_regs[2] = { "%rax", "%rdx" };
+    static const char *sse_regs[2] = { "%xmm0", "%xmm1" };
+    AbiClass cls[2];
+    int words = classify_value(ty, cls), gpr = 0, sse = 0;
+    for (int w = 0; w < words; w++) {
+        int off = cg->scratch_off + 8 * w;
+        if (cls[w] == CLASS_X87) {
+            fprintf(cg->out, "    %s %d(%%rbp)\n", load ? "fldt" : "fstpt", off);
+        } else if (cls[w] == CLASS_INTEGER || cls[w] == CLASS_SSE) {
+            const char *reg = cls[w] == CLASS_INTEGER ? int_regs[gpr++] : sse_regs[sse++];
+            if (load) fprintf(cg->out, "    movq %d(%%rbp), %s\n", off, reg);
+            else      fprintf(cg->out, "    movq %s, %d(%%rbp)\n", reg, off);
+        }
+    }
+}
+
+// Writes argument `op` to `off`(%rsp): a whole struct, or a scalar as one 8-byte word
+static void emit_arg_to_stack(CodegenCtx *cg, MirOperand op, size_t off) {
+    if (is_struct(op.type) && op.kind == MIR_OP_COPY) {
+        emit_place_addr(cg, op.place);
+        fprintf(cg->out, "    movq %%rcx, %%rsi\n");
+        fprintf(cg->out, "    leaq %zu(%%rsp), %%rcx\n", off);
+        emit_copy_bytes(cg, op.type->size);
+    } else {
+        emit_load_operand(cg, op);
+        fprintf(cg->out, "    movq %%rax, %zu(%%rsp)\n", off);
+    }
+}
+
+static void emit_call(CodegenCtx *cg, MirPlace lhs, const HirType *lhs_ty, MirRvalue rhs) {
+    int argc = rhs.call.arg_count;
+    ArgLoc *locs = calloc(argc > 0 ? (size_t)argc : 1, sizeof(ArgLoc));
+    bool sret = returns_in_memory(lhs_ty);
+    ArgSummary sum = classify_args(argc, rhs.call.args, NULL, sret, locs);
+
+    // Reserve one area below the frame: the stack arguments, at %rsp when the call is
+    // made, then the words for registers, which are loaded last because evaluating an
+    // argument clobbers some of them. Its size keeps %rsp 16-byte aligned.
+    size_t area = sum.stack_size;
+    for (int i = 0; i < argc; i++) {
+        locs[i].staging_off = area;
+        if (!locs[i].on_stack) area += 8 * (size_t)locs[i].words;
+    }
+    area = align_up_16(area);
+    if (area > 0) fprintf(cg->out, "    subq $%zu, %%rsp\n", area);
+
+    for (int i = 0; i < argc; i++) {
+        emit_arg_to_stack(cg, rhs.call.args[i], locs[i].on_stack ? locs[i].stack_off : locs[i].staging_off);
+    }
+    if (sret) {
+        emit_place_addr(cg, lhs);
+        fprintf(cg->out, "    movq %%rcx, %%rdi\n");
+    }
+    for (int i = 0; i < argc; i++) {
+        for (int w = 0; w < locs[i].words && !locs[i].on_stack; w++) {
+            size_t off = locs[i].staging_off + 8 * (size_t)w;
+            if (locs[i].cls[w] == CLASS_INTEGER) {
+                fprintf(cg->out, "    movq %zu(%%rsp), %s\n", off, ARG_REGS_64[locs[i].reg[w]]);
+            } else if (locs[i].cls[w] == CLASS_SSE) {
+                fprintf(cg->out, "    movq %zu(%%rsp), %%xmm%d\n", off, locs[i].reg[w]);
+            }
+        }
+    }
+    free(locs);
+
+    // %al = number of vector registers used, as variadic callees like printf() expect
+    fprintf(cg->out, "    movl $%d, %%eax\n", sum.sse_used);
+    fprintf(cg->out, "    call %s@PLT\n", rhs.call.link_name ? rhs.call.link_name : rhs.call.func_name);
+    if (area > 0) fprintf(cg->out, "    addq $%zu, %%rsp\n", area);
+
+    if (!lhs_ty || lhs_ty->kind == HIR_TY_VOID || sret) return;   // sret: already in place
+    if (is_struct(lhs_ty)) {
+        emit_return_regs(cg, lhs_ty, false);
+        emit_place_addr(cg, lhs);
+        fprintf(cg->out, "    leaq %d(%%rbp), %%rsi\n", cg->scratch_off);
+        emit_copy_bytes(cg, lhs_ty->size);
+        return;
+    }
+    if (is_fp(lhs_ty)) emit_xmm_to_rax(cg->out, lhs_ty, "%xmm0");
+    emit_store_place(cg, lhs, lhs_ty);
 }
 
 static void emit_stmt(CodegenCtx *cg, MirStmt stmt) {
@@ -609,59 +795,9 @@ static void emit_stmt(CodegenCtx *cg, MirStmt stmt) {
             break;
         }
 
-        case MIR_RV_CALL: {
-            // System V AMD64: integer/pointer args in the 6 GPRs, float/double args in
-            // %xmm0-7, the rest on the stack in argument order (lowest address first).
-            // %rsp must be 16-byte aligned at `call`.
-            int argc = rhs.call.arg_count;
-            ArgLoc *locs = calloc(argc > 0 ? (size_t)argc : 1, sizeof(ArgLoc));
-            int stack_argc = 0, sse_used = 0;
-            classify_args(argc, rhs.call.args, NULL, locs, &stack_argc, &sse_used);
-
-            bool needs_pad = (stack_argc % 2) != 0;
-            if (needs_pad) {
-                fprintf(cg->out, "    subq $8, %%rsp\n");
-            }
-            // Stack args stay pushed through the call, pushed right-to-left
-            for (int i = argc - 1; i >= 0; i--) {
-                if (locs[i].kind != ARG_STACK) continue;
-                emit_load_operand(cg, rhs.call.args[i]);
-                fprintf(cg->out, "    pushq %%rax\n");
-            }
-            // Register args: evaluate all first (loads clobber %rcx), then pop into ABI registers
-            for (int i = argc - 1; i >= 0; i--) {
-                if (locs[i].kind == ARG_STACK) continue;
-                emit_load_operand(cg, rhs.call.args[i]);
-                fprintf(cg->out, "    pushq %%rax\n");
-            }
-            for (int i = 0; i < argc; i++) {
-                if (locs[i].kind == ARG_GPR) {
-                    fprintf(cg->out, "    popq %s\n", ARG_REGS_64[locs[i].reg]);
-                } else if (locs[i].kind == ARG_SSE) {
-                    fprintf(cg->out, "    popq %%rax\n");
-                    fprintf(cg->out, "    movq %%rax, %%xmm%d\n", locs[i].reg);
-                }
-            }
-            free(locs);
-
-            // %al = number of vector registers used, as variadic callees like printf() expect
-            fprintf(cg->out, "    movl $%d, %%eax\n", sse_used);
-            fprintf(cg->out, "    call %s@PLT\n",
-                    rhs.call.link_name ? rhs.call.link_name : rhs.call.func_name);
-
-            int cleanup = 8 * stack_argc + (needs_pad ? 8 : 0);
-            if (cleanup > 0) {
-                fprintf(cg->out, "    addq $%d, %%rsp\n", cleanup);
-            }
-
-            if (is_fp(lhs_ty)) {
-                emit_xmm_to_rax(cg->out, lhs_ty, "%xmm0");
-            }
-            if (lhs_ty && lhs_ty->kind != HIR_TY_VOID) {
-                emit_store_place(cg, lhs, lhs_ty);
-            }
+        case MIR_RV_CALL:
+            emit_call(cg, lhs, lhs_ty, rhs);
             break;
-        }
     }
 }
 
@@ -689,7 +825,19 @@ static void emit_terminator(CodegenCtx *cg, MirTerminator term) {
             fprintf(cg->out, "    jmp .L_%s_bb%u\n", cg->body->name, term.switch_int.else_bb);
             break;
         case MIR_TERM_RETURN:
-            if (term.has_return_val) {
+            if (term.has_return_val && is_struct(cg->body->return_type) &&
+                term.return_val.kind == MIR_OP_COPY) {
+                const HirType *ty = cg->body->return_type;
+                bool sret = returns_in_memory(ty);
+                emit_place_addr(cg, term.return_val.place);
+                fprintf(cg->out, "    movq %%rcx, %%rsi\n");
+                if (sret) fprintf(cg->out, "    movq %d(%%rbp), %%rcx\n", cg->sret_off);
+                else      fprintf(cg->out, "    leaq %d(%%rbp), %%rcx\n", cg->scratch_off);
+                emit_copy_bytes(cg, ty->size);
+                // The hidden pointer is also the return value
+                if (sret) fprintf(cg->out, "    movq %d(%%rbp), %%rax\n", cg->sret_off);
+                else      emit_return_regs(cg, ty, true);
+            } else if (term.has_return_val) {
                 emit_load_operand(cg, term.return_val);
                 if (is_fp(cg->body->return_type)) {
                     emit_convert(cg->out, term.return_val.type, cg->body->return_type);
@@ -716,11 +864,24 @@ static void emit_function(CodegenCtx *cg, const MirBody *body) {
 
     // Assign stack offsets from %rbp for every local and parameter
     int current_offset = 0;
+    bool has_struct = is_struct(body->return_type);
     for (uint32_t i = 0; i < body->local_count; i++) {
-        size_t sz = body->locals[i].type ? body->locals[i].type->size : 8;
-        if (sz < 8) sz = 8;
+        const HirType *ty = body->locals[i].type;
+        // Whole 8-byte words, so a register holding a struct's last bytes can be stored
+        size_t sz = ty && ty->size > 0 ? (ty->size + 7) & ~(size_t)7 : 8;
         current_offset += (int)sz;
+        if (ty && ty->align > 8) current_offset = (int)align_up_16((size_t)current_offset);
         cg->local_offsets[i] = -current_offset;
+        has_struct = has_struct || is_struct(ty);
+    }
+    bool sret = returns_in_memory(body->return_type);
+    if (sret) {
+        current_offset += 8;
+        cg->sret_off = -current_offset;
+    }
+    if (has_struct) {
+        current_offset += 16;
+        cg->scratch_off = -current_offset;
     }
     if (body->is_variadic) {
         current_offset += VA_SAVE_AREA;
@@ -744,18 +905,14 @@ static void emit_function(CodegenCtx *cg, const MirBody *body) {
     HirType **ptypes = calloc(pc > 0 ? (size_t)pc : 1, sizeof(HirType *));
     ArgLoc *plocs = calloc(pc > 0 ? (size_t)pc : 1, sizeof(ArgLoc));
     for (int p = 0; p < pc; p++) ptypes[p] = body->locals[p].type;
-    int pstack = 0, psse = 0;
-    classify_args(pc, NULL, ptypes, plocs, &pstack, &psse);
+    ArgSummary sum = classify_args(pc, NULL, ptypes, sret, plocs);
+    if (sret) fprintf(cg->out, "    movq %%rdi, %d(%%rbp)\n", cg->sret_off);
 
     if (body->is_variadic) {
         // Save every argument register so va_arg can walk the unnamed ones
-        int pgpr = 0;
-        for (int p = 0; p < pc; p++) {
-            if (plocs[p].kind == ARG_GPR) pgpr++;
-        }
-        cg->va_gp_offset = 8 * pgpr;
-        cg->va_fp_offset = VA_GP_AREA + 16 * psse;
-        cg->va_overflow_off = 16 + 8 * pstack;
+        cg->va_gp_offset = 8 * sum.gpr_used;
+        cg->va_fp_offset = VA_GP_AREA + 16 * sum.sse_used;
+        cg->va_overflow_off = 16 + (int)sum.stack_size;
         for (int r = 0; r < 6; r++) {
             fprintf(cg->out, "    movq %s, %d(%%rbp)\n", ARG_REGS_64[r], cg->va_save_off + 8 * r);
         }
@@ -763,22 +920,38 @@ static void emit_function(CodegenCtx *cg, const MirBody *body) {
             fprintf(cg->out, "    movsd %%xmm%d, %d(%%rbp)\n", r, cg->va_save_off + VA_GP_AREA + 16 * r);
         }
     }
-    for (int p = 0; p < pc; p++) {
+    // Stack parameters second: copying a struct uses %rcx and %rsi, which carry arguments
+    for (int i = 0; i < 2 * pc; i++) {
+        int p = i % pc;
+        if (plocs[p].on_stack != (i >= pc)) continue;
         HirType *pty = ptypes[p];
         int off = cg->local_offsets[p];
         char dst[32];
         snprintf(dst, sizeof(dst), "%d(%%rbp)", off);
-        if (plocs[p].kind == ARG_GPR) {
+        if (is_struct(pty)) {
+            if (plocs[p].on_stack) {
+                fprintf(cg->out, "    leaq %zu(%%rbp), %%rsi\n", 16 + plocs[p].stack_off);
+                fprintf(cg->out, "    leaq %d(%%rbp), %%rcx\n", off);
+                emit_copy_bytes(cg, pty->size);
+                continue;
+            }
+            for (int w = 0; w < plocs[p].words; w++) {
+                if (plocs[p].cls[w] == CLASS_INTEGER) {
+                    fprintf(cg->out, "    movq %s, %d(%%rbp)\n", ARG_REGS_64[plocs[p].reg[w]], off + 8 * w);
+                } else if (plocs[p].cls[w] == CLASS_SSE) {
+                    fprintf(cg->out, "    movq %%xmm%d, %d(%%rbp)\n", plocs[p].reg[w], off + 8 * w);
+                }
+            }
+        } else if (plocs[p].on_stack) {
+            fprintf(cg->out, "    movq %zu(%%rbp), %%rax\n", 16 + plocs[p].stack_off);
+            emit_store_rax(cg->out, pty, dst);
+        } else if (plocs[p].cls[0] == CLASS_INTEGER) {
             // Only the low bytes of the register are defined, and only those are stored
-            fprintf(cg->out, "    movq %s, %%rax\n", ARG_REGS_64[plocs[p].reg]);
+            fprintf(cg->out, "    movq %s, %%rax\n", ARG_REGS_64[plocs[p].reg[0]]);
             emit_store_rax(cg->out, pty, dst);
-        } else if (plocs[p].kind == ARG_SSE) {
-            fprintf(cg->out, "    %s %%xmm%d, %d(%%rbp)\n",
-                    pty->kind == HIR_TY_FLOAT ? "movss" : "movsd", plocs[p].reg, off);
         } else {
-            int src = 16 + 8 * plocs[p].reg;
-            fprintf(cg->out, "    movq %d(%%rbp), %%rax\n", src);
-            emit_store_rax(cg->out, pty, dst);
+            fprintf(cg->out, "    %s %%xmm%d, %d(%%rbp)\n",
+                    pty->kind == HIR_TY_FLOAT ? "movss" : "movsd", plocs[p].reg[0], off);
         }
     }
     free(ptypes);

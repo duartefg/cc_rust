@@ -16,6 +16,7 @@ DEPS     := $(OBJS:.o=.d)
 # Differential testing against gcc: `make test` runs a fixed seed range so CI is
 # reproducible; `make fuzz` explores new seeds (override with SEED=... N=...).
 FUZZ_CI_SEEDS := 40
+ABI_CI_SEEDS  := 20
 SEED ?= $(shell date +%s)
 N    ?= 200
 
@@ -140,9 +141,12 @@ difftest: $(TARGET)
 	@# Macro expansion, token for token against `gcc -E`
 	@$(TEST_DIR)/pp.sh $(TEST_DIR)/pp/*.c
 	@$(TEST_DIR)/fuzz/fuzz.sh 1 $(FUZZ_CI_SEEDS)
+	@# Structs by value, between code compiled by cc_rust and by gcc
+	@$(TEST_DIR)/fuzz/abi.sh 1 $(ABI_CI_SEEDS)
 
 fuzz: $(TARGET)
 	@$(TEST_DIR)/fuzz/fuzz.sh $(SEED) $(N)
+	@$(TEST_DIR)/fuzz/abi.sh $(SEED) $(N)
 
 clean:
 	rm -rf $(OBJ_DIR) $(TARGET)

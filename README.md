@@ -93,7 +93,7 @@ What `-std=c11` does *not* mean: the language the compiler **accepts** is a C su
     Borrows are tracked per struct field, so disjoint fields can be borrowed independently. A function returning a pointer is assumed to borrow from all its pointer arguments, like Rust's lifetime elision. Converting `const T *` to `T *` is a type error, so a shared borrow cannot be upgraded. Array elements are not tracked (`a[i]` is pointer arithmetic), so `swap(&a[i], &a[j])` is allowed.
   - Address escape: once `&x` is taken, code the checker cannot see may free the pointers in `x`, so they are no longer auto-freed (this prevents a double free with cleanup functions like `release(&s)`)
   - Null safety, like Rust's `Option<Box<T>>`: the result of `malloc`, `calloc` or `realloc` may be null, so dereferencing it (`*p`, `p[i]`, `p->f`, including through struct fields like `s.buf[0]`) before a null check is an error (``dereference of `p`, which may be null``). Checks are understood at branches: `if (p)`, `if (p != 0)`, `if (!p) return ...;`, `while (p && p[0])`, `if (!p || ...)`, and `if (p == 0) exit(1);` (`exit`, `abort` and `_Exit` never return). A pointer assigned `0`, or on the null side of a test, is known to be null (``dereference of null pointer `p` ``), and one that is null on only some paths, like `p = 0; if (c) p = &x;`, may be null. A pointer read from a global variable may be null too, since globals start out zeroed and any call may change them: copy it into a local and check that (`struct Node *h = head; if (!h) return 0;`), as `*head` is always an error. Storing an owned pointer in a global moves ownership there, as storing it through a pointer does. Pointers from parameters, other function calls and struct loads are trusted, as are pointers whose address was taken (`init(&p)` may set them) and pointers kept in arrays.
-- **x86_64 Code Generator (`codegen.c`):** Emits System V AMD64 assembly (`.s`) and links native Linux binaries via `gcc`. Keeps `%rsp` 16-byte aligned at every call, passes the 7th and later arguments on the stack, and copies structs across their full size. `float`/`double` arithmetic uses SSE instructions, with NaN-correct comparisons and truncating conversions, and floating arguments and return values travel in `%xmm` registers per the ABI. Variadic functions save the argument registers to a register save area, and `va_list` uses the System V layout, so it can be passed straight to libc's `vprintf` family.
+- **x86_64 Code Generator (`codegen.c`):** Emits System V AMD64 assembly (`.s`) and links native Linux binaries via `gcc`. Keeps `%rsp` 16-byte aligned at every call, passes the 7th and later arguments on the stack, and copies structs across their full size. `float`/`double` arithmetic uses SSE instructions, with NaN-correct comparisons and truncating conversions, and floating arguments and return values travel in `%xmm` registers per the ABI. Structs and unions follow the ABI's classification too: up to 16 bytes travel in general and `%xmm` registers according to their members, and larger ones are passed on the stack and returned through a hidden pointer. Variadic functions save the argument registers to a register save area, and `va_list` uses the System V layout, so it can be passed straight to libc's `vprintf` family.
 
 ## Build & Usage
 
@@ -144,8 +144,8 @@ One input file is compiled per run. Linking uses `gcc`, so programs can call lib
 |---|---|
 | `make` | Build `cc_rust` (with AddressSanitizer and UBSan enabled) |
 | `make test` | The full suite: runtime tests, gcc ABI interop, reject/accept safety tests, then `difftest` |
-| `make difftest` | Compare `tests/diff/*.c`, `float_test.c` and `variadic_test.c` against gcc, plus 40 random programs (seeds 1–40) |
-| `make fuzz` | Compare `N` random programs (default 200) starting at seed `SEED` (default: the current time) |
+| `make difftest` | Compare `tests/diff/*.c`, `float_test.c` and `variadic_test.c` against gcc, plus 40 random programs (seeds 1–40) and 20 random struct-passing tests |
+| `make fuzz` | Compare `N` random programs and `N` struct-passing tests (default 200) starting at seed `SEED` (default: the current time) |
 | `make run` | Print `cc_rust --help` |
 | `make clean` | Remove `build/` and the binary |
 
@@ -155,6 +155,7 @@ The comparison scripts also take arguments and environment variables:
 |---|---|
 | `tests/difftest.sh [-k] FILE.c...` | `-k` keeps going after a mismatch. `CC_RUST` (default `./cc_rust`), `GCC` (default `gcc`), `WORK` (default `build/difftest`), `TIMEOUT` seconds per run (default 10) |
 | `tests/fuzz/fuzz.sh FIRST_SEED COUNT` | `GCC` (default `gcc`), `WORK` (default `build/fuzz`) |
+| `tests/fuzz/abi.sh FIRST_SEED COUNT` | `CC_RUST` (default `./cc_rust`), `GCC` (default `gcc`), `WORK` (default `build/abi`) |
 
 ## Testing
 
@@ -187,6 +188,8 @@ python3 tests/fuzz/gen.py 1234        # print the program for a failing seed
 ```
 
 Failing fuzz programs are kept in `build/fuzz/fail_SEED.c`.
+
+`tests/fuzz/abi.sh` checks the calling convention for structs. For each seed, `tests/fuzz/abi_gen.py` writes random struct and union types and functions that take and return them by value, with callers and callees in separate files. Every pairing of cc_rust and gcc must then print the same as gcc alone. A failing seed's files are kept in `build/abi/SEED/`.
 
 `tests/headers/*.c` include the system's own headers (`<stdio.h>`, `<stdlib.h>`, `<inttypes.h>`, ...) and are compared against gcc the same way. `tests/headers.sh` also compiles `hello.c` after `gcc -E -P`, which takes the headers' GCC-only paths (`__attribute__`, `__asm__` labels), to keep the parser able to read them. `tests/pp.sh` compares `cc_rust -E` with `gcc -E` token for token on `tests/pp/*.c`, and `tests/diff/preprocessor.c` checks macro results, `#if` arithmetic and the predefined macros at run time.
 
