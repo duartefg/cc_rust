@@ -628,6 +628,7 @@ static MirOperand lower_expr_to_operand(MirBuilder *b, const HirExpr *expr) {
                             .has_varargs = expr->call.has_varargs,
                             .is_noreturn = expr->call.is_noreturn || is_noreturn_func(expr->call.func_name),
                             .asm_info = expr->call.asm_info,
+                            .atomic_op = expr->call.atomic_op,
                             .result_type = expr->type
                         }
                     }
@@ -1649,6 +1650,17 @@ static void check_place_read(const CheckCtx *cx, const SlotInfo *slots, MirPlace
     }
 }
 
+// Whether argument `a` of `call`, an atomic built-in, is a pointer it reads or writes through
+static bool atomic_derefs_arg(const MirRvalue *call, int a) {
+    switch (call->call.atomic_op) {
+        case ATOMIC_NONE: case ATOMIC_FENCE: case ATOMIC_SIGNAL_FENCE: return false;
+        case ATOMIC_LOAD: case ATOMIC_STORE: return a <= 1;
+        case ATOMIC_EXCHANGE: case ATOMIC_CMPXCHG: return a <= 2;
+        case ATOMIC_CMPXCHG_N: return a <= 1;
+        default: return a == 0;
+    }
+}
+
 static void check_operand_read(const CheckCtx *cx, const SlotInfo *slots, MirOperand op, Span span) {
     if (op.kind == MIR_OP_COPY) check_place_read(cx, slots, op.place, op.type, span);
 }
@@ -2000,6 +2012,7 @@ static bool cannot_point_into(const HirType *result, const HirType *arg) {
 
 // Whether no memory is freed during `call`
 static bool frees_nothing(const ResultFlows *flows, const MirRvalue *call) {
+    if (call->call.atomic_op) return true;
     const ResultFlow *flow = find_flow(flows, call);
     return flow ? !flow->may_free : find_borrowing_libc(call) >= 0 || is_quiet_libc(call);
 }
@@ -2008,6 +2021,8 @@ static bool frees_nothing(const ResultFlows *flows, const MirRvalue *call) {
 static ArgUse arg_use(const ResultFlows *flows, const MirRvalue *call, int a) {
     if (call->call.has_varargs && a >= call->call.fixed_arg_count) return (ArgUse){0};
     if (a >= 64) return (ArgUse){ .kept = true, .returned = true };
+    // An atomic built-in only borrows the memory it works on, and keeps a pointer it stores there
+    if (call->call.atomic_op) return (ArgUse){ .kept = !atomic_derefs_arg(call, a) };
     const ResultFlow *flow = find_flow(flows, call);
     if (flow) return (ArgUse){ flow->kept >> a & 1, flow->returned >> a & 1, flow->numbered >> a & 1 };
     int k = find_borrowing_libc(call);
@@ -2184,6 +2199,12 @@ static void transfer_stmt(const CheckCtx *cx, SlotInfo *slots, const MirStmt *st
                     }
                 }
                 check_operand_read(cx, slots, rhs.call.args[a], span);
+                // An atomic built-in dereferences its pointers: `__atomic_load_n(p, ...)` is `*p`
+                if (atomic_derefs_arg(&rhs, a) && rhs.call.args[a].kind == MIR_OP_COPY &&
+                    !rhs.call.args[a].place.deref) {
+                    uint32_t s = slot_of_place(t, rhs.call.args[a].place);
+                    if (s != NO_SLOT) check_slot_read(cx, slots, s, READ_DEREF, span);
+                }
             }
             break;
     }
@@ -3488,7 +3509,20 @@ static void borrow_check_stmt(BorrowCk *bc, uint32_t b, int i, const SlotInfo *s
 // `log.lock`. Other threads and signal handlers are not considered.
 
 // `free(g)` leaves `g` alone as well, but `g` must not be used after it
+static bool atomic_derefs_arg(const MirRvalue *call, int a);
+
 static bool leaves_globals_alone(const CheckCtx *cx, const MirRvalue *call) {
+    if (call->call.atomic_op) {
+        // An atomic built-in changes only what its pointers point to, and a global pointer only
+        // if that may hold one: `__atomic_fetch_add(&count, 1, ...)` leaves `head` alone
+        for (int a = 0; a < call->call.arg_count; a++) {
+            const HirType *ty = call->call.args[a].type;
+            if (atomic_derefs_arg(call, a) && ty && ty->kind == HIR_TY_POINTER && may_hold_pointer(ty->pointee)) {
+                return false;
+            }
+        }
+        return call->call.atomic_op != ATOMIC_FENCE;   // Other threads may have changed them
+    }
     return !find_flow(cx->flows, call) && is_quiet_libc(call);
 }
 

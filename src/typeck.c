@@ -777,7 +777,26 @@ static HirType *resolve_unsized_array(TypeChecker *tc, const AstType *ast_ty, Sp
 
 static HirType *resolve_typeof(TypeChecker *tc, const AstType *ast_ty, Span span);
 
+static HirType *resolve_ast_type_inner(TypeChecker *tc, const AstType *ast_ty, Span span);
+
+// `_Atomic` applies to the type, as `const` does. Its values must fit an atomic instruction.
 static HirType *resolve_ast_type(TypeChecker *tc, const AstType *ast_ty, Span span) {
+    HirType *t = resolve_ast_type_inner(tc, ast_ty, span);
+    if (!ast_ty->is_atomic || t->is_atomic || t->kind == HIR_TY_ERROR) return t;
+    bool is_scalar = is_integer_type(t) || t->kind == HIR_TY_POINTER || t->kind == HIR_TY_FLOAT ||
+                     t->kind == HIR_TY_DOUBLE;
+    if (!is_scalar || !(t->size == 1 || t->size == 2 || t->size == 4 || t->size == 8)) {
+        diag_emit(tc->diag, DIAG_ERROR, span, "`_Atomic` is only supported on integers, pointers, `float` and `double`",
+                  "unsupported `_Atomic` type");
+        return t;
+    }
+    HirType *copy = ARENA_NEW(tc->arena, HirType);
+    *copy = *t;
+    copy->is_atomic = true;
+    return copy;
+}
+
+static HirType *resolve_ast_type_inner(TypeChecker *tc, const AstType *ast_ty, Span span) {
     if (!ast_ty) return tc->ty_error;
 
     HirType *base = tc->ty_error;
@@ -1037,6 +1056,276 @@ static HirExpr *check_gnu_builtin(TypeChecker *tc, const AstExpr *expr, HirExpr 
     out->call.func_name = abort_name;
     out->call.link_name = abort_name;
     out->call.is_noreturn = true;
+    return out;
+}
+
+// The gcc built-ins for atomic operations
+static const struct {
+    const char *name;
+    HirAtomicOp op;
+    int args;
+} ATOMIC_BUILTINS[] = {
+    { "__atomic_load_n", ATOMIC_LOAD_N, 2 },
+    { "__atomic_store_n", ATOMIC_STORE_N, 3 },
+    { "__atomic_exchange_n", ATOMIC_EXCHANGE_N, 3 },
+    { "__atomic_compare_exchange_n", ATOMIC_CMPXCHG_N, 6 },
+    { "__atomic_load", ATOMIC_LOAD, 3 },
+    { "__atomic_store", ATOMIC_STORE, 3 },
+    { "__atomic_exchange", ATOMIC_EXCHANGE, 4 },
+    { "__atomic_compare_exchange", ATOMIC_CMPXCHG, 6 },
+    { "__atomic_fetch_add", ATOMIC_FETCH_ADD, 3 }, { "__atomic_add_fetch", ATOMIC_ADD_FETCH, 3 },
+    { "__atomic_fetch_sub", ATOMIC_FETCH_SUB, 3 }, { "__atomic_sub_fetch", ATOMIC_SUB_FETCH, 3 },
+    { "__atomic_fetch_and", ATOMIC_FETCH_AND, 3 }, { "__atomic_and_fetch", ATOMIC_AND_FETCH, 3 },
+    { "__atomic_fetch_or", ATOMIC_FETCH_OR, 3 }, { "__atomic_or_fetch", ATOMIC_OR_FETCH, 3 },
+    { "__atomic_fetch_xor", ATOMIC_FETCH_XOR, 3 }, { "__atomic_xor_fetch", ATOMIC_XOR_FETCH, 3 },
+    { "__atomic_fetch_nand", ATOMIC_FETCH_NAND, 3 }, { "__atomic_nand_fetch", ATOMIC_NAND_FETCH, 3 },
+    { "__atomic_test_and_set", ATOMIC_TEST_AND_SET, 2 },
+    { "__atomic_clear", ATOMIC_CLEAR, 2 },
+    { "__atomic_thread_fence", ATOMIC_FENCE, 1 },
+    { "__atomic_signal_fence", ATOMIC_SIGNAL_FENCE, 1 },
+    { "__atomic_always_lock_free", ATOMIC_NONE, 2 },
+    { "__atomic_is_lock_free", ATOMIC_NONE, 2 },
+    { "__sync_fetch_and_add", ATOMIC_FETCH_ADD, 2 }, { "__sync_add_and_fetch", ATOMIC_ADD_FETCH, 2 },
+    { "__sync_fetch_and_sub", ATOMIC_FETCH_SUB, 2 }, { "__sync_sub_and_fetch", ATOMIC_SUB_FETCH, 2 },
+    { "__sync_fetch_and_and", ATOMIC_FETCH_AND, 2 }, { "__sync_and_and_fetch", ATOMIC_AND_FETCH, 2 },
+    { "__sync_fetch_and_or", ATOMIC_FETCH_OR, 2 }, { "__sync_or_and_fetch", ATOMIC_OR_FETCH, 2 },
+    { "__sync_fetch_and_xor", ATOMIC_FETCH_XOR, 2 }, { "__sync_xor_and_fetch", ATOMIC_XOR_FETCH, 2 },
+    { "__sync_fetch_and_nand", ATOMIC_FETCH_NAND, 2 }, { "__sync_nand_and_fetch", ATOMIC_NAND_FETCH, 2 },
+    { "__sync_bool_compare_and_swap", ATOMIC_BOOL_CAS, 3 },
+    { "__sync_val_compare_and_swap", ATOMIC_VAL_CAS, 3 },
+    { "__sync_lock_test_and_set", ATOMIC_EXCHANGE_N, 2 },
+    { "__sync_lock_release", ATOMIC_RELEASE, 1 },
+    { "__sync_synchronize", ATOMIC_FENCE, 0 },
+};
+
+static bool is_atomic_size(size_t size) { return size == 1 || size == 2 || size == 4 || size == 8; }
+
+static HirType *unqualified(TypeChecker *tc, HirType *t) {
+    if (!t->is_const && !t->is_atomic) return t;
+    HirType *copy = ARENA_NEW(tc->arena, HirType);
+    *copy = *t;
+    copy->is_const = false;
+    copy->is_atomic = false;
+    return copy;
+}
+
+static void atomic_error(TypeChecker *tc, Span span, const char *name, const char *what, const char *label) {
+    char msg[200];
+    snprintf(msg, sizeof(msg), "`%s` %s", name, what);
+    diag_emit(tc->diag, DIAG_ERROR, span, msg, label);
+}
+
+// `__atomic_fetch_add(&n, 1, __ATOMIC_SEQ_CST)` and the others in ATOMIC_BUILTINS, on values of
+// 1, 2, 4 or 8 bytes. A value argument becomes the pointed-to type. NULL for another name.
+static HirExpr *check_atomic_builtin(TypeChecker *tc, const AstExpr *expr, HirExpr *out) {
+    InternedStr name = expr->call.callee->ident;
+    int k = 0, n = (int)(sizeof(ATOMIC_BUILTINS) / sizeof(ATOMIC_BUILTINS[0]));
+    while (k < n && strcmp(ATOMIC_BUILTINS[k].name, name) != 0) k++;
+    if (k == n) return NULL;
+    HirAtomicOp op = ATOMIC_BUILTINS[k].op;
+    int want = ATOMIC_BUILTINS[k].args;
+    if (expr->call.arg_count != want) {
+        char what[64];
+        snprintf(what, sizeof(what), "takes %d argument%s", want, want == 1 ? "" : "s");
+        atomic_error(tc, expr->span, name, what, "wrong number of arguments");
+        return out;
+    }
+    HirExpr **args = want ? ARENA_ARRAY(tc->arena, HirExpr *, (size_t)want) : NULL;
+    for (int i = 0; i < want; i++) {
+        args[i] = check_expr(tc, expr->call.args[i]);
+        if (args[i]->type->kind == HIR_TY_ERROR) return out;
+    }
+    bool is_sync = name[2] == 's';
+    // Arguments that are memory orders, or `weak`: any integer, as an `int`
+    int orders_from = op == ATOMIC_CMPXCHG_N || op == ATOMIC_CMPXCHG ? 3 : is_sync ? want : want - 1;
+    if (op == ATOMIC_FENCE || op == ATOMIC_SIGNAL_FENCE) orders_from = 0;
+    if (op == ATOMIC_NONE) orders_from = 2;
+    for (int i = orders_from; i < want; i++) {
+        if (!is_integer_type(args[i]->type)) {
+            atomic_error(tc, expr->call.args[i]->span, name, "needs an integer here", "not an integer");
+            return out;
+        }
+        args[i] = coerce_value(tc, args[i], tc->ty_int, expr->call.args[i]->span);
+    }
+    if (op == ATOMIC_NONE) {   // `__atomic_always_lock_free(size, p)`: whether `size` bytes are
+        ConstVal v;
+        const char *why;
+        if (!is_integer_type(args[0]->type) || !eval_const(args[0], &v, &why)) {
+            atomic_error(tc, expr->call.args[0]->span, name, "needs a constant size", "not a constant");
+            return out;
+        }
+        out->kind = HIR_EXPR_INT_LIT;
+        out->type = tc->ty_bool;
+        out->int_val = is_atomic_size((size_t)v.i);
+        return out;
+    }
+    out->kind = HIR_EXPR_CALL;
+    out->type = tc->ty_void;
+    out->call.func_name = name;
+    out->call.link_name = name;
+    out->call.args = args;
+    out->call.arg_count = want;
+    out->call.fixed_arg_count = want;
+    out->call.atomic_op = op;
+    if (op == ATOMIC_FENCE || op == ATOMIC_SIGNAL_FENCE) return out;
+
+    // The memory it works on
+    HirType *pt = args[0]->type;
+    if (pt->kind != HIR_TY_POINTER || !pt->pointee || pt->pointee->kind == HIR_TY_FUNC) {
+        atomic_error(tc, expr->call.args[0]->span, name, "needs a pointer to the value", "not a pointer");
+        out->type = tc->ty_error;
+        return out;
+    }
+    HirType *t = pt->pointee;
+    bool is_flag = op == ATOMIC_TEST_AND_SET || op == ATOMIC_CLEAR;
+    bool is_generic = op >= ATOMIC_LOAD && op <= ATOMIC_CMPXCHG;
+    if (!is_flag && !is_generic) {
+        bool is_bitwise = (op >= ATOMIC_FETCH_AND && op <= ATOMIC_FETCH_NAND) ||
+                          (op >= ATOMIC_AND_FETCH && op <= ATOMIC_NAND_FETCH);
+        bool is_ok = is_integer_type(t) || (!is_bitwise && t->kind == HIR_TY_POINTER);
+        if (!is_ok) {
+            atomic_error(tc, expr->call.args[0]->span, name,
+                         is_bitwise ? "needs a pointer to an integer" : "needs a pointer to an integer or a pointer",
+                         "it points to another type");
+            out->type = tc->ty_error;
+            return out;
+        }
+    }
+    if (!is_flag && (t->kind == HIR_TY_VOID || !is_atomic_size(t->size))) {
+        char what[96];
+        snprintf(what, sizeof(what), "works on values of 1, 2, 4 or 8 bytes, not %zu", t->kind == HIR_TY_VOID ? 0 : t->size);
+        atomic_error(tc, expr->call.args[0]->span, name, what, "unsupported size");
+        out->type = tc->ty_error;
+        return out;
+    }
+    if (op != ATOMIC_LOAD_N && op != ATOMIC_LOAD && t->is_const) {
+        atomic_error(tc, expr->call.args[0]->span, name, "changes what it points to, which is `const`",
+                     "a pointer to `const`");
+        out->type = tc->ty_error;
+        return out;
+    }
+    HirType *value_ty = unqualified(tc, t);
+    // Adding to a pointer takes a number of bytes
+    bool is_sum = op == ATOMIC_FETCH_ADD || op == ATOMIC_FETCH_SUB || op == ATOMIC_ADD_FETCH || op == ATOMIC_SUB_FETCH;
+    HirType *operand_ty = is_sum && t->kind == HIR_TY_POINTER ? tc->ty_long : value_ty;
+    // Value arguments, and pointers to values
+    for (int i = 1; i < orders_from; i++) {
+        bool is_pointer_arg = is_generic || ((op == ATOMIC_CMPXCHG_N) && i == 1);
+        const AstExpr *ast = expr->call.args[i];
+        if (is_pointer_arg) {
+            const HirType *at = args[i]->type;
+            if (at->kind != HIR_TY_POINTER || !at->pointee || at->pointee->size != t->size) {
+                atomic_error(tc, ast->span, name, "needs a pointer to a value of the same size here",
+                             "not such a pointer");
+                out->type = tc->ty_error;
+                return out;
+            }
+            bool is_written = i == 1 ? op != ATOMIC_STORE : op == ATOMIC_EXCHANGE && i == 2;
+            if (is_written && at->pointee->is_const) {
+                atomic_error(tc, ast->span, name, "writes through this pointer to `const`", "a pointer to `const`");
+                out->type = tc->ty_error;
+                return out;
+            }
+            continue;
+        }
+        if (!is_assignable(operand_ty, ast, args[i]->type) || (operand_ty != value_ty && !is_integer_type(args[i]->type))) {
+            char tbuf[128], what[200];
+            format_type_name(operand_ty, tbuf, sizeof(tbuf));
+            snprintf(what, sizeof(what), "needs a value of type `%s` here", tbuf);
+            atomic_error(tc, ast->span, name, what, "mismatched types");
+            out->type = tc->ty_error;
+            return out;
+        }
+        args[i] = coerce_value(tc, args[i], operand_ty, ast->span);
+    }
+    switch (op) {
+        case ATOMIC_LOAD_N: case ATOMIC_EXCHANGE_N: case ATOMIC_VAL_CAS:
+            out->type = value_ty;
+            break;
+        case ATOMIC_CMPXCHG_N: case ATOMIC_CMPXCHG: case ATOMIC_TEST_AND_SET: case ATOMIC_BOOL_CAS:
+            out->type = tc->ty_bool;
+            break;
+        default:
+            if (op >= ATOMIC_FETCH_ADD && op <= ATOMIC_NAND_FETCH) out->type = value_ty;
+            break;
+    }
+    return out;
+}
+
+// `x = v`, `x op= v`, `++x` or `x++` (`yields_old`) to an `_Atomic` `x`, made an atomic
+// built-in call into `out`. `op` is TOKEN_EQUAL or the compound operator; `val` has been
+// checked for it. Returns `out`, with type `ty_error` after an error.
+static HirExpr *atomic_update(TypeChecker *tc, HirExpr *out, HirExpr *target, HirExpr *val, TokenType op,
+                              bool yields_old, Span span) {
+    HirType *ty = ARENA_NEW(tc->arena, HirType);   // The value's type, without `_Atomic`
+    *ty = *target->type;
+    ty->is_const = false;
+    ty->is_atomic = false;
+    HirAtomicOp aop = ATOMIC_NONE;
+    const char *name = NULL;
+    bool is_int = is_integer_type(ty) && ty->kind != HIR_TY_BOOL;
+    switch (op) {
+        case TOKEN_EQUAL:       aop = ATOMIC_ASSIGN; name = "__atomic_store_n"; break;
+        case TOKEN_PLUS_EQUAL:  aop = yields_old ? ATOMIC_FETCH_ADD : ATOMIC_ADD_FETCH; name = "__atomic_add_fetch"; break;
+        case TOKEN_MINUS_EQUAL: aop = yields_old ? ATOMIC_FETCH_SUB : ATOMIC_SUB_FETCH; name = "__atomic_sub_fetch"; break;
+        case TOKEN_AMP_EQUAL:   aop = ATOMIC_AND_FETCH; name = "__atomic_and_fetch"; break;
+        case TOKEN_PIPE_EQUAL:  aop = ATOMIC_OR_FETCH; name = "__atomic_or_fetch"; break;
+        case TOKEN_CARET_EQUAL: aop = ATOMIC_XOR_FETCH; name = "__atomic_xor_fetch"; break;
+        default: break;
+    }
+    bool is_sum = op == TOKEN_PLUS_EQUAL || op == TOKEN_MINUS_EQUAL;
+    if (aop == ATOMIC_NONE || (op != TOKEN_EQUAL && !is_int && !(is_sum && ty->kind == HIR_TY_POINTER)) ||
+        (op == TOKEN_EQUAL && !is_integer_type(ty) && ty->kind != HIR_TY_POINTER)) {
+        diag_emit(tc->diag, DIAG_ERROR, span,
+                  op == TOKEN_EQUAL ? "an `_Atomic` `float` or `double` cannot be assigned to"
+                                    : "this operator is not supported on an `_Atomic` value of this type",
+                  "not supported on `_Atomic`");
+        out->type = tc->ty_error;
+        return out;
+    }
+    if (ty->kind == HIR_TY_POINTER && op != TOKEN_EQUAL) {
+        // A pointer steps by elements: the count times their size, in bytes
+        val = coerce_numeric(tc, val, tc->ty_long);
+        HirExpr *size = ARENA_NEW(tc->arena, HirExpr);
+        size->kind = HIR_EXPR_INT_LIT;
+        size->type = tc->ty_long;
+        size->span = span;
+        size->int_val = (long long)ty->pointee->size;
+        HirExpr *bytes = ARENA_NEW(tc->arena, HirExpr);
+        bytes->kind = HIR_EXPR_BINARY;
+        bytes->type = tc->ty_long;
+        bytes->span = span;
+        bytes->binary.op = TOKEN_STAR;
+        bytes->binary.lhs = val;
+        bytes->binary.rhs = size;
+        val = bytes;
+    } else {
+        val = coerce_value(tc, val, ty, span);
+    }
+    HirExpr *addr = ARENA_NEW(tc->arena, HirExpr);
+    addr->kind = HIR_EXPR_ADDR_OF;
+    addr->span = target->span;
+    addr->type = make_pointer_type(tc->arena, target->type, false);
+    addr->unary.op = TOKEN_AMPERSAND;
+    addr->unary.operand = target;
+    HirExpr *order = ARENA_NEW(tc->arena, HirExpr);
+    order->kind = HIR_EXPR_INT_LIT;
+    order->type = tc->ty_int;
+    order->span = span;
+    order->int_val = 5;   // __ATOMIC_SEQ_CST
+    HirExpr **args = ARENA_ARRAY(tc->arena, HirExpr *, 3);
+    args[0] = addr;
+    args[1] = val;
+    args[2] = order;
+    InternedStr fn = intern_cstr(tc->interner, name);
+    out->kind = HIR_EXPR_CALL;
+    out->type = ty;
+    out->call.func_name = fn;
+    out->call.link_name = fn;
+    out->call.args = args;
+    out->call.arg_count = 3;
+    out->call.fixed_arg_count = 3;
+    out->call.atomic_op = aop;
     return out;
 }
 
@@ -1576,6 +1865,10 @@ static HirExpr *check_expr_kind(TypeChecker *tc, const AstExpr *expr) {
             one->type = tc->ty_int;
             one->span = expr->span;
             one->int_val = 1;
+            if (target->type->is_atomic) {
+                TokenType step = expr->inc_dec.op == TOKEN_PLUS_PLUS ? TOKEN_PLUS_EQUAL : TOKEN_MINUS_EQUAL;
+                return atomic_update(tc, out, target, one, step, !expr->inc_dec.is_prefix, expr->span);
+            }
             // A `_Bool` is stepped as an `int`, then converted back: `b++` always gives 1
             if (target->type->kind != HIR_TY_BOOL) one = coerce_numeric(tc, one, target->type);
 
@@ -1878,6 +2171,7 @@ static HirExpr *check_expr_kind(TypeChecker *tc, const AstExpr *expr) {
             } else {
                 val = coerce_value(tc, val, target->type, expr->assign.value->span);
             }
+            if (target->type->is_atomic) return atomic_update(tc, out, target, val, expr->assign.op, false, expr->span);
 
             out->kind = HIR_EXPR_ASSIGN;
             out->type = target->type;
@@ -1965,6 +2259,10 @@ static HirExpr *check_expr_kind(TypeChecker *tc, const AstExpr *expr) {
                 }
                 if (strncmp(name, "__builtin_", 10) == 0) {
                     HirExpr *done = check_gnu_builtin(tc, expr, out);
+                    if (done) return done;
+                }
+                if (strncmp(name, "__atomic_", 9) == 0 || strncmp(name, "__sync_", 7) == 0) {
+                    HirExpr *done = check_atomic_builtin(tc, expr, out);
                     if (done) return done;
                 }
                 char msg[128];

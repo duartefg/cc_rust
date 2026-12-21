@@ -494,6 +494,7 @@ static bool is_type_start(const Parser *p) {
             return true;
         case TOKEN_IDENTIFIER:
             return is_typedef_name(p, p->current) || is_ignored_word(p->current) || is_typeof(p->current) ||
+                   token_is(p->current, "_Atomic") ||
                    is_attribute_start(p->current) || is_alignas(p->current) || is_thread_word(p->current);
         case TOKEN_LBRACKET:
             return is_std_attribute_start((Parser *)p);   // Only reads ahead
@@ -592,6 +593,7 @@ typedef struct {
 static AstType *parse_declarator(Parser *p, AstType *base, DeclName *out, DeclaratorMode mode);
 static void parse_decl_specs(Parser *p, DeclSpecs *specs);
 static void parse_typeof(Parser *p, AstType *type);
+static AstType *parse_type(Parser *p);
 
 // Anonymous structs get a made-up tag that no source tag can equal
 static bool is_anonymous_tag(InternedStr tag) {
@@ -802,10 +804,27 @@ static void parse_decl_specs(Parser *p, DeclSpecs *specs) {
     *specs = (DeclSpecs){ .type = type, .storage = STORAGE_NONE };
     TypeSpecWords w = { .first = p->current };
     int words = 0;
-    bool is_const = false, has_attributes = false;
+    bool is_const = false, is_atomic = false, has_attributes = false;
 
     for (;;) {
         if (match(p, TOKEN_CONST)) { is_const = true; continue; }
+        if (token_is(p->current, "_Atomic")) {
+            // `_Atomic(T)` is a type; `_Atomic` alone, a qualifier like `const`
+            is_atomic = true;
+            if (words == 0 && peek(p)->type == TOKEN_LPAREN) {
+                w.first = p->current;
+                advance(p);
+                advance(p);
+                type->kind = TYPE_TYPEOF;
+                type->type_of.type = parse_type(p);
+                consume(p, TOKEN_RPAREN, "expected `)` after the type in `_Atomic(...)`", "expected `)`");
+                w.n_other++;
+                words++;
+            } else {
+                advance(p);
+            }
+            continue;
+        }
         if (is_ignored_word(p->current)) { advance(p); continue; }
         if (token_is(p->current, "_Noreturn")) {
             p->is_noreturn = true;
@@ -910,6 +929,7 @@ static void parse_decl_specs(Parser *p, DeclSpecs *specs) {
         type_from_words(p, &w, type);
     }
     type->is_const = is_const;
+    type->is_atomic = is_atomic;
     specs->mode = p->mode;
     p->mode = 0;
 }
@@ -1012,7 +1032,10 @@ static AstType *parse_declarator(Parser *p, AstType *base, DeclName *out, Declar
         ptr->pointee = type;
         for (;;) {
             if (match(p, TOKEN_CONST)) ptr->is_const = true;
-            else if (is_ignored_word(p->current)) advance(p);
+            else if (token_is(p->current, "_Atomic")) {
+                ptr->is_atomic = true;
+                advance(p);
+            } else if (is_ignored_word(p->current)) advance(p);
             else if (is_attribute_start(p->current)) skip_attributes(p, "a pointer; write it after the name");
             else break;
         }

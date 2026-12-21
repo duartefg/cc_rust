@@ -784,6 +784,138 @@ static void emit_asm(CodegenCtx *cg, MirRvalue rhs) {
     }
 }
 
+// Register `reg` (as in ASM_REGS) in `size` bytes, and the suffix of an instruction on that size
+static const char *sized_reg(int reg, size_t size) { return asm_reg(reg, (int)size); }
+static char size_suffix(size_t size) { return size == 1 ? 'b' : size == 2 ? 'w' : size == 4 ? 'l' : 'q'; }
+
+enum { R_AX = 0, R_CX = 1, R_DX = 2, R_SI = 6, R_DI = 7 };
+
+// A gcc atomic built-in (HirAtomicOp), expanded. The arguments are put on the stack like those
+// of a call, then the pointer goes in %rdi and the next two in %rsi and %rdx. The result is
+// in %rax. A `lock` instruction, or `xchg` with memory, is a full barrier, as `mfence` is, so
+// every memory order gets the strongest one.
+static void emit_atomic(CodegenCtx *cg, MirPlace lhs, const HirType *lhs_ty, MirRvalue rhs) {
+    FILE *out = cg->out;
+    int op = rhs.call.atomic_op, n = rhs.call.arg_count;
+    size_t area = align_up(8 * (size_t)n, 16);
+    if (area > 0) fprintf(out, "    subq $%zu, %%rsp\n", area);
+    for (int i = 0; i < n; i++) emit_arg_to_stack(cg, rhs.call.args[i], 8 * (size_t)i);
+    static const char *const arg_regs[] = { "%rdi", "%rsi", "%rdx" };
+    for (int i = 0; i < n && i < 3; i++) fprintf(out, "    movq %d(%%rsp), %s\n", 8 * i, arg_regs[i]);
+    if (area > 0) fprintf(out, "    addq $%zu, %%rsp\n", area);
+
+    const HirType *t = n > 0 && rhs.call.args[0].type && rhs.call.args[0].type->kind == HIR_TY_POINTER
+                           ? rhs.call.args[0].type->pointee : NULL;
+    size_t z = op == ATOMIC_TEST_AND_SET || op == ATOMIC_CLEAR || !t ? 1 : t->size;
+    char s = size_suffix(z);
+    const char *ax = sized_reg(R_AX, z), *cx = sized_reg(R_CX, z), *dx = sized_reg(R_DX, z), *si = sized_reg(R_SI, z);
+    int label = cg->asm_count++;
+    switch (op) {
+        case ATOMIC_LOAD_N:
+            fprintf(out, "    mov%c (%%rdi), %s\n", s, ax);
+            break;
+        case ATOMIC_STORE_N:
+            fprintf(out, "    xchg%c %s, (%%rdi)\n", s, si);
+            break;
+        case ATOMIC_EXCHANGE_N:
+            fprintf(out, "    movq %%rsi, %%rax\n");
+            fprintf(out, "    xchg%c %s, (%%rdi)\n", s, ax);
+            break;
+        case ATOMIC_ASSIGN:
+            fprintf(out, "    movq %%rsi, %%rax\n");
+            fprintf(out, "    xchg%c %s, (%%rdi)\n", s, ax);
+            fprintf(out, "    movq %%rsi, %%rax\n");
+            break;
+        case ATOMIC_RELEASE:
+            fprintf(out, "    xorl %%eax, %%eax\n");
+            fprintf(out, "    xchg%c %s, (%%rdi)\n", s, ax);
+            break;
+        case ATOMIC_CMPXCHG_N:
+        case ATOMIC_CMPXCHG:
+            // On failure, what was there goes to `*expected`
+            if (op == ATOMIC_CMPXCHG) fprintf(out, "    mov%c (%%rdx), %s\n", s, dx);
+            fprintf(out, "    mov%c (%%rsi), %s\n", s, ax);
+            fprintf(out, "    lock cmpxchg%c %s, (%%rdi)\n", s, dx);
+            fprintf(out, "    sete %%cl\n");
+            fprintf(out, "    je .Latomic%d\n", label);
+            fprintf(out, "    mov%c %s, (%%rsi)\n", s, ax);
+            fprintf(out, ".Latomic%d:\n", label);
+            fprintf(out, "    movzbl %%cl, %%eax\n");
+            break;
+        case ATOMIC_BOOL_CAS:
+        case ATOMIC_VAL_CAS:
+            fprintf(out, "    movq %%rsi, %%rax\n");
+            fprintf(out, "    lock cmpxchg%c %s, (%%rdi)\n", s, dx);
+            if (op == ATOMIC_BOOL_CAS) {
+                fprintf(out, "    sete %%al\n");
+                fprintf(out, "    movzbl %%al, %%eax\n");
+            }
+            break;
+        case ATOMIC_LOAD:
+            fprintf(out, "    mov%c (%%rdi), %s\n", s, ax);
+            fprintf(out, "    mov%c %s, (%%rsi)\n", s, ax);
+            break;
+        case ATOMIC_STORE:
+            fprintf(out, "    mov%c (%%rsi), %s\n", s, ax);
+            fprintf(out, "    xchg%c %s, (%%rdi)\n", s, ax);
+            break;
+        case ATOMIC_EXCHANGE:
+            fprintf(out, "    mov%c (%%rsi), %s\n", s, ax);
+            fprintf(out, "    xchg%c %s, (%%rdi)\n", s, ax);
+            fprintf(out, "    mov%c %s, (%%rdx)\n", s, ax);
+            break;
+        case ATOMIC_TEST_AND_SET:
+            fprintf(out, "    movl $1, %%eax\n");
+            fprintf(out, "    xchgb %%al, (%%rdi)\n");
+            fprintf(out, "    testb %%al, %%al\n");
+            fprintf(out, "    setne %%al\n");
+            fprintf(out, "    movzbl %%al, %%eax\n");
+            break;
+        case ATOMIC_CLEAR:
+            fprintf(out, "    xorl %%eax, %%eax\n");
+            fprintf(out, "    xchgb %%al, (%%rdi)\n");
+            break;
+        case ATOMIC_FENCE:
+            fprintf(out, "    mfence\n");
+            break;
+        case ATOMIC_SIGNAL_FENCE:
+            break;
+        case ATOMIC_FETCH_ADD: case ATOMIC_ADD_FETCH: case ATOMIC_FETCH_SUB: case ATOMIC_SUB_FETCH: {
+            // Pointers are added to as integers, as in gcc: the value counts bytes
+            bool is_sub = op == ATOMIC_FETCH_SUB || op == ATOMIC_SUB_FETCH;
+            fprintf(out, "    movq %%rsi, %%rax\n");
+            if (is_sub) fprintf(out, "    negq %%rax\n");
+            fprintf(out, "    lock xadd%c %s, (%%rdi)\n", s, ax);
+            if (op == ATOMIC_ADD_FETCH) fprintf(out, "    addq %%rsi, %%rax\n");
+            if (op == ATOMIC_SUB_FETCH) fprintf(out, "    subq %%rsi, %%rax\n");
+            break;
+        }
+        default: {   // `&`, `|`, `^` and nand: a loop until `cmpxchg` puts in the new value
+            int base = op >= ATOMIC_AND_FETCH ? op - (ATOMIC_AND_FETCH - ATOMIC_FETCH_AND) : op;
+            bool wants_new = op >= ATOMIC_AND_FETCH;
+            const char *insn = base == ATOMIC_FETCH_OR ? "orq" : base == ATOMIC_FETCH_XOR ? "xorq" : "andq";
+            fprintf(out, "    mov%c (%%rdi), %s\n", s, ax);
+            fprintf(out, ".Latomic%d:\n", label);
+            fprintf(out, "    movq %%rax, %%rcx\n");
+            fprintf(out, "    %s %%rsi, %%rcx\n", insn);
+            if (base == ATOMIC_FETCH_NAND) fprintf(out, "    notq %%rcx\n");
+            fprintf(out, "    lock cmpxchg%c %s, (%%rdi)\n", s, cx);
+            fprintf(out, "    jne .Latomic%d\n", label);
+            if (wants_new) fprintf(out, "    movq %%rcx, %%rax\n");
+            break;
+        }
+    }
+    (void)si;
+    if (!lhs_ty || lhs_ty->kind == HIR_TY_VOID) return;
+    // Extended to 64 bits by the result's signedness, as other values are
+    if (lhs_ty->size < 8 && lhs_ty->kind != HIR_TY_BOOL) {
+        bool uns = is_unsigned_like(lhs_ty);
+        if (lhs_ty->size == 4) fprintf(out, uns ? "    movl %%eax, %%eax\n" : "    movslq %%eax, %%rax\n");
+        else fprintf(out, "    mov%c%cq %s, %%rax\n", uns ? 'z' : 's', size_suffix(lhs_ty->size), sized_reg(R_AX, lhs_ty->size));
+    }
+    emit_store_place(cg, lhs, lhs_ty);
+}
+
 static void emit_call(CodegenCtx *cg, MirPlace lhs, const HirType *lhs_ty, MirRvalue rhs) {
     int argc = rhs.call.arg_count;
     ArgLoc *locs = calloc(argc > 0 ? (size_t)argc : 1, sizeof(ArgLoc));
@@ -1215,6 +1347,7 @@ static void emit_stmt(CodegenCtx *cg, MirStmt stmt) {
 
         case MIR_RV_CALL:
             if (rhs.call.asm_info) emit_asm(cg, rhs);
+            else if (rhs.call.atomic_op) emit_atomic(cg, lhs, lhs_ty, rhs);
             else emit_call(cg, lhs, lhs_ty, rhs);
             break;
     }

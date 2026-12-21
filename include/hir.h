@@ -56,6 +56,7 @@ typedef struct {
 struct HirType {
     HirTypeKind kind;
     bool is_const;
+    bool is_atomic;     // `_Atomic`: assignments and `++` change it atomically
     bool is_unsigned;   // Integer kinds only
     bool is_twin;       // `signed char` or `long long`: the same as `char` or `long`, except to `_Generic`
     size_t size;
@@ -141,6 +142,32 @@ typedef struct {
     long long imm;
 } HirAsmOperand;
 
+// A gcc built-in for atomic operations: `__atomic_*` and `__sync_*`. It is a call to the
+// built-in, which the safety checks see as a function without a body, and codegen expands.
+typedef enum {
+    ATOMIC_NONE = 0,
+    ATOMIC_LOAD_N,         // (p, order) -> *p
+    ATOMIC_STORE_N,        // (p, value, order)
+    ATOMIC_EXCHANGE_N,     // (p, value, order) -> the old *p
+    ATOMIC_CMPXCHG_N,      // (p, expected *, desired, weak, order, order) -> whether it was set
+    ATOMIC_LOAD,           // (p, result *, order): any type of 1, 2, 4 or 8 bytes
+    ATOMIC_STORE,          // (p, value *, order)
+    ATOMIC_EXCHANGE,       // (p, value *, result *, order)
+    ATOMIC_CMPXCHG,        // (p, expected *, desired *, weak, order, order) -> whether it was set
+    ATOMIC_FETCH_ADD, ATOMIC_FETCH_SUB, ATOMIC_FETCH_AND,   // (p, value[, order]) -> the old *p
+    ATOMIC_FETCH_OR, ATOMIC_FETCH_XOR, ATOMIC_FETCH_NAND,
+    ATOMIC_ADD_FETCH, ATOMIC_SUB_FETCH, ATOMIC_AND_FETCH,   // (p, value[, order]) -> the new *p
+    ATOMIC_OR_FETCH, ATOMIC_XOR_FETCH, ATOMIC_NAND_FETCH,
+    ATOMIC_TEST_AND_SET,   // (p, order) -> whether the byte at p was set; sets it
+    ATOMIC_CLEAR,          // (p, order): clears the byte at p
+    ATOMIC_FENCE,          // (order)
+    ATOMIC_SIGNAL_FENCE,   // (order): nothing to do, as code is not moved across calls
+    ATOMIC_BOOL_CAS,       // (p, old, new) -> whether it was set
+    ATOMIC_VAL_CAS,        // (p, old, new) -> the old *p
+    ATOMIC_RELEASE,        // (p): stores 0
+    ATOMIC_ASSIGN          // (p, value) -> value: `x = value` to an `_Atomic` `x`
+} HirAtomicOp;
+
 // `__asm__` in a function. It is a call (to `__asm__`) whose arguments are the operands,
 // so that the analyses treat it as one: it borrows them, and writes through the outputs.
 typedef struct HirAsm {
@@ -214,6 +241,7 @@ typedef struct HirExpr {
             bool has_varargs;
             bool is_noreturn;      // The function is declared never to return
             const struct HirAsm *asm_info; // `__asm__`, which this call stands for; else NULL
+            int atomic_op;         // A HirAtomicOp, for a built-in such as `__atomic_load_n`
         } call;
 
         struct {

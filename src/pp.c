@@ -53,6 +53,27 @@ static const char PREDEFINED[] =
     "#define __SIZEOF_LONG__ 8\n"
     "#define __SIZEOF_LONG_LONG__ 8\n"
     "#define __SIZEOF_POINTER__ 8\n"
+    "#define __ATOMIC_RELAXED 0\n"
+    "#define __ATOMIC_CONSUME 1\n"
+    "#define __ATOMIC_ACQUIRE 2\n"
+    "#define __ATOMIC_RELEASE 3\n"
+    "#define __ATOMIC_ACQ_REL 4\n"
+    "#define __ATOMIC_SEQ_CST 5\n"
+    "#define __GCC_ATOMIC_BOOL_LOCK_FREE 2\n"
+    "#define __GCC_ATOMIC_CHAR_LOCK_FREE 2\n"
+    "#define __GCC_ATOMIC_CHAR16_T_LOCK_FREE 2\n"
+    "#define __GCC_ATOMIC_CHAR32_T_LOCK_FREE 2\n"
+    "#define __GCC_ATOMIC_WCHAR_T_LOCK_FREE 2\n"
+    "#define __GCC_ATOMIC_SHORT_LOCK_FREE 2\n"
+    "#define __GCC_ATOMIC_INT_LOCK_FREE 2\n"
+    "#define __GCC_ATOMIC_LONG_LOCK_FREE 2\n"
+    "#define __GCC_ATOMIC_LLONG_LOCK_FREE 2\n"
+    "#define __GCC_ATOMIC_POINTER_LOCK_FREE 2\n"
+    "#define __GCC_ATOMIC_TEST_AND_SET_TRUEVAL 1\n"
+    "#define __GCC_HAVE_SYNC_COMPARE_AND_SWAP_1 1\n"
+    "#define __GCC_HAVE_SYNC_COMPARE_AND_SWAP_2 1\n"
+    "#define __GCC_HAVE_SYNC_COMPARE_AND_SWAP_4 1\n"
+    "#define __GCC_HAVE_SYNC_COMPARE_AND_SWAP_8 1\n"
     "#define __SIZEOF_FLOAT__ 4\n"
     "#define __SIZEOF_DOUBLE__ 8\n"
     "#define __SIZEOF_LONG_DOUBLE__ 16\n"
@@ -1035,7 +1056,18 @@ static PPToken eval_has_include(Preprocessor *pp, const PPToken *name, bool is_n
 
 // The built-in functions and types this compiler has, for `__has_builtin`
 static const char *const BUILTINS[] = {
-    "__builtin_unreachable", "__builtin_trap", "__builtin_expect", "__builtin_constant_p", "__builtin_ia32_pause", "__builtin_offsetof", "__builtin_va_list",
+    "__builtin_unreachable", "__builtin_trap", "__builtin_expect", "__builtin_constant_p", "__builtin_ia32_pause",
+    "__builtin_offsetof", "__builtin_va_list",
+    "__atomic_load_n", "__atomic_store_n", "__atomic_exchange_n", "__atomic_compare_exchange_n", "__atomic_load",
+    "__atomic_store", "__atomic_exchange", "__atomic_compare_exchange", "__atomic_fetch_add", "__atomic_add_fetch",
+    "__sync_fetch_and_add", "__sync_add_and_fetch", "__atomic_fetch_sub", "__atomic_sub_fetch",
+    "__sync_fetch_and_sub", "__sync_sub_and_fetch", "__atomic_fetch_and", "__atomic_and_fetch",
+    "__sync_fetch_and_and", "__sync_and_and_fetch", "__atomic_fetch_or", "__atomic_or_fetch", "__sync_fetch_and_or",
+    "__sync_or_and_fetch", "__atomic_fetch_xor", "__atomic_xor_fetch", "__sync_fetch_and_xor",
+    "__sync_xor_and_fetch", "__atomic_fetch_nand", "__atomic_nand_fetch", "__sync_fetch_and_nand",
+    "__sync_nand_and_fetch", "__atomic_test_and_set", "__atomic_clear", "__atomic_thread_fence",
+    "__atomic_signal_fence", "__atomic_always_lock_free", "__atomic_is_lock_free", "__sync_bool_compare_and_swap",
+    "__sync_val_compare_and_swap", "__sync_lock_test_and_set", "__sync_lock_release", "__sync_synchronize",
 };
 
 // `__has_builtin(name)`, read raw from the queue

@@ -67,6 +67,7 @@ typedef struct AstEnum {
 typedef struct AstType {
     AstTypeKind kind;
     bool is_const;
+    bool is_atomic;                // `_Atomic`
     bool is_unsigned;              // Integer kinds only
     bool is_twin;                  // `signed char` or `long long`, see HirType
     bool is_union;                 // TYPE_STRUCT: `union T`

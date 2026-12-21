@@ -84,6 +84,7 @@ typedef struct {
             const HirType *result_type;
             uint64_t borrowed;     // Bit i: argument i is only borrowed, the caller still owns it
             const struct HirAsm *asm_info; // `__asm__` (see HirAsm); else NULL
+            int atomic_op;         // A HirAtomicOp: codegen expands the built-in
         } call;
     };
 } MirRvalue;
