@@ -970,7 +970,8 @@ static void lower_stmt(MirBuilder *b, const HirStmt *stmt) {
                     .switch_int = {
                         .cond = { .kind = MIR_OP_COPY, .type = int_ty, .place = { .local = cmp_tmp } },
                         .then_bb = case_bbs[c],
-                        .else_bb = next_check_bb
+                        .else_bb = next_check_bb,
+                        .is_case = true
                     }
                 });
 

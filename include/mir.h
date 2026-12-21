@@ -131,6 +131,8 @@ typedef struct {
             MirOperand cond;
             MirBlockId then_bb;
             MirBlockId else_bb;
+            bool is_case;      // Tests one `case` of a `switch`: the block's last statement
+                               // compares, and only `else_bb` goes on to the next one
         } switch_int;
         MirOperand return_val; // Valid if has_return_val == true
     };

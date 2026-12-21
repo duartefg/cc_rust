@@ -966,6 +966,118 @@ static void emit_stmt(CodegenCtx *cg, MirStmt stmt) {
     }
 }
 
+// ----------------------------------------------------------------------------
+// `switch`
+// ----------------------------------------------------------------------------
+//
+// The MIR tests the cases of a `switch` one after another, each in its own block. Here the
+// whole chain becomes one dispatch: jump tables where the values are close together, and a
+// binary search between them.
+
+#define FEW_CASES 4        // At most this many are compared in turn
+#define TABLE_SPREAD 4     // A table has at most this many entries per case
+
+typedef struct {
+    long long val;
+    MirBlockId target;
+} SwitchCase;
+
+static int compare_cases(const void *a, const void *b) {
+    long long x = ((const SwitchCase *)a)->val, y = ((const SwitchCase *)b)->val;
+    return (x > y) - (x < y);
+}
+
+// Whether `bb` ends by testing a `case`
+static bool is_case_test(const MirBasicBlock *bb) {
+    if (bb->terminator.kind != MIR_TERM_SWITCH_INT || !bb->terminator.switch_int.is_case || bb->stmt_count == 0) {
+        return false;
+    }
+    const MirStmt *st = &bb->stmts[bb->stmt_count - 1];
+    return st->kind == MIR_STMT_ASSIGN && st->assign.rhs.kind == MIR_RV_BINARY &&
+           st->assign.rhs.binary.op == TOKEN_EQUAL_EQUAL && st->assign.rhs.binary.rhs.kind == MIR_OP_CONST_INT;
+}
+
+// The test after `bb` in its chain, or NULL. A block with more in it than the test, such as
+// an inserted `free()`, is on its own.
+static const MirBasicBlock *next_case_test(const MirBody *body, const MirBasicBlock *bb) {
+    const MirBasicBlock *next = &body->blocks[bb->terminator.switch_int.else_bb];
+    return next->stmt_count == 1 && is_case_test(next) ? next : NULL;
+}
+
+// Compares %rax with `val`; changes %rcx
+static void emit_compare_const(CodegenCtx *cg, long long val) {
+    if (val >= INT32_MIN && val <= INT32_MAX) {
+        fprintf(cg->out, "    cmpq $%lld, %%rax\n", val);
+    } else {
+        fprintf(cg->out, "    movabsq $%lld, %%rcx\n", val);
+        fprintf(cg->out, "    cmpq %%rcx, %%rax\n");
+    }
+}
+
+// Jumps to the target of the value in %rax among the `n` cases, which are in order
+static void emit_dispatch(CodegenCtx *cg, const SwitchCase *cases, int n, MirBlockId otherwise) {
+    const char *name = cg->body->name;
+    if (n <= FEW_CASES) {
+        for (int i = 0; i < n; i++) {
+            emit_compare_const(cg, cases[i].val);
+            fprintf(cg->out, "    je .L_%s_bb%u\n", name, cases[i].target);
+        }
+        fprintf(cg->out, "    jmp .L_%s_bb%u\n", name, otherwise);
+        return;
+    }
+
+    unsigned long long last = (unsigned long long)cases[n - 1].val - (unsigned long long)cases[0].val;
+    int label = cg->label_count++;
+    if (last / TABLE_SPREAD >= (unsigned long long)n) {
+        int half = n / 2;
+        emit_compare_const(cg, cases[half].val);
+        fprintf(cg->out, "    jge .L_%s_switch%d\n", name, label);
+        emit_dispatch(cg, cases, half, otherwise);
+        fprintf(cg->out, ".L_%s_switch%d:\n", name, label);
+        emit_dispatch(cg, cases + half, n - half, otherwise);
+        return;
+    }
+
+    // The table holds the distance of each target from the table itself
+    fprintf(cg->out, "    movabsq $%lld, %%rcx\n", cases[0].val);
+    fprintf(cg->out, "    subq %%rcx, %%rax\n");
+    fprintf(cg->out, "    cmpq $%llu, %%rax\n", last);
+    fprintf(cg->out, "    ja .L_%s_bb%u\n", name, otherwise);
+    fprintf(cg->out, "    leaq .L_%s_switch%d(%%rip), %%rcx\n", name, label);
+    fprintf(cg->out, "    movslq (%%rcx,%%rax,4), %%rax\n");
+    fprintf(cg->out, "    addq %%rcx, %%rax\n");
+    fprintf(cg->out, "    jmp *%%rax\n");
+    fprintf(cg->out, "    .section .rodata\n    .balign 4\n.L_%s_switch%d:\n", name, label);
+    int next = 0;
+    for (unsigned long long v = 0; v <= last; v++) {
+        bool is_case = (unsigned long long)cases[next].val - (unsigned long long)cases[0].val == v;
+        fprintf(cg->out, "    .long .L_%s_bb%u-.L_%s_switch%d\n", name,
+                is_case ? cases[next].target : otherwise, name, label);
+        next += is_case;
+    }
+    fprintf(cg->out, "    .text\n");
+}
+
+// Emits the chain of case tests that starts at the end of `first`, and marks its other
+// blocks in `is_done`
+static void emit_switch(CodegenCtx *cg, const MirBasicBlock *first, bool *is_done) {
+    int n = 0;
+    for (const MirBasicBlock *bb = first; bb; bb = next_case_test(cg->body, bb)) n++;
+    SwitchCase *cases = malloc((size_t)n * sizeof(SwitchCase));
+    const MirBasicBlock *last = first;
+    n = 0;
+    for (const MirBasicBlock *bb = first; bb; bb = next_case_test(cg->body, bb)) {
+        cases[n++] = (SwitchCase){ bb->stmts[bb->stmt_count - 1].assign.rhs.binary.rhs.int_val,
+                                   bb->terminator.switch_int.then_bb };
+        if (bb != first) is_done[bb - cg->body->blocks] = true;
+        last = bb;
+    }
+    qsort(cases, (size_t)n, sizeof(SwitchCase), compare_cases);
+    emit_load_operand(cg, first->stmts[first->stmt_count - 1].assign.rhs.binary.lhs);
+    emit_dispatch(cg, cases, n, last->terminator.switch_int.else_bb);
+    free(cases);
+}
+
 static void emit_terminator(CodegenCtx *cg, MirTerminator term) {
     switch (term.kind) {
         case MIR_TERM_NONE:
@@ -1164,14 +1276,19 @@ static void emit_function(CodegenCtx *cg, const MirBody *body) {
     free(plocs);
 
     // Emit each MIR basic block in sequence
+    bool *is_done = calloc((size_t)body->block_count + 1, sizeof(bool));   // Part of a `switch` before
     for (uint32_t b = 0; b < body->block_count; b++) {
         const MirBasicBlock *bb = &body->blocks[b];
+        if (is_done[b]) continue;
+        bool is_switch = is_case_test(bb);
         fprintf(cg->out, ".L_%s_bb%u:\n", body->name, bb->id);
-        for (int s = 0; s < bb->stmt_count; s++) {
+        for (int s = 0; s < bb->stmt_count - is_switch; s++) {
             emit_stmt(cg, bb->stmts[s]);
         }
-        emit_terminator(cg, bb->terminator);
+        if (is_switch) emit_switch(cg, bb, is_done);
+        else           emit_terminator(cg, bb->terminator);
     }
+    free(is_done);
 
     fprintf(cg->out, ".L_%s_epilogue:\n", body->name);
     if (cg->entry_off) fprintf(cg->out, "    movq %d(%%rbp), %%r10\n", cg->entry_off);
