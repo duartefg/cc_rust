@@ -36,13 +36,23 @@ typedef struct {
     int count;
 } ParamMembers;
 
+// Where pointers may be stored: bytes `lo` to `hi` of any struct of type `def`, or, if that is
+// NULL, of anything else
+typedef struct {
+    const HirStructDef *def;
+    size_t lo, hi;
+} Stored;
+
 // What a function of this file does with the members of what its parameters point to
 typedef struct {
     ParamMembers freed;    // The memory they led to at the start is freed, or may be moved
     ParamMembers dangling; // At the end, they still point to freed memory
+    ParamMembers used;     // The memory they led to at the start is used or freed, if they are not null
     ParamMembers nulled;   // At the end, they are null
     ParamMembers result;   // The result is one of these, or was computed from it
-    bool changes_nothing;  // Stores no pointers in memory, and neither do the functions it calls
+    Stored stored[MAX_SUMMARY];   // Where it may store pointers, also in functions that it calls
+    int stored_count;
+    bool stores_little;    // `stored` is all
 } Summary;
 
 // What is known at one place in a function. All but `freed` holds on every path to it.
@@ -51,8 +61,10 @@ typedef struct {
     uint64_t gone;         // Per member: what it points to has been freed, or it is null
     uint64_t freed;        // It has been freed on some path
     uint64_t null;         // It is null, so that `free()` does nothing
+    uint64_t maybe_null;   // NULL may have been stored in it through another pointer, on some path
     uint64_t moved;        // It has been passed to realloc(), and not been set since
     uint64_t original;     // It has not been set since the function started
+    uint64_t used;         // Its value at the start of the function has been used, or is null
     uint64_t was_gone;     // `gone`, `freed` for its value at the start of the function
     uint64_t was_freed;
     uint64_t was_moved;    // On some path
@@ -172,6 +184,7 @@ static void find_members(Ctx *cx) {
             for (int a = 0; rhs->kind == MIR_RV_CALL && a < rhs->call.arg_count; a++) add_operand(cx, rhs->call.args[a]);
             const Summary *sum = rhs->kind == MIR_RV_CALL ? find_summary(cx, rhs) : NULL;
             for (int k = 0; sum && k < sum->freed.count; k++) member_of_arg(cx, rhs, &sum->freed.items[k], true);
+            for (int k = 0; sum && k < sum->used.count; k++) member_of_arg(cx, rhs, &sum->used.items[k], true);
             for (int k = 0; sum && k < sum->nulled.count; k++) member_of_arg(cx, rhs, &sum->nulled.items[k], true);
             for (int k = 0; sum && k < sum->result.count; k++) member_of_arg(cx, rhs, &sum->result.items[k], true);
         }
@@ -223,8 +236,10 @@ static bool join_state(const MirBody *body, State *to, const State *from) {
     bool changed = keep_only(&to->gone, from->gone);
     changed |= add_all(&to->freed, from->freed);
     changed |= keep_only(&to->null, from->null);
+    changed |= add_all(&to->maybe_null, from->maybe_null);
     changed |= keep_only(&to->moved, from->moved);
     changed |= keep_only(&to->original, from->original);
+    changed |= keep_only(&to->used, from->used);
     changed |= keep_only(&to->was_gone, from->was_gone);
     changed |= add_all(&to->was_freed, from->was_freed);
     changed |= add_all(&to->was_moved, from->was_moved);
@@ -240,6 +255,31 @@ static bool join_state(const MirBody *body, State *to, const State *from) {
 
 // ---- Transfer ----
 
+static void member_name(const Ctx *cx, int m, char *out, size_t size) {
+    const char *base = cx->body->locals[cx->members[m].base].name;
+    if (cx->members[m].field) snprintf(out, size, "%s->%s", base, cx->members[m].field);
+    else                      snprintf(out, size, "*%s", base);
+}
+
+static void report_freed_at(const Ctx *cx, int m) {
+    char name[128], msg[400];
+    member_name(cx, m, name, sizeof(name));
+    snprintf(msg, sizeof(msg), "the memory of `%s` is freed or moved here", name);
+    diag_emit(cx->diag, DIAG_NOTE, cx->freed_at[m], msg, "freed or moved here");
+}
+
+// `callee` uses what member `m` points to, which is freed memory
+static void report_call(Ctx *cx, int m, const char *callee, Span span) {
+    MirLocalId base = cx->members[m].base;
+    if (!cx->diag || cx->reported[base]) return;
+    cx->reported[base] = true;
+    char name[128], msg[400];
+    member_name(cx, m, name, sizeof(name));
+    snprintf(msg, sizeof(msg), "`%s` uses or frees `%s` after it was freed", callee, name);
+    diag_emit(cx->diag, DIAG_ERROR, span, msg, "this memory may be gone");
+    report_freed_at(cx, m);
+}
+
 // Memory of member `stale - 1` is used through `local`: that is the base of the member itself
 // if it is read directly, as in `free(v->data)`
 static void report(Ctx *cx, uint8_t stale, MirLocalId local, Span span, bool is_free) {
@@ -249,10 +289,8 @@ static void report(Ctx *cx, uint8_t stale, MirLocalId local, Span span, bool is_
     if (cx->reported[named]) return;
     cx->reported[named] = true;
     const Member *member = &cx->members[m];
-    const char *base = cx->body->locals[member->base].name;
     char name[128], msg[400];
-    if (member->field) snprintf(name, sizeof(name), "%s->%s", base, member->field);
-    else               snprintf(name, sizeof(name), "*%s", base);
+    member_name(cx, m, name, sizeof(name));
     if (cx->body->locals[named].is_temp || named == member->base) {
         snprintf(msg, sizeof(msg), is_free ? "`%s` is freed twice" : "use of `%s` after it was freed", name);
     } else {
@@ -260,15 +298,16 @@ static void report(Ctx *cx, uint8_t stale, MirLocalId local, Span span, bool is_
                  cx->body->locals[named].name, name);
     }
     diag_emit(cx->diag, DIAG_ERROR, span, msg, is_free ? "freed again here" : "this memory may be gone");
-    snprintf(msg, sizeof(msg), "the memory of `%s` is freed or moved here", name);
-    diag_emit(cx->diag, DIAG_NOTE, cx->freed_at[m], msg, "freed or moved here");
+    report_freed_at(cx, m);
 }
 
-static void check_place(Ctx *cx, const State *st, MirPlace p, Span span) {
-    if (p.deref) report(cx, st->stale[p.local], p.local, span, false);
+static void check_place(Ctx *cx, State *st, MirPlace p, Span span) {
+    if (!p.deref) return;
+    st->used |= st->holds[p.local] & st->original;
+    report(cx, st->stale[p.local], p.local, span, false);
 }
 
-static void check_operand(Ctx *cx, const State *st, MirOperand op, Span span) {
+static void check_operand(Ctx *cx, State *st, MirOperand op, Span span) {
     if (op.kind == MIR_OP_COPY) check_place(cx, st, op.place, span);
 }
 
@@ -286,8 +325,10 @@ static void free_member(Ctx *cx, State *st, int m, Span span) {
     uint64_t bit = (uint64_t)1 << m;
     if (st->null & bit) return;
     make_stale(cx, st, m, span);
+    if (st->maybe_null & bit) return;   // Then this may do nothing, and so may the next free()
     st->gone |= bit;
     st->freed |= bit;
+    st->used |= st->original & bit;
     st->was_gone |= st->original & bit;
     st->was_freed |= st->original & bit;
 }
@@ -297,9 +338,22 @@ static void forget_members(Ctx *cx, State *st, uint64_t set) {
     st->gone &= ~set;
     st->freed &= ~set;
     st->null &= ~set;
+    st->maybe_null &= ~set;
     st->moved &= ~set;
     st->original &= ~set;
     for (uint32_t l = 0; l < cx->body->local_count; l++) st->holds[l] &= ~set;
+}
+
+// The members that a store may change. Offsets can only be compared in structs of the same
+// type: after `char **q = &v->data;`, `*q` is `v->data`.
+static uint64_t stored_members(const Ctx *cx, Stored to) {
+    uint64_t set = 0;
+    for (int k = 0; k < cx->member_count; k++) {
+        const HirType *in = cx->body->locals[cx->members[k].base].type->pointee;
+        bool is_same = to.def && in->kind == HIR_TY_STRUCT && in->struct_def == to.def;
+        if (!is_same || (cx->members[k].offset < to.hi && to.lo < cx->members[k].offset + 8)) set |= (uint64_t)1 << k;
+    }
+    return set;
 }
 
 static void set_null(State *st, int m) {
@@ -317,17 +371,11 @@ static void store(Ctx *cx, State *st, MirPlace p, bool is_null, Span span) {
         make_stale(cx, st, m, span);
         st->was_moved |= st->original & (uint64_t)1 << m;
     }
-    uint64_t set = 0;
     const HirType *in = cx->body->locals[p.local].type->pointee;
-    for (int k = 0; k < cx->member_count; k++) {
-        // Offsets can only be compared in structs of the same type: `char **q = &v->data;`
-        const HirType *other = cx->body->locals[cx->members[k].base].type->pointee;
-        bool is_same = cx->members[k].base == cx->same_as[p.local] ||
-                       (in->kind == HIR_TY_STRUCT && other->kind == HIR_TY_STRUCT && in->struct_def == other->struct_def);
-        if (!is_same) set |= (uint64_t)1 << k;
-        else if (cx->members[k].offset < hi && lo < cx->members[k].offset + 8) set |= (uint64_t)1 << k;
-    }
+    uint64_t set = stored_members(cx, (Stored){ in->kind == HIR_TY_STRUCT ? in->struct_def : NULL, lo, hi });
+    if (m >= 0) set |= (uint64_t)1 << m;
     forget_members(cx, st, set);
+    if (is_null) st->maybe_null |= m >= 0 ? set & ~((uint64_t)1 << m) : set;
     if (is_null && m >= 0) set_null(st, m);
 }
 
@@ -354,7 +402,10 @@ static Value call_transfer(Ctx *cx, State *st, const MirRvalue *rhs, Span span) 
         MirOperand arg = rhs->call.args[a];
         check_operand(cx, st, arg, span);
         bool is_vararg = rhs->call.has_varargs && a >= rhs->call.fixed_arg_count;
-        if (!is_vararg) report(cx, read_operand(cx, st, arg).stale, arg.place.local, span, is_free);
+        if (is_vararg) continue;
+        Value v = read_operand(cx, st, arg);
+        report(cx, v.stale, arg.place.local, span, is_free);
+        if (find_summary(cx, rhs) == NULL && !rhs->call.is_indirect && mir_is_harmless_libc(rhs)) st->used |= v.holds & st->original;
     }
     if (is_free || is_call_of(rhs, "realloc")) {
         uint64_t set = rhs->call.arg_count > 0 ? read_operand(cx, st, rhs->call.args[0]).holds : 0;
@@ -370,6 +421,12 @@ static Value call_transfer(Ctx *cx, State *st, const MirRvalue *rhs, Span span) 
         if (!mir_is_harmless_libc(rhs)) forget_members(cx, st, ~(uint64_t)0);
         return result;
     }
+    for (int k = 0; k < sum->used.count; k++) {
+        int m = member_of_arg(cx, rhs, &sum->used.items[k], false);
+        if (m < 0) continue;
+        if (st->gone & st->freed & (uint64_t)1 << m) report_call(cx, m, rhs->call.func_name, span);
+        st->used |= st->original & (uint64_t)1 << m;
+    }
     for (int k = 0; k < sum->freed.count; k++) {
         int m = member_of_arg(cx, rhs, &sum->freed.items[k], false);
         if (m < 0 || st->null >> m & 1) continue;
@@ -377,7 +434,8 @@ static Value call_transfer(Ctx *cx, State *st, const MirRvalue *rhs, Span span) 
         if (st->original >> m & 1) st->was_moved |= (uint64_t)1 << m;
     }
     uint64_t was_null = st->null;
-    if (!sum->changes_nothing) forget_members(cx, st, ~(uint64_t)0);
+    if (!sum->stores_little) forget_members(cx, st, ~(uint64_t)0);
+    for (int k = 0; k < sum->stored_count; k++) forget_members(cx, st, stored_members(cx, sum->stored[k]));
     for (int k = 0; k < sum->dangling.count; k++) {
         int m = member_of_arg(cx, rhs, &sum->dangling.items[k], false);
         if (m < 0 || was_null >> m & 1) continue;
@@ -512,44 +570,51 @@ static void add_members(const Ctx *cx, ParamMembers *out, uint64_t set) {
     }
 }
 
-static bool changes_pointers(const Ctx *cx) {
+static bool add_stored(Summary *out, Stored to) {
+    for (int k = 0; k < out->stored_count; k++) {
+        Stored *old = &out->stored[k];
+        if (old->def == to.def && (!to.def || (old->lo <= to.lo && to.hi <= old->hi))) return true;
+    }
+    if (out->stored_count == MAX_SUMMARY) return false;
+    out->stored[out->stored_count++] = to;
+    return true;
+}
+
+// Finds where the function may store pointers. Returns false if that can be anywhere.
+static bool find_stored(const Ctx *cx, Summary *out) {
     for (uint32_t b = 0; b < cx->body->block_count; b++) {
         const MirBasicBlock *bb = &cx->body->blocks[b];
         for (int i = 0; i < bb->stmt_count; i++) {
             const MirStmt *st = &bb->stmts[i];
             if (st->kind != MIR_STMT_ASSIGN) continue;
-            const HirType *ty = place_type(cx->body, st->assign.lhs);
-            if (st->assign.lhs.deref && (!ty || is_pointer(ty) || ty->kind == HIR_TY_STRUCT || ty->kind == HIR_TY_ARRAY)) return true;
+            MirPlace lhs = st->assign.lhs;
+            const HirType *ty = place_type(cx->body, lhs);
+            if (lhs.deref) {
+                if (!ty) return false;
+                if (is_pointer(ty) || ty->kind == HIR_TY_STRUCT || ty->kind == HIR_TY_ARRAY) {
+                    const HirType *in = cx->body->locals[lhs.local].type->pointee;
+                    size_t lo = lhs.field ? lhs.field->offset : 0;
+                    Stored to = { in->kind == HIR_TY_STRUCT ? in->struct_def : NULL, lo, lo + ty->size };
+                    if (!add_stored(out, to)) return false;
+                }
+            }
             const MirRvalue *rhs = &st->assign.rhs;
             if (rhs->kind != MIR_RV_CALL || is_call_of(rhs, "free") || is_call_of(rhs, "realloc")) continue;
             const Summary *sum = find_summary(cx, rhs);
-            if (sum ? !sum->changes_nothing : !mir_is_harmless_libc(rhs)) return true;
+            if (sum ? !sum->stores_little : !mir_is_harmless_libc(rhs)) return false;
+            for (int k = 0; sum && k < sum->stored_count; k++) {
+                if (!add_stored(out, sum->stored[k])) return false;
+            }
         }
     }
-    return false;
-}
-
-// Whether something is freed in `body` that the members could lead to, or handed out
-static bool is_relevant(const Ctx *cx) {
-    if (is_pointer(cx->body->return_type)) return true;
-    for (uint32_t b = 0; b < cx->body->block_count; b++) {
-        const MirBasicBlock *bb = &cx->body->blocks[b];
-        for (int i = 0; i < bb->stmt_count; i++) {
-            const MirRvalue *rhs = &bb->stmts[i].assign.rhs;
-            if (bb->stmts[i].kind != MIR_STMT_ASSIGN || rhs->kind != MIR_RV_CALL) continue;
-            if (is_call_of(rhs, "free") || is_call_of(rhs, "realloc")) return true;
-            const Summary *sum = find_summary(cx, rhs);
-            if (sum && sum->freed.count + sum->dangling.count > 0) return true;
-        }
-    }
-    return false;
+    return true;
 }
 
 static Summary check_body(const MirModule *mir, const Summary *summaries, const MirBody *body, DiagEngine *diag) {
     uint32_t n = body->block_count, locals = body->local_count;
     Ctx cx = { .mir = mir, .summaries = summaries, .body = body };
-    Summary out = { .changes_nothing = !changes_pointers(&cx) };
-    if (!is_relevant(&cx)) return out;
+    Summary out = {0};
+    out.stores_little = find_stored(&cx, &out);
     cx.same_as = malloc(((size_t)locals + 1) * sizeof(MirLocalId));
     cx.in_memory = calloc((size_t)locals + 1, sizeof(bool));
     cx.sets = calloc((size_t)locals + 1, sizeof(int));
@@ -561,7 +626,7 @@ static Summary check_body(const MirModule *mir, const Summary *summaries, const 
         for (uint32_t b = 0; b < n; b++) in[b] = new_state(body);
         in[0].is_reached = true;
         in[0].original = ~(uint64_t)0;
-        uint64_t gone = ~(uint64_t)0, freed = 0, still_freed = 0, moved = 0, dangling = ~(uint64_t)0, nulled = ~(uint64_t)0, result = ~(uint64_t)0;
+        uint64_t gone = ~(uint64_t)0, freed = 0, still_freed = 0, moved = 0, dangling = ~(uint64_t)0, nulled = ~(uint64_t)0, used = ~(uint64_t)0, result = ~(uint64_t)0;
         for (bool changed = true; changed;) {
             changed = false;
             for (uint32_t b = 0; b < n; b++) {
@@ -579,6 +644,7 @@ static Summary check_body(const MirModule *mir, const Summary *summaries, const 
                         if ((k == 0) == when) {
                             edge.gone |= null;
                             edge.null |= null;
+                            edge.used |= null & edge.original;
                             edge.was_gone |= null & edge.original;
                         }
                         changed |= join_state(body, &in[k == 0 ? bb->terminator.switch_int.then_bb
@@ -602,6 +668,7 @@ static Summary check_body(const MirModule *mir, const Summary *summaries, const 
             dangling &= cur.gone;
             still_freed |= cur.freed;
             nulled &= cur.null;
+            used &= cur.used;
             if (!bb->terminator.has_return_val) result = 0;
             else if (bb->terminator.return_val.kind != MIR_OP_CONST_INT) {   // `return NULL;` is fine
                 result &= read_operand(&cx, &cur, bb->terminator.return_val).holds;
@@ -611,6 +678,7 @@ static Summary check_body(const MirModule *mir, const Summary *summaries, const 
             uint64_t all = cx.member_count == 64 ? ~(uint64_t)0 : ((uint64_t)1 << cx.member_count) - 1;
             add_members(&cx, &out.freed, ((gone & freed) | moved) & all);
             add_members(&cx, &out.dangling, dangling & still_freed & all);
+            add_members(&cx, &out.used, used & all);
             add_members(&cx, &out.nulled, nulled & all);
             if (is_pointer(body->return_type)) add_members(&cx, &out.result, result & all);
         }
@@ -650,7 +718,8 @@ void mir_check_freed_members(const MirModule *mir, DiagEngine *diag) {
             Summary now = check_body(mir, summaries, mir->bodies[i], NULL);
             const Summary *was = &summaries[i];
             changed = changed || !same_members(&now.freed, &was->freed) || !same_members(&now.dangling, &was->dangling) ||
-                      !same_members(&now.nulled, &was->nulled) || !same_members(&now.result, &was->result) || now.changes_nothing != was->changes_nothing;
+                      !same_members(&now.nulled, &was->nulled) || !same_members(&now.result, &was->result) || now.stores_little != was->stores_little ||
+                      now.stored_count != was->stored_count || !same_members(&now.used, &was->used);
             summaries[i] = now;
         }
     }

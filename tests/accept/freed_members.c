@@ -15,6 +15,11 @@ static void all(struct T *t) { while (t) { struct T *next = t->next; free(t->dat
 static void reuse(struct T *t) { half(t); t->data = strdup("new"); if (t->data) t->data[0] = 'N'; }
 static int again(struct T *t) { char *p = t->data; int c = p ? p[0] : 0; clear(t); p = t->data; return c + (p == NULL); }
 static void other(struct T *a, struct T *b) { char *p = b->data; clear(a); if (p) p[0] = 'z'; }
+static int peek(struct T *t, int c) { return c && t->data ? t->data[0] : 0; }        // Not on every path
+static int unused(struct T *t) { half(t); int n = peek(t, 0); t->data = NULL; return n; }
+static void refill(struct T *t) { t->data = calloc(1, 4); }
+static void renewed(struct T *t) { half(t); refill(t); half(t); t->data = NULL; }
+static void maybe_same(struct T *t, struct T *u) { half(t); refill(u); half(t); t->data = NULL; }
 int main(void) {
     struct T *a = calloc(1, sizeof(*a)), *b = calloc(1, sizeof(*b));
     if (!a || !b) return 1;
@@ -23,6 +28,8 @@ int main(void) {
     if (b->data[0] != 'z') return 2;
     reuse(a); if (!a->data || a->data[0] != 'N') return 3;
     int r = again(a); if (r != 'N' + 1) return 4;
+    if (unused(a)) return 5;
+    renewed(a); maybe_same(a, a);
     maybe(b, 1); wipe(b);
     a->next = b; all(a);
     return 42;
