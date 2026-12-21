@@ -368,7 +368,8 @@ typedef enum {
     DECL_STRUCT,      // A struct or union definition
     DECL_ENUM,        // An enum definition
     DECL_TYPEDEF,
-    DECL_VAR          // Global variable
+    DECL_VAR,         // Global variable
+    DECL_STATIC_ASSERT  // `_Static_assert(cond, "message")`, at file scope, in a block or in a struct
 } AstDeclKind;
 
 typedef enum {
@@ -406,6 +407,11 @@ typedef struct AstDecl {
             AstType *target;
             AstAttr *attrs;
         } type_def;
+
+        struct {
+            AstExpr *cond;
+            AstExpr *message;  // EXPR_STRING_LIT, or NULL (C23 allows leaving it out)
+        } static_assert_decl;
 
         struct {
             AstType *type;

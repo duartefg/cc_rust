@@ -251,6 +251,8 @@ static const char *unsupported_attribute(Token name) {
 }
 
 static AstExpr *parse_constant_operand(Parser *p);
+static bool is_static_assert(Token tok);
+static void parse_static_assert(Parser *p);
 
 // `mode(HI)`: the type it is on becomes the integer or floating type of that machine mode.
 // Vector modes (`V4SF`) are not supported.
@@ -632,6 +634,11 @@ static void parse_struct_or_union(Parser *p, AstType *type) {
     while (!check(p, TOKEN_RBRACE) && !check(p, TOKEN_EOF)) {
         unsigned long before = p->tokens_consumed;
         Token start = p->current;
+        if (is_static_assert(p->current)) {
+            parse_static_assert(p);
+            ensure_progress(p, before);
+            continue;
+        }
         DeclSpecs fs;
         parse_decl_specs(p, &fs);
         if (fs.storage != STORAGE_NONE || fs.is_typedef) {
@@ -1740,6 +1747,30 @@ static AstExpr *parse_constant_operand(Parser *p) {
     return parse_expression_prec(p, PREC_ASSIGN + 1);
 }
 
+static bool is_static_assert(Token tok) {
+    return token_is(tok, "_Static_assert") || token_is(tok, "static_assert");
+}
+
+static AstExpr *parse_prefix(Parser *p);
+
+// `_Static_assert(cond, "message");`, which it adds to the pending declarations: checked
+// in order with the struct definitions around it
+static void parse_static_assert(Parser *p) {
+    AstDecl *d = ARENA_NEW(p->arena, AstDecl);
+    d->kind = DECL_STATIC_ASSERT;
+    d->span = p->current.span;
+    advance(p);
+    if (!consume(p, TOKEN_LPAREN, "expected `(` after `_Static_assert`", "expected `(`")) return;
+    d->static_assert_decl.cond = parse_constant_operand(p);
+    if (match(p, TOKEN_COMMA)) {
+        if (check(p, TOKEN_STRING)) d->static_assert_decl.message = parse_prefix(p);
+        else parser_error_at(p, p->current, "expected a string literal as the message", "expected a string");
+    }
+    consume(p, TOKEN_RPAREN, "expected `)` after `_Static_assert`", "expected `)`");
+    consume(p, TOKEN_SEMICOLON, "expected `;` after `_Static_assert(...)`", "expected `;`");
+    ARENA_VEC_PUSH(p->arena, p->pending, AstDecl *) = d;
+}
+
 // An initializer: an expression, or a list `{ 1, .x = 2, [3] = { 4, 5 } }`
 static AstExpr *parse_initializer(Parser *p) {
     if (!check(p, TOKEN_LBRACE)) return parse_assignment(p);
@@ -1922,6 +1953,14 @@ static AstStmt *parse_statement_node(Parser *p) {
         AstStmt *stmt = ARENA_NEW(p->arena, AstStmt);
         stmt->kind = STMT_BLOCK;
         stmt->span = p->previous.span;
+        return stmt;
+    }
+
+    if (is_static_assert(p->current)) {   // Goes before this empty statement, see parse_statement
+        AstStmt *stmt = ARENA_NEW(p->arena, AstStmt);
+        stmt->kind = STMT_BLOCK;
+        stmt->span = p->current.span;
+        parse_static_assert(p);
         return stmt;
     }
 
@@ -2178,6 +2217,11 @@ static AstDecl *new_decl(Parser *p, AstDeclKind kind, const DeclName *name) {
 // One declaration at file scope, which may declare several names (`int a, *b;`), or a
 // function definition. Its declarations go to `out`.
 static void parse_external_declaration(Parser *p, ArenaVec *out) {
+    if (is_static_assert(p->current)) {
+        parse_static_assert(p);
+        flush_pending(p, out);
+        return;
+    }
     DeclSpecs specs;
     p->is_noreturn = false;
     p->has_volatile = p->in_typedef;
@@ -2478,6 +2522,13 @@ static void print_expr(const AstExpr *e) {
 
 // A struct, union or enum definition
 static void print_tag_decl(const AstDecl *d, int depth) {
+    if (d->kind == DECL_STATIC_ASSERT) {
+        print_indent(depth);
+        printf("StaticAssert: ");
+        print_expr(d->static_assert_decl.cond);
+        printf("\n");
+        return;
+    }
     print_indent(depth);
     if (d->kind == DECL_ENUM) {
         printf("EnumDecl `%s` {\n", d->name ? d->name : "(anonymous)");
@@ -2614,7 +2665,7 @@ void ast_print(const AstTranslationUnit *tu) {
             printf("Typedef `%s` = ", d->name);
             print_type(d->type_def.target);
             printf(";\n\n");
-        } else if (d->kind == DECL_STRUCT || d->kind == DECL_ENUM) {
+        } else if (d->kind == DECL_STRUCT || d->kind == DECL_ENUM || d->kind == DECL_STATIC_ASSERT) {
             print_tag_decl(d, 0);
             printf("\n");
         } else if (d->kind == DECL_VAR) {

@@ -4058,8 +4058,20 @@ static void define_enum(TypeChecker *tc, const AstDecl *d) {
     }
 }
 
+// `_Static_assert(cond, "message")`: an error, with the message, if `cond` is 0
+static void check_static_assert(TypeChecker *tc, const AstDecl *d) {
+    long long value = 0;
+    if (!eval_int_constant(tc, d->static_assert_decl.cond, "`_Static_assert` condition", &value) || value) return;
+    const AstExpr *m = d->static_assert_decl.message;
+    char msg[320];
+    if (m) snprintf(msg, sizeof(msg), "static assertion failed: \"%.*s\"", m->str_len > 256 ? 256 : (int)m->str_len, m->str_val);
+    else snprintf(msg, sizeof(msg), "static assertion failed");
+    diag_emit(tc->diag, DIAG_ERROR, d->static_assert_decl.cond->span, msg, "this is 0");
+}
+
 static void define_tag(TypeChecker *tc, const AstDecl *d) {
-    if (d->kind == DECL_ENUM) define_enum(tc, d);
+    if (d->kind == DECL_STATIC_ASSERT) check_static_assert(tc, d);
+    else if (d->kind == DECL_ENUM) define_enum(tc, d);
     else define_struct(tc, d);
 }
 
@@ -4170,6 +4182,10 @@ HirModule *typeck_lower_ast(const AstTranslationUnit *tu, Arena *hir_arena,
     int fn_idx = 0;
     for (int i = 0; i < tu->decl_count; i++) {
         const AstDecl *d = tu->decls[i];
+        if (d->kind == DECL_STATIC_ASSERT) {   // Here, so that it can use the globals before it
+            check_static_assert(&tc, d);
+            continue;
+        }
         if (d->kind == DECL_VAR && !declares_function(&tc, d)) {
             check_global(&tc, d);
             continue;
