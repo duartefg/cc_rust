@@ -120,6 +120,7 @@ typedef struct HirExpr {
     HirType *type;        // Every HIR expression carries its resolved type!
     Span span;
     bool is_lvalue;
+    size_t str_len;       // HIR_EXPR_STRING_LIT: its length, which counts any `\0` inside
     union {
         long long int_val;    // Bits of the value, normalized to its type (see hir_int_normalize)
         double float_val;
@@ -273,6 +274,7 @@ typedef struct {
     long long int_val;
     double float_val;
     InternedStr str_val;
+    size_t str_len;       // HIR_INIT_STRING
     Span span;
 } HirGlobal;
 

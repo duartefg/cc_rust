@@ -951,6 +951,7 @@ static HirExpr *check_expr_kind(TypeChecker *tc, const AstExpr *expr) {
             out->kind = HIR_EXPR_STRING_LIT;
             out->type = make_pointer_type(tc->arena, tc->ty_char, true);
             out->str_val = expr->str_val;
+            out->str_len = expr->str_len;
             return out;
 
         case EXPR_IDENT: {
@@ -1643,7 +1644,7 @@ static HirExpr *check_expr_kind(TypeChecker *tc, const AstExpr *expr) {
                 // A string literal is a `char` array here, including its terminating NUL
                 out->kind = HIR_EXPR_INT_LIT;
                 out->type = tc->ty_ulong;   // `size_t`
-                out->int_val = (long long)strlen(operand->str_val) + 1;
+                out->int_val = (long long)operand->str_len + 1;
                 return out;
             } else {
                 ty = check_expr_kind(tc, operand)->type;   // A function does not decay here
@@ -2494,6 +2495,7 @@ static void fold_global_init(TypeChecker *tc, const AstDecl *d, HirGlobal *g) {
     if (ty->kind == HIR_TY_POINTER && lit->kind == HIR_EXPR_STRING_LIT) {
         g->init_kind = HIR_INIT_STRING;
         g->str_val = lit->str_val;
+        g->str_len = lit->str_len;
         return;
     }
 

@@ -36,6 +36,7 @@ typedef struct {
         double float_val;
         InternedStr str_val;
     };
+    size_t str_len;       // MIR_OP_CONST_STR
 } MirOperand;
 
 typedef enum {

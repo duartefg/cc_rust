@@ -216,9 +216,10 @@ static void emit_store_place(CodegenCtx *cg, MirPlace place, const HirType *ty) 
     emit_store_rax(cg->out, ty, "(%rcx)");
 }
 
-static void emit_string_bytes(FILE *out, const char *str) {
+// `len` characters of `str`, then a NUL
+static void emit_string_bytes(FILE *out, const char *str, size_t len) {
     fprintf(out, "    .string \"");
-    for (const char *p = str; *p; p++) {
+    for (const char *p = str; p < str + len; p++) {
         if (*p == '\n') fprintf(out, "\\n");
         else if (*p == '\t') fprintf(out, "\\t");
         else if (*p == '"') fprintf(out, "\\\"");
@@ -258,7 +259,7 @@ static void emit_load_operand(CodegenCtx *cg, MirOperand op) {
             int str_id = cg->string_lit_count++;
             fprintf(cg->out, "    .section .rodata\n");
             fprintf(cg->out, ".LC_%s_%d:\n", cg->body->name, str_id);
-            emit_string_bytes(cg->out, op.str_val);
+            emit_string_bytes(cg->out, op.str_val, op.str_len);
             fprintf(cg->out, "    .text\n");
             fprintf(cg->out, "    leaq .LC_%s_%d(%%rip), %%rax\n", cg->body->name, str_id);
             break;
@@ -1110,7 +1111,7 @@ static void emit_global(FILE *out, const HirGlobal *g) {
             fprintf(out, "    .quad .LG_%s\n", g->name);
             fprintf(out, "    .section .rodata\n");
             fprintf(out, ".LG_%s:\n", g->name);
-            emit_string_bytes(out, g->str_val);
+            emit_string_bytes(out, g->str_val, g->str_len);
             break;
     }
     fprintf(out, "    .text\n");

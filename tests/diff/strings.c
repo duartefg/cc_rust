@@ -70,6 +70,9 @@ int atoi_simple(const char *s) {
     return sign * v;
 }
 
+// A `\0` inside a string does not end it
+const char *packed_words = "one\0two\0";
+
 int main() {
     char buf[32];
     const char *src = "Hello, World";
@@ -84,5 +87,8 @@ int main() {
     printf("palindromes: %d %d %d\n", is_palindrome("racecar"), is_palindrome("abca"), is_palindrome(""));
     printf("words: %d\n", count_words("  the quick\tbrown  fox\njumps "));
     printf("atoi: %d %d %d\n", atoi_simple("12345"), atoi_simple("-987"), atoi_simple("42abc"));
+    const char *local_words = "three\0" "four";
+    printf("nul inside: %s %s, %s %s, size %d\n", packed_words, packed_words + 4,
+           local_words, local_words + 6, (int)sizeof "a\0b");
     return 0;
 }

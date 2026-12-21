@@ -225,7 +225,8 @@ static MirOperand lower_expr_to_operand(MirBuilder *b, const HirExpr *expr) {
             return (MirOperand){ .kind = MIR_OP_COPY, .type = expr->type, .place = { .local = tmp } };
         }
         case HIR_EXPR_STRING_LIT:
-            return (MirOperand){ .kind = MIR_OP_CONST_STR, .type = expr->type, .str_val = expr->str_val };
+            return (MirOperand){ .kind = MIR_OP_CONST_STR, .type = expr->type, .str_val = expr->str_val,
+                                 .str_len = expr->str_len };
         case HIR_EXPR_VAR:
         case HIR_EXPR_DEREF:
         case HIR_EXPR_FIELD: {

@@ -1147,6 +1147,7 @@ static AstExpr *parse_prefix(Parser *p) {
         }
         ARENA_VEC_PUSH(p->arena, buf, char) = '\0';
         expr->str_val = intern_slice(p->interner, buf.data, buf.len - 1);
+        expr->str_len = buf.len - 1;
         return expr;
     }
 

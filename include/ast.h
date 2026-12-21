@@ -125,6 +125,7 @@ typedef struct AstExpr {
     Span span;
     int depth;         // Height of this expression tree (1 for a leaf), bounded by the parser
     int int_lit_flags; // EXPR_INT_LIT: INT_LIT_* bits
+    size_t str_len;    // EXPR_STRING_LIT: its length, which counts any `\0` inside
     union {
         long long int_val;   // EXPR_INT_LIT: the value's bits (values above LLONG_MAX wrap)
         double float_val;
