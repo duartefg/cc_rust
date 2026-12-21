@@ -204,6 +204,91 @@ static const char STDATOMIC_H[] =
     "#define atomic_flag_clear(P) atomic_flag_clear_explicit(P, 5)\n"
     "#endif\n";
 
+// <complex.h> is the system's, which defines `CMPLX` only for gcc and clang
+static const char COMPLEX_H[] =
+    "#include_next <complex.h>\n"
+    "#ifndef CMPLX\n"
+    "#define CMPLX(x, y) __builtin_complex((double)(x), (double)(y))\n"
+    "#define CMPLXF(x, y) __builtin_complex((float)(x), (float)(y))\n"
+    "#endif\n";
+
+// <tgmath.h> with C11's `_Generic`: glibc's needs gcc's built-ins. An integer argument
+// counts as a `double`, and a complex one picks the function's complex version.
+static const char TGMATH_H[] =
+    "#ifndef _TGMATH_H\n"
+    "#define _TGMATH_H\n"
+    "#include <math.h>\n"
+    "#include <complex.h>\n"
+    "#define __tgr(x) _Generic((x), float: (x), double: (x), long double: (x), float _Complex: (x), \\\n"
+    "    double _Complex: (x), long double _Complex: (x), default: 0.0)\n"
+    "#define __tg(e, n) _Generic(e, float: n##f, long double: n##l, default: n)\n"
+    "#define __tgc(e, n) _Generic(e, float: n##f, long double: n##l, float _Complex: c##n##f, \\\n"
+    "    double _Complex: c##n, long double _Complex: c##n##l, default: n)\n"
+    "#define __tgz(e, n) _Generic(e, float: n##f, long double: n##l, float _Complex: n##f, \\\n"
+    "    long double _Complex: n##l, default: n)\n"
+    "#define acos(x) __tgc(__tgr(x), acos)(x)\n"
+    "#define asin(x) __tgc(__tgr(x), asin)(x)\n"
+    "#define atan(x) __tgc(__tgr(x), atan)(x)\n"
+    "#define acosh(x) __tgc(__tgr(x), acosh)(x)\n"
+    "#define asinh(x) __tgc(__tgr(x), asinh)(x)\n"
+    "#define atanh(x) __tgc(__tgr(x), atanh)(x)\n"
+    "#define cos(x) __tgc(__tgr(x), cos)(x)\n"
+    "#define sin(x) __tgc(__tgr(x), sin)(x)\n"
+    "#define tan(x) __tgc(__tgr(x), tan)(x)\n"
+    "#define cosh(x) __tgc(__tgr(x), cosh)(x)\n"
+    "#define sinh(x) __tgc(__tgr(x), sinh)(x)\n"
+    "#define tanh(x) __tgc(__tgr(x), tanh)(x)\n"
+    "#define exp(x) __tgc(__tgr(x), exp)(x)\n"
+    "#define log(x) __tgc(__tgr(x), log)(x)\n"
+    "#define sqrt(x) __tgc(__tgr(x), sqrt)(x)\n"
+    "#define pow(x, y) __tgc(__tgr(x) + __tgr(y), pow)(x, y)\n"
+    "#define fabs(x) _Generic(__tgr(x), float: fabsf, long double: fabsl, float _Complex: cabsf, \\\n"
+    "    double _Complex: cabs, long double _Complex: cabsl, default: fabs)(x)\n"
+    "#define cbrt(x) __tg(__tgr(x), cbrt)(x)\n"
+    "#define ceil(x) __tg(__tgr(x), ceil)(x)\n"
+    "#define erf(x) __tg(__tgr(x), erf)(x)\n"
+    "#define erfc(x) __tg(__tgr(x), erfc)(x)\n"
+    "#define exp2(x) __tg(__tgr(x), exp2)(x)\n"
+    "#define expm1(x) __tg(__tgr(x), expm1)(x)\n"
+    "#define floor(x) __tg(__tgr(x), floor)(x)\n"
+    "#define lgamma(x) __tg(__tgr(x), lgamma)(x)\n"
+    "#define log10(x) __tg(__tgr(x), log10)(x)\n"
+    "#define log1p(x) __tg(__tgr(x), log1p)(x)\n"
+    "#define log2(x) __tg(__tgr(x), log2)(x)\n"
+    "#define logb(x) __tg(__tgr(x), logb)(x)\n"
+    "#define nearbyint(x) __tg(__tgr(x), nearbyint)(x)\n"
+    "#define rint(x) __tg(__tgr(x), rint)(x)\n"
+    "#define round(x) __tg(__tgr(x), round)(x)\n"
+    "#define tgamma(x) __tg(__tgr(x), tgamma)(x)\n"
+    "#define trunc(x) __tg(__tgr(x), trunc)(x)\n"
+    "#define ilogb(x) __tg(__tgr(x), ilogb)(x)\n"
+    "#define llrint(x) __tg(__tgr(x), llrint)(x)\n"
+    "#define llround(x) __tg(__tgr(x), llround)(x)\n"
+    "#define lrint(x) __tg(__tgr(x), lrint)(x)\n"
+    "#define lround(x) __tg(__tgr(x), lround)(x)\n"
+    "#define atan2(x, y) __tg(__tgr(x) + __tgr(y), atan2)(x, y)\n"
+    "#define copysign(x, y) __tg(__tgr(x) + __tgr(y), copysign)(x, y)\n"
+    "#define fdim(x, y) __tg(__tgr(x) + __tgr(y), fdim)(x, y)\n"
+    "#define fmax(x, y) __tg(__tgr(x) + __tgr(y), fmax)(x, y)\n"
+    "#define fmin(x, y) __tg(__tgr(x) + __tgr(y), fmin)(x, y)\n"
+    "#define fmod(x, y) __tg(__tgr(x) + __tgr(y), fmod)(x, y)\n"
+    "#define hypot(x, y) __tg(__tgr(x) + __tgr(y), hypot)(x, y)\n"
+    "#define nextafter(x, y) __tg(__tgr(x) + __tgr(y), nextafter)(x, y)\n"
+    "#define remainder(x, y) __tg(__tgr(x) + __tgr(y), remainder)(x, y)\n"
+    "#define nexttoward(x, y) __tg(__tgr(x), nexttoward)(x, y)\n"
+    "#define ldexp(x, y) __tg(__tgr(x), ldexp)(x, y)\n"
+    "#define scalbn(x, y) __tg(__tgr(x), scalbn)(x, y)\n"
+    "#define scalbln(x, y) __tg(__tgr(x), scalbln)(x, y)\n"
+    "#define frexp(x, y) __tg(__tgr(x), frexp)(x, y)\n"
+    "#define fma(x, y, z) __tg(__tgr(x) + __tgr(y) + __tgr(z), fma)(x, y, z)\n"
+    "#define remquo(x, y, q) __tg(__tgr(x) + __tgr(y), remquo)(x, y, q)\n"
+    "#define carg(x) __tgz(__tgr(x), carg)(x)\n"
+    "#define cimag(x) __tgz(__tgr(x), cimag)(x)\n"
+    "#define conj(x) __tgz(__tgr(x), conj)(x)\n"
+    "#define cproj(x) __tgz(__tgr(x), cproj)(x)\n"
+    "#define creal(x) __tgz(__tgr(x), creal)(x)\n"
+    "#endif\n";
+
 static const char STDALIGN_H[] =
     "/* cc_rust <stdalign.h> */\n"
     "#ifndef __alignas_is_defined\n"
@@ -217,7 +302,9 @@ static const struct {
     const char *name;
     const char *text;
 } BUILTIN_HEADERS[] = {
+    { "complex.h", COMPLEX_H },
     { "stdalign.h", STDALIGN_H },
+    { "tgmath.h", TGMATH_H },
     { "stdatomic.h", STDATOMIC_H },
     { "stddef.h", STDDEF_H },
     { "stdarg.h", STDARG_H },

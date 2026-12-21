@@ -75,6 +75,7 @@ typedef struct {
     HirType *ty_float;
     HirType *ty_double;
     HirType *ty_long_double;
+    HirType *ty_complex[3];   // `float _Complex`, `double _Complex`, `long double _Complex`, made on first use
     HirStructDef *va_tag;    // Built-in `struct __va_list_tag` (System V AMD64 layout)
 
     // Registered structs
@@ -108,8 +109,10 @@ typedef struct {
 // The value of a constant expression
 typedef struct {
     bool is_float;
+    bool is_complex;   // Also is_float: `f` is the real part, and `im` the imaginary one
     long long i;
     double f;
+    double im;
 } ConstVal;
 
 static bool eval_const(const HirExpr *e, ConstVal *out, const char **why);
@@ -236,8 +239,50 @@ static bool is_numeric_type(const HirType *t) {
     return is_integer_type(t) || is_float_type(t);
 }
 
+// `T _Complex` is a struct of two `T`s, the real and the imaginary part, which is how it is
+// laid out and passed to functions. Arithmetic on it is lowered to arithmetic on the parts.
+static bool is_complex_type(const HirType *t) {
+    return t && t->kind == HIR_TY_STRUCT && t->struct_def && t->struct_def->is_complex;
+}
+
+// The type of each part of complex type `t`
+static HirType *complex_elem(const HirType *t) {
+    return t->struct_def->fields[0].type;
+}
+
+// Integers, floating and complex numbers
+static bool is_arith_type(const HirType *t) {
+    return is_numeric_type(t) || is_complex_type(t);
+}
+
+// The complex type whose parts are of floating type `elem`
+static HirType *complex_of(TypeChecker *tc, const HirType *elem) {
+    static const char *const names[3] = { "float _Complex", "double _Complex", "long double _Complex" };
+    int k = elem->kind == HIR_TY_FLOAT ? 0 : elem->kind == HIR_TY_DOUBLE ? 1 : 2;
+    if (tc->ty_complex[k]) return tc->ty_complex[k];
+    HirType *part = k == 0 ? tc->ty_float : k == 1 ? tc->ty_double : tc->ty_long_double;
+    HirStructDef *def = ARENA_NEW(tc->arena, HirStructDef);
+    def->name = intern_cstr(tc->interner, names[k]);
+    def->fields = ARENA_ARRAY(tc->arena, HirField, 2);
+    def->fields[0] = (HirField){ .name = intern_cstr(tc->interner, "__real__"), .type = part };
+    def->fields[1] = (HirField){ .name = intern_cstr(tc->interner, "__imag__"), .type = part, .offset = part->size };
+    def->field_count = 2;
+    def->size = 2 * part->size;
+    def->align = part->align;
+    def->is_defined = def->is_complete = def->is_complex = true;
+    HirType *t = ARENA_NEW(tc->arena, HirType);
+    t->kind = HIR_TY_STRUCT;
+    t->struct_def = def;
+    t->size = def->size;
+    t->align = def->align;
+    return tc->ty_complex[k] = t;
+}
+
 // Same arithmetic type, ignoring qualifiers: no conversion is needed between them
 static bool same_arith_type(const HirType *a, const HirType *b) {
+    if (is_complex_type(a) || is_complex_type(b)) {
+        return is_complex_type(a) && is_complex_type(b) && a->struct_def == b->struct_def;
+    }
     return a->kind == b->kind && (!hir_is_integer(a) || a->is_unsigned == b->is_unsigned);
 }
 
@@ -291,6 +336,13 @@ static HirExpr *promote_bits(TypeChecker *tc, HirExpr *e) {
 // integer types. Of two integers, the higher rank wins; on equal rank, unsigned wins.
 // Every `unsigned int` fits in `long`, so `long` with `unsigned int` is `long`.
 static HirType *arith_common_type(TypeChecker *tc, const HirType *a, const HirType *b) {
+    if (is_complex_type(a) || is_complex_type(b)) {
+        // The complex type of the parts' common type: `float _Complex` with `double` is `double _Complex`
+        const HirType *ra = is_complex_type(a) ? complex_elem(a) : a, *rb = is_complex_type(b) ? complex_elem(b) : b;
+        if (ra->kind == HIR_TY_LONG_DOUBLE || rb->kind == HIR_TY_LONG_DOUBLE) return complex_of(tc, tc->ty_long_double);
+        HirType *r = arith_common_type(tc, ra, rb);
+        return complex_of(tc, is_float_type(r) ? r : tc->ty_double);
+    }
     if (a->kind == HIR_TY_DOUBLE || b->kind == HIR_TY_DOUBLE) return tc->ty_double;
     if (a->kind == HIR_TY_FLOAT || b->kind == HIR_TY_FLOAT) return tc->ty_float;
     HirType *pa = promote(tc, a), *pb = promote(tc, b);
@@ -302,9 +354,37 @@ static HirType *arith_common_type(TypeChecker *tc, const HirType *a, const HirTy
 
 // Wraps `e` in an implicit numeric conversion to `target` when their types differ.
 // Literals are converted at compile time instead.
+// `z != 0` for a complex `z`, which is how one is tested as a condition; else `e` itself
+static HirExpr *truth_value(TypeChecker *tc, HirExpr *e) {
+    if (!is_complex_type(e->type)) return e;
+    HirExpr *zero = ARENA_NEW(tc->arena, HirExpr);
+    zero->kind = HIR_EXPR_INT_LIT;
+    zero->span = e->span;
+    zero->type = tc->ty_int;
+    HirExpr *test = ARENA_NEW(tc->arena, HirExpr);
+    test->kind = HIR_EXPR_BINARY;
+    test->span = e->span;
+    test->type = tc->ty_int;
+    test->binary.op = TOKEN_BANG_EQUAL;
+    test->binary.lhs = e;
+    test->binary.rhs = coerce_numeric(tc, zero, complex_of(tc, complex_elem(e->type)));
+    return test;
+}
+
 static HirExpr *coerce_numeric(TypeChecker *tc, HirExpr *e, HirType *target) {
-    if (!e || !target || !is_numeric_type(e->type) || !is_numeric_type(target)) return e;
+    if (!e || !target || !is_arith_type(e->type) || !is_arith_type(target)) return e;
     if (same_arith_type(e->type, target)) return e;
+    if (is_complex_type(e->type) && target->kind == HIR_TY_BOOL) return coerce_numeric(tc, truth_value(tc, e), target);
+    if (is_complex_type(e->type) || is_complex_type(target)) {
+        // Part by part; a real number has an imaginary part of 0, and a complex one
+        // becomes real by dropping it. MIR lowers this.
+        HirExpr *cast = ARENA_NEW(tc->arena, HirExpr);
+        cast->kind = HIR_EXPR_CAST;
+        cast->span = e->span;
+        cast->type = target;
+        cast->unary.operand = e;
+        return cast;
+    }
 
     if (is_float_type(target) && (e->kind == HIR_EXPR_INT_LIT || e->kind == HIR_EXPR_FLOAT_LIT)) {
         HirExpr *lit = ARENA_NEW(tc->arena, HirExpr);
@@ -450,7 +530,7 @@ static void format_type_name_unqual(const HirType *t, char *buf, size_t cap) {
         case HIR_TY_DOUBLE: snprintf(buf, cap, "double"); break;
         case HIR_TY_LONG_DOUBLE: snprintf(buf, cap, "long double"); break;
         case HIR_TY_STRUCT:
-            if (t->struct_def->is_anonymous) snprintf(buf, cap, "%s", t->struct_def->name);
+            if (t->struct_def->is_anonymous || t->struct_def->is_complex) snprintf(buf, cap, "%s", t->struct_def->name);
             else if (t->struct_def->in_block)   // Tell it from an outer one of that name
                 snprintf(buf, cap, "%s %s (line %d)", t->struct_def->is_union ? "union" : "struct", t->struct_def->name,
                          t->struct_def->span.line);
@@ -930,6 +1010,7 @@ static HirType *resolve_ast_type_inner(TypeChecker *tc, const AstType *ast_ty, S
         }
     }
 
+    if (ast_ty->is_complex && (is_float_type(base) || base->kind == HIR_TY_LONG_DOUBLE)) base = complex_of(tc, base);
     if (ast_ty->is_const && !base->is_const) {
         HirType *copy = ARENA_NEW(tc->arena, HirType);
         *copy = *base;
@@ -955,8 +1036,8 @@ static bool is_assignable(const HirType *target, const AstExpr *rhs_ast, const H
     if (target->kind == HIR_TY_ERROR || rhs_ty->kind == HIR_TY_ERROR) return true;
     if (types_equal(target, rhs_ty)) return true;
 
-    // Numeric widening/coercion (int <-> float/double/char)
-    if (is_numeric_type(target) && is_numeric_type(rhs_ty)) return true;
+    // Numeric widening/coercion (int <-> float/double/char, and complex numbers)
+    if (is_arith_type(target) && is_arith_type(rhs_ty)) return true;
 
     // `_Bool ok = p;`: whether `p` is not null
     if (target->kind == HIR_TY_BOOL && is_address_type(rhs_ty)) return true;
@@ -1028,6 +1109,25 @@ static HirExpr *check_gnu_builtin(TypeChecker *tc, const AstExpr *expr, HirExpr 
         out->call.func_name = asm_name;
         out->call.link_name = asm_name;
         out->call.asm_info = a;
+        return out;
+    }
+    if (strcmp(name, "__builtin_complex") == 0) {   // `CMPLX(x, y)` in <complex.h>
+        if (expr->call.arg_count != 2) {
+            diag_emit(tc->diag, DIAG_ERROR, expr->span, "`__builtin_complex` takes 2 arguments",
+                      "wrong number of arguments");
+            return out;
+        }
+        HirExpr *re = check_expr(tc, expr->call.args[0]), *im = check_expr(tc, expr->call.args[1]);
+        if (re->type->kind == HIR_TY_ERROR || im->type->kind == HIR_TY_ERROR) return out;
+        if (!is_float_type(re->type) || re->type->kind != im->type->kind) {
+            diag_emit(tc->diag, DIAG_ERROR, expr->span, "`__builtin_complex` needs two `float` or two `double` values",
+                      "mismatched or not floating");
+            return out;
+        }
+        out->kind = HIR_EXPR_COMPLEX;
+        out->type = complex_of(tc, re->type);
+        out->binary.lhs = re;
+        out->binary.rhs = im;
         return out;
     }
     bool is_expect = strcmp(name, "__builtin_expect") == 0;
@@ -1329,6 +1429,42 @@ static HirExpr *atomic_update(TypeChecker *tc, HirExpr *out, HirExpr *target, Hi
     return out;
 }
 
+// The operators on complex numbers
+static bool is_complex_op(TokenType op) {
+    return op == TOKEN_PLUS || op == TOKEN_MINUS || op == TOKEN_STAR || op == TOKEN_SLASH ||
+           op == TOKEN_EQUAL_EQUAL || op == TOKEN_BANG_EQUAL;
+}
+
+// An operand of arithmetic in complex type `common`: a complex one is converted to it, and
+// a real one to the type of its parts, which lets `z * 2.0` multiply each part by 2
+static HirExpr *complex_operand(TypeChecker *tc, HirExpr *e, HirType *common) {
+    if (is_complex_type(e->type)) return coerce_numeric(tc, e, common);
+    return coerce_numeric(tc, promote_bits(tc, e), complex_elem(common));
+}
+
+// `a op b` where `a` or `b` is complex
+static HirExpr *check_complex_binary(TypeChecker *tc, const AstExpr *expr, HirExpr *lhs, HirExpr *rhs,
+                                     HirExpr *out) {
+    TokenType op = expr->binary.op;
+    if (!is_complex_op(op) || !is_arith_type(lhs->type) || !is_arith_type(rhs->type)) {
+        char lbuf[128], rbuf[128], msg[320];
+        format_type_name(lhs->type, lbuf, sizeof(lbuf));
+        format_type_name(rhs->type, rbuf, sizeof(rbuf));
+        snprintf(msg, sizeof(msg), "cannot apply `%.*s` to `%s` and `%s`", expr->span.length, expr->span.start,
+                 lbuf, rbuf);
+        diag_emit(tc->diag, DIAG_ERROR, expr->span, msg,
+                  is_complex_op(op) ? "invalid operand types" : "complex numbers have only `+ - * / == !=`");
+        return out;
+    }
+    HirType *common = arith_common_type(tc, lhs->type, rhs->type);
+    out->kind = HIR_EXPR_BINARY;
+    out->type = op == TOKEN_EQUAL_EQUAL || op == TOKEN_BANG_EQUAL ? tc->ty_int : common;
+    out->binary.op = op;
+    out->binary.lhs = complex_operand(tc, lhs, common);
+    out->binary.rhs = complex_operand(tc, rhs, common);
+    return out;
+}
+
 static HirExpr *check_va_builtin(TypeChecker *tc, const AstExpr *expr, HirExpr *out) {
     InternedStr name = expr->call.callee->ident;
     bool is_start = strcmp(name, "va_start") == 0;
@@ -1421,7 +1557,10 @@ static HirType *int_literal_type(TypeChecker *tc, const AstExpr *expr) {
 // `long double` (x87 extended precision) can be declared, so headers that mention it
 // compile, but no value of it can be computed yet. False (and an error) for that type.
 static bool reject_long_double(TypeChecker *tc, const HirType *ty, Span span, const char *label) {
-    if (!ty || ty->kind != HIR_TY_LONG_DOUBLE || tc->in_dead_code) return true;
+    if (!ty || tc->in_dead_code) return true;
+    if (ty->kind != HIR_TY_LONG_DOUBLE && !(is_complex_type(ty) && complex_elem(ty)->kind == HIR_TY_LONG_DOUBLE)) {
+        return true;
+    }
     diag_emit(tc->diag, DIAG_ERROR, span, "`long double` values are not supported yet", label);
     return false;
 }
@@ -1673,13 +1812,56 @@ static HirExpr *check_expr_kind(TypeChecker *tc, const AstExpr *expr) {
 
         case EXPR_FLOAT_LIT:
             out->kind = HIR_EXPR_FLOAT_LIT;
-            {
-                // Unsuffixed floating literals are `double`; only `1.5f` is `float`
-                char last = expr->span.length > 0 ? expr->span.start[expr->span.length - 1] : 0;
-                out->type = (last == 'f' || last == 'F') ? tc->ty_float : tc->ty_double;
+            // Unsuffixed floating literals are `double`; only `1.5f` is `float`
+            out->type = expr->int_lit_flags & LIT_FLOAT ? tc->ty_float : tc->ty_double;
+            out->float_val = out->type == tc->ty_float ? (float)expr->float_val : expr->float_val;
+            if (expr->int_lit_flags & LIT_IMAGINARY) {   // `2.0i` is `0.0 + 2.0i`
+                HirExpr *zero = ARENA_NEW(tc->arena, HirExpr);
+                *zero = *out;
+                zero->float_val = 0.0;
+                HirExpr *im = ARENA_NEW(tc->arena, HirExpr);
+                *im = *out;
+                out->kind = HIR_EXPR_COMPLEX;
+                out->type = complex_of(tc, im->type);
+                out->binary.lhs = zero;
+                out->binary.rhs = im;
             }
-            out->float_val = expr->float_val;
             return out;
+
+        case EXPR_COMPLEX_PART: {
+            // gcc's `__real__ z` and `__imag__ z`: a part of a complex number, an lvalue if
+            // `z` is one. Of a real number, the number itself and 0.
+            bool is_imag = expr->int_lit_flags & LIT_IMAGINARY;
+            HirExpr *operand = check_expr(tc, expr->unary.operand);
+            if (operand->type->kind == HIR_TY_ERROR) return out;
+            if (is_complex_type(operand->type)) {
+                HirField *part = &operand->type->struct_def->fields[is_imag];
+                out->kind = HIR_EXPR_FIELD;
+                out->type = part->type;
+                if (operand->type->is_const) out->type = const_type(tc, part->type);
+                out->is_lvalue = operand->is_lvalue;
+                out->field.base = operand;
+                out->field.field = part;
+                return out;
+            }
+            if (!is_numeric_type(operand->type)) {
+                char tbuf[128], msg[256];
+                format_type_name(operand->type, tbuf, sizeof(tbuf));
+                snprintf(msg, sizeof(msg), "`%s` needs a number, not `%s`", is_imag ? "__imag__" : "__real__", tbuf);
+                diag_emit(tc->diag, DIAG_ERROR, expr->span, msg, "not a number");
+                return out;
+            }
+            if (!is_imag) return operand;
+            HirExpr *zero = ARENA_NEW(tc->arena, HirExpr);
+            zero->kind = HIR_EXPR_INT_LIT;
+            zero->span = expr->span;
+            zero->type = tc->ty_int;
+            out->kind = HIR_EXPR_COMMA;   // `x` is still evaluated
+            out->binary.lhs = operand;
+            out->binary.rhs = coerce_numeric(tc, zero, promote(tc, operand->type));
+            out->type = out->binary.rhs->type;
+            return out;
+        }
 
         case EXPR_STRING_LIT:
             out->kind = HIR_EXPR_STRING_LIT;
@@ -1787,6 +1969,20 @@ static HirExpr *check_expr_kind(TypeChecker *tc, const AstExpr *expr) {
                 return out;
             }
 
+            if (is_complex_type(operand->type)) {
+                TokenType op = expr->unary.op;
+                if (op == TOKEN_BANG) {
+                    operand = truth_value(tc, operand);
+                } else if (op == TOKEN_MINUS || op == TOKEN_PLUS || op == TOKEN_TILDE) {
+                    // `~z` is gcc's complex conjugate
+                    out->kind = HIR_EXPR_UNARY;
+                    out->type = complex_of(tc, complex_elem(operand->type));
+                    out->unary.op = op;
+                    out->unary.operand = operand;
+                    return out;
+                }
+            }
+
             if (expr->unary.op == TOKEN_TILDE) {
                 if (!is_integer_type(operand->type)) {
                     char ty_buf[128], msg[256];
@@ -1889,6 +2085,11 @@ static HirExpr *check_expr_kind(TypeChecker *tc, const AstExpr *expr) {
             if (lhs->type->kind == HIR_TY_ERROR || rhs->type->kind == HIR_TY_ERROR) return out;
 
             TokenType op = expr->binary.op;
+            if (op == TOKEN_AMP_AMP || op == TOKEN_PIPE_PIPE) {
+                lhs = truth_value(tc, lhs);
+                rhs = truth_value(tc, rhs);
+            }
+            if (is_complex_type(lhs->type) || is_complex_type(rhs->type)) return check_complex_binary(tc, expr, lhs, rhs, out);
 
             if (op == TOKEN_EQUAL_EQUAL || op == TOKEN_BANG_EQUAL) {
                 bool mixes_bool = (lhs->type->kind == HIR_TY_BOOL && is_address_type(rhs->type)) ||
@@ -2032,7 +2233,7 @@ static HirExpr *check_expr_kind(TypeChecker *tc, const AstExpr *expr) {
 
         case EXPR_CONDITIONAL: {
             const AstExpr *then_ast = expr->conditional.then_expr, *else_ast = expr->conditional.else_expr;
-            HirExpr *cond = check_expr(tc, expr->conditional.cond);
+            HirExpr *cond = truth_value(tc, check_expr(tc, expr->conditional.cond));
             // <math.h> picks a function by type: `sizeof(x) == sizeof(double) ? __isnan(x) : __isnanl(x)`
             ConstVal picked;
             const char *why = NULL;
@@ -2059,7 +2260,7 @@ static HirExpr *check_expr_kind(TypeChecker *tc, const AstExpr *expr) {
             HirType *aty = a->type, *bty = b->type, *common = NULL;
             if (aty->kind == HIR_TY_ARRAY) aty = make_pointer_type(tc->arena, aty->array.elem, false);
             if (bty->kind == HIR_TY_ARRAY) bty = make_pointer_type(tc->arena, bty->array.elem, false);
-            if (is_numeric_type(aty) && is_numeric_type(bty)) {
+            if (is_arith_type(aty) && is_arith_type(bty)) {
                 common = arith_common_type(tc, aty, bty);
             } else if (aty->kind == HIR_TY_POINTER && is_null_constant(else_ast)) {
                 common = aty;   // `c ? p : NULL`
@@ -2126,7 +2327,23 @@ static HirExpr *check_expr_kind(TypeChecker *tc, const AstExpr *expr) {
                 return out;
             }
 
-            if (expr->assign.op != TOKEN_EQUAL) {
+            if (expr->assign.op != TOKEN_EQUAL && (is_complex_type(target->type) || is_complex_type(val->type))) {
+                TokenType bin = compound_assign_binop(expr->assign.op);
+                if (!is_complex_op(bin) || bin == TOKEN_EQUAL_EQUAL || !is_arith_type(target->type) ||
+                    !is_arith_type(val->type)) {
+                    char tbuf[128], vbuf[128], msg[320];
+                    format_type_name(target->type, tbuf, sizeof(tbuf));
+                    format_type_name(val->type, vbuf, sizeof(vbuf));
+                    snprintf(msg, sizeof(msg), "cannot apply `%.*s` to `%s` and `%s`",
+                             expr->span.length, expr->span.start, tbuf, vbuf);
+                    diag_emit(tc->diag, DIAG_ERROR, expr->span, msg, "complex numbers have only `+ - * /`");
+                    return out;
+                }
+                // Computed in the common type, where a real value stays real: `z *= 2.0`
+                // multiplies each part by 2
+                out->assign.op_type = arith_common_type(tc, value_type(tc, target), val->type);
+                val = complex_operand(tc, val, out->assign.op_type);
+            } else if (expr->assign.op != TOKEN_EQUAL) {
                 // Compound assignment `t op= v` is valid when `t op v` is
                 TokenType bin = compound_assign_binop(expr->assign.op);
                 bool ok;
@@ -2414,7 +2631,7 @@ static HirExpr *check_expr_kind(TypeChecker *tc, const AstExpr *expr) {
                 return out;
             }
 
-            if (is_numeric_type(target) && is_numeric_type(from)) {
+            if (is_arith_type(target) && is_arith_type(from)) {
                 HirExpr *conv = coerce_numeric(tc, operand, target);
                 if (conv == operand) {
                     // Same type: still a new rvalue, not the operand itself (`(int)x = 1` is invalid)
@@ -2654,7 +2871,7 @@ static bool is_char_array(const HirType *t) {
 }
 
 static bool is_aggregate(const HirType *t) {
-    return t->kind == HIR_TY_ARRAY || t->kind == HIR_TY_STRUCT;
+    return t->kind == HIR_TY_ARRAY || (t->kind == HIR_TY_STRUCT && !is_complex_type(t));
 }
 
 // `int x = { 5 };` means `int x = 5;`
@@ -3533,7 +3750,7 @@ static HirStmt *check_stmt(TypeChecker *tc, const AstStmt *stmt) {
         }
 
         case STMT_IF: {
-            HirExpr *cond = check_expr(tc, stmt->if_stmt.cond);
+            HirExpr *cond = truth_value(tc, check_expr(tc, stmt->if_stmt.cond));
             if (cond->type->kind == HIR_TY_STRUCT || cond->type->kind == HIR_TY_VOID) {
                 diag_emit(tc->diag, DIAG_ERROR, stmt->if_stmt.cond->span,
                           "`if` condition must be a scalar (integer, float, or pointer)",
@@ -3549,7 +3766,7 @@ static HirStmt *check_stmt(TypeChecker *tc, const AstStmt *stmt) {
         }
 
         case STMT_WHILE: {
-            HirExpr *cond = check_expr(tc, stmt->while_stmt.cond);
+            HirExpr *cond = truth_value(tc, check_expr(tc, stmt->while_stmt.cond));
             if (cond->type->kind == HIR_TY_STRUCT || cond->type->kind == HIR_TY_VOID) {
                 diag_emit(tc->diag, DIAG_ERROR, stmt->while_stmt.cond->span,
                           "`while` condition must be a scalar (integer, float, or pointer)",
@@ -3581,7 +3798,7 @@ static HirStmt *check_stmt(TypeChecker *tc, const AstStmt *stmt) {
 
             HirExpr *cond_hir = NULL;
             if (stmt->for_stmt.cond) {
-                cond_hir = check_expr(tc, stmt->for_stmt.cond);
+                cond_hir = truth_value(tc, check_expr(tc, stmt->for_stmt.cond));
                 if (cond_hir->type->kind == HIR_TY_STRUCT || cond_hir->type->kind == HIR_TY_VOID) {
                     diag_emit(tc->diag, DIAG_ERROR, stmt->for_stmt.cond->span,
                               "`for` condition must be a scalar", "invalid condition type");
@@ -3817,10 +4034,73 @@ static bool float_fits_int(double f, const HirType *ty) {
     return f > lo && f < hi;
 }
 
+// Rounds the parts of complex value `v` to complex type `ty`'s
+static ConstVal complex_const(const HirType *ty, double re, double im) {
+    if (complex_elem(ty)->kind == HIR_TY_FLOAT) {
+        re = (float)re;
+        im = (float)im;
+    }
+    return (ConstVal){ .is_float = true, .is_complex = true, .f = re, .im = im };
+}
+
+// `v`, of type `ty`, as the parts of a complex number
+static void complex_parts(ConstVal v, const HirType *ty, double *re, double *im) {
+    *re = v.is_complex ? v.f : const_as_float(v, ty);
+    *im = v.is_complex ? v.im : 0.0;
+}
+
+// Arithmetic on complex constants `a` and `b` (or real ones, in `lhs` and `rhs`'s types)
+static bool eval_complex_binary(const HirExpr *e, ConstVal a, ConstVal b, ConstVal *out, const char **why) {
+    double ar, ai, br, bi;
+    complex_parts(a, e->binary.lhs->type, &ar, &ai);
+    complex_parts(b, e->binary.rhs->type, &br, &bi);
+    switch (e->binary.op) {
+        case TOKEN_EQUAL_EQUAL: *out = (ConstVal){ .i = ar == br && ai == bi }; return true;
+        case TOKEN_BANG_EQUAL:  *out = (ConstVal){ .i = ar != br || ai != bi }; return true;
+        case TOKEN_PLUS:  *out = complex_const(e->type, ar + br, ai + bi); return true;
+        case TOKEN_MINUS: *out = complex_const(e->type, ar - br, ai - bi); return true;
+        case TOKEN_STAR:
+            if (!b.is_complex) *out = complex_const(e->type, ar * br, ai * br);
+            else if (!a.is_complex) *out = complex_const(e->type, ar * br, ar * bi);
+            else *out = complex_const(e->type, ar * br - ai * bi, ar * bi + ai * br);
+            return true;
+        case TOKEN_SLASH: {
+            if (!b.is_complex) {
+                *out = complex_const(e->type, ar / br, ai / br);
+                return true;
+            }
+            double d = br * br + bi * bi;
+            if (d == 0.0 || d != d) {
+                *why = "complex division by zero, or by a value that is not finite";
+                return false;
+            }
+            *out = complex_const(e->type, (ar * br + ai * bi) / d, (ai * br - ar * bi) / d);
+            return true;
+        }
+        default:
+            *why = "unsupported operator in a constant";
+            return false;
+    }
+}
+
 // Evaluates a constant expression: literals, arithmetic and numeric casts. Returns
 // false (with a reason) for anything that needs the program to run.
 static bool eval_const(const HirExpr *e, ConstVal *out, const char **why) {
     switch (e->kind) {
+        case HIR_EXPR_COMPLEX: {
+            ConstVal re, im;
+            if (!eval_const(e->binary.lhs, &re, why) || !eval_const(e->binary.rhs, &im, why)) return false;
+            *out = complex_const(e->type, const_as_float(re, e->binary.lhs->type),
+                                 const_as_float(im, e->binary.rhs->type));
+            return true;
+        }
+        case HIR_EXPR_FIELD: {   // `__real__ z`
+            ConstVal v;
+            if (!is_complex_type(e->field.base->type)) break;
+            if (!eval_const(e->field.base, &v, why)) return false;
+            *out = (ConstVal){ .is_float = true, .f = e->field.field->offset ? v.im : v.f };
+            return true;
+        }
         case HIR_EXPR_INT_LIT:
             *out = (ConstVal){ .i = e->int_val };
             return true;
@@ -3831,6 +4111,13 @@ static bool eval_const(const HirExpr *e, ConstVal *out, const char **why) {
         case HIR_EXPR_CAST: {
             ConstVal v;
             if (!eval_const(e->unary.operand, &v, why)) return false;
+            if (is_complex_type(e->type)) {
+                double re, im;
+                complex_parts(v, e->unary.operand->type, &re, &im);
+                *out = complex_const(e->type, re, im);
+                return true;
+            }
+            if (v.is_complex) v = (ConstVal){ .is_float = true, .f = v.f };   // Only the real part
             if (is_float_type(e->type)) {
                 double f = const_as_float(v, e->unary.operand->type);
                 *out = (ConstVal){ .is_float = true, .f = e->type->kind == HIR_TY_FLOAT ? (double)(float)f : f };
@@ -3857,6 +4144,11 @@ static bool eval_const(const HirExpr *e, ConstVal *out, const char **why) {
         case HIR_EXPR_UNARY: {
             ConstVal v;
             if (!eval_const(e->unary.operand, &v, why)) return false;
+            if (v.is_complex) {
+                if (e->unary.op == TOKEN_MINUS) *out = complex_const(e->type, -v.f, -v.im);
+                else *out = complex_const(e->type, v.f, e->unary.op == TOKEN_TILDE ? -v.im : v.im);
+                return true;
+            }
             switch (e->unary.op) {
                 case TOKEN_MINUS:
                     if (v.is_float) *out = (ConstVal){ .is_float = true, .f = -v.f };
@@ -3894,6 +4186,7 @@ static bool eval_const(const HirExpr *e, ConstVal *out, const char **why) {
             }
             ConstVal a, b;
             if (!eval_const(e->binary.lhs, &a, why) || !eval_const(e->binary.rhs, &b, why)) return false;
+            if (a.is_complex || b.is_complex) return eval_complex_binary(e, a, b, out, why);
             TokenType op = e->binary.op;
             if (op == TOKEN_AMP_AMP || op == TOKEN_PIPE_PIPE) {
                 bool x = a.is_float ? a.f != 0.0 : a.i != 0;
@@ -4317,6 +4610,28 @@ static bool fold_constant(TypeChecker *tc, const HirGlobal *g, HirType *ty, size
     return true;
 }
 
+// The two parts of a complex constant, which `item` sets
+static void fold_complex(TypeChecker *tc, const HirGlobal *g, const HirInitItem *item, ArenaVec *folded) {
+    if (item->value->type->kind == HIR_TY_ERROR) return;   // Reported
+    ConstVal v;
+    const char *why = NULL;
+    if (!eval_const(item->value, &v, &why)) {
+        char msg[256];
+        snprintf(msg, sizeof(msg), "the initializer of %s `%s` is not a constant", global_word(g), g->name);
+        diag_emit(tc->diag, DIAG_ERROR, item->value->span, msg, why);
+        return;
+    }
+    double re, im;
+    complex_parts(v, item->value->type, &re, &im);
+    HirType *part = complex_elem(item->type);
+    for (int k = 0; k < 2; k++) {
+        ARENA_VEC_PUSH(tc->arena, *folded, HirConstInit) = (HirConstInit){
+            .kind = HIR_INIT_FLOAT, .offset = item->offset + (size_t)k * part->size, .type = part,
+            .float_val = k ? im : re
+        };
+    }
+}
+
 static int compare_init_offsets(const void *a, const void *b) {
     size_t x = ((const HirConstInit *)a)->offset, y = ((const HirConstInit *)b)->offset;
     return x < y ? -1 : x > y;
@@ -4352,6 +4667,10 @@ static void fold_global_init(TypeChecker *tc, const AstExpr *init, bool is_unsiz
     ArenaVec folded = {0};
     for (size_t i = 0; i < items.len; i++) {
         HirConstInit c;
+        if (is_complex_type(all[i].type)) {
+            fold_complex(tc, g, &all[i], &folded);
+            continue;
+        }
         if (!fold_constant(tc, g, all[i].type, all[i].offset, all[i].value, &c)) continue;
         if (c.kind == HIR_INIT_INT && c.int_val == 0) continue;   // Zero already
         if (all[i].bit_width) {
@@ -4913,6 +5232,9 @@ static void hir_print_expr(const HirExpr *e) {
             printf(" ? "); hir_print_expr(e->conditional.then_expr);
             printf(" : "); hir_print_expr(e->conditional.else_expr);
             printf("): %s", ty_buf); break;
+        case HIR_EXPR_COMPLEX:
+            printf("("); hir_print_expr(e->binary.lhs);
+            printf(" + i * "); hir_print_expr(e->binary.rhs); printf("): %s", ty_buf); break;
         case HIR_EXPR_COMMA:
         case HIR_EXPR_BINARY:
             printf("("); hir_print_expr(e->binary.lhs);

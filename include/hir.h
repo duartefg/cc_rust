@@ -50,6 +50,7 @@ typedef struct {
     bool in_block;          // Defined in a function, where it may hide a tag of the same name
     bool is_defined;    // A definition `struct T { ... }` was seen
     bool is_complete;   // True once body has been resolved
+    bool is_complex;    // `T _Complex`: the real part, then the imaginary one, of type T
     Span span;
 } HirStructDef;
 
@@ -122,6 +123,7 @@ typedef enum {
     HIR_EXPR_VA_COPY,   // va_copy(binary.lhs, binary.rhs)
     HIR_EXPR_COMPOUND,    // `(T){ ... }`: a local without a name, set when this is evaluated
     HIR_EXPR_STMT,        // `({ ... })`: runs `block`, and gives `block.value`, if not NULL
+    HIR_EXPR_COMPLEX,     // A complex value from its parts: binary.lhs + binary.rhs * i, both of its element type
 } HirExprKind;
 
 // How an operand of `__asm__` is passed
@@ -229,6 +231,7 @@ typedef struct HirExpr {
             bool yields_old;   // `x++`: the value is the one before; else the one stored
             bool is_step;      // `x++`, `++x`: a pointer's value is only borrowed from `x`
             bool is_unused;    // The value is not used
+            struct HirType *op_type;   // `t op= v` with a complex `t` or `v`: the type `t op v` has
         } assign;
 
         struct {

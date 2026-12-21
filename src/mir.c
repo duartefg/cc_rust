@@ -257,8 +257,143 @@ static MirOperand copy_assigned_value(MirBuilder *b, const HirExpr *expr, MirPla
     return value;
 }
 
+// ---- Complex numbers ----
+// A `T _Complex` is a struct of two `T`s. Its arithmetic becomes arithmetic on the parts;
+// multiplying two complex numbers, or dividing by one, calls libgcc's __mulsc3/__muldc3 or
+// __divsc3/__divdc3, as gcc does, for the results it gives with infinities and NaNs.
+
+static bool is_complex(const HirType *t) {
+    return t && t->kind == HIR_TY_STRUCT && t->struct_def && t->struct_def->is_complex;
+}
+
+static HirType *complex_part_type(const HirType *t) {
+    return t->struct_def->fields[0].type;
+}
+
+// A new temporary set to `rv`
+static MirOperand new_value(MirBuilder *b, HirType *ty, MirRvalue rv, Span span) {
+    MirPlace p = { .local = mir_new_temp(b, ty, span) };
+    mir_push_stmt(b, (MirStmt){ .kind = MIR_STMT_ASSIGN, .span = span, .assign = { .lhs = p, .rhs = rv } });
+    return (MirOperand){ .kind = MIR_OP_COPY, .type = ty, .place = p };
+}
+
+// Part `k` of complex value `op`: 0 the real one, 1 the imaginary one
+static MirOperand complex_part(MirBuilder *b, MirOperand op, int k, Span span) {
+    if (op.kind != MIR_OP_COPY) op = new_value(b, op.type, (MirRvalue){ .kind = MIR_RV_USE, .use = op }, span);
+    HirField *f = &op.type->struct_def->fields[k];
+    MirPlace p = op.place;
+    if (p.field) {
+        HirField *combined = ARENA_NEW(b->arena, HirField);
+        *combined = *f;
+        combined->offset += p.field->offset;
+        p.field = combined;
+    } else {
+        p.field = f;
+    }
+    return (MirOperand){ .kind = MIR_OP_COPY, .type = f->type, .place = p };
+}
+
+static MirOperand make_complex(MirBuilder *b, HirType *ty, MirOperand re, MirOperand im, Span span) {
+    MirOperand whole = { .kind = MIR_OP_COPY, .type = ty, .place = { .local = mir_new_temp(b, ty, span) } };
+    MirOperand parts[2] = { re, im };
+    for (int k = 0; k < 2; k++) {
+        mir_push_stmt(b, (MirStmt){
+            .kind = MIR_STMT_ASSIGN,
+            .span = span,
+            .assign = { .lhs = complex_part(b, whole, k, span).place, .rhs = { .kind = MIR_RV_USE, .use = parts[k] } }
+        });
+    }
+    return whole;
+}
+
+static MirOperand scalar_op(MirBuilder *b, TokenType op, MirOperand x, MirOperand y, HirType *ty, Span span) {
+    return new_value(b, ty, (MirRvalue){ .kind = MIR_RV_BINARY, .binary = { .op = op, .lhs = x, .rhs = y } }, span);
+}
+
+static MirOperand negate(MirBuilder *b, MirOperand x, Span span) {
+    return new_value(b, x.type, (MirRvalue){ .kind = MIR_RV_UNARY, .unary = { .op = TOKEN_MINUS, .operand = x } }, span);
+}
+
+// Converts `v` between numeric types, complex ones too
+static MirOperand convert_value(MirBuilder *b, MirOperand v, HirType *to, Span span) {
+    bool from_complex = is_complex(v.type), to_complex = is_complex(to);
+    if (from_complex && to_complex) {
+        if (v.type->struct_def == to->struct_def) return v;
+        HirType *part = complex_part_type(to);
+        return make_complex(b, to, convert_value(b, complex_part(b, v, 0, span), part, span),
+                            convert_value(b, complex_part(b, v, 1, span), part, span), span);
+    }
+    if (from_complex) return convert_value(b, complex_part(b, v, 0, span), to, span);
+    if (to_complex) {
+        HirType *part = complex_part_type(to);
+        MirOperand zero = { .kind = MIR_OP_CONST_FLOAT, .type = part, .float_val = 0.0 };
+        return make_complex(b, to, convert_value(b, v, part, span), zero, span);
+    }
+    if (v.type->kind == to->kind && v.type->is_unsigned == to->is_unsigned) return v;
+    if (v.kind == MIR_OP_CONST_INT && (to->kind == HIR_TY_FLOAT || to->kind == HIR_TY_DOUBLE)) {
+        double f = v.type->is_unsigned ? (double)(unsigned long long)v.int_val : (double)v.int_val;
+        return (MirOperand){ .kind = MIR_OP_CONST_FLOAT, .type = to, .float_val = to->kind == HIR_TY_FLOAT ? (float)f : f };
+    }
+    return new_value(b, to, (MirRvalue){ .kind = MIR_RV_CAST, .cast_from = v }, span);
+}
+
+// `__muldc3(a, b, c, d)` and the like: (a + bi) op (c + di), in libgcc
+static MirOperand complex_libcall(MirBuilder *b, const char *op, HirType *ty, MirOperand *parts, Span span) {
+    char name[16];
+    snprintf(name, sizeof(name), "__%s%cc3", op, complex_part_type(ty)->kind == HIR_TY_FLOAT ? 's' : 'd');
+    MirOperand *args = ARENA_ARRAY(b->arena, MirOperand, 4);
+    memcpy(args, parts, 4 * sizeof(MirOperand));
+    return new_value(b, ty, (MirRvalue){
+        .kind = MIR_RV_CALL,
+        .call = { .func_name = intern_cstr(b->interner, name), .args = args, .arg_count = 4,
+                  .fixed_arg_count = 4, .result_type = ty }
+    }, span);
+}
+
+// `x op y`, where at least one is complex, of type `ty`, and a real one has the type of
+// the parts. The result has type `ty`: complex, or `int` for `==` and `!=`.
+static MirOperand lower_complex_binary(MirBuilder *b, TokenType op, MirOperand x, MirOperand y, HirType *ty,
+                                       Span span) {
+    HirType *c = is_complex(x.type) ? x.type : y.type, *part = complex_part_type(c);
+    bool xc = is_complex(x.type), yc = is_complex(y.type);
+    MirOperand zero = { .kind = MIR_OP_CONST_FLOAT, .type = part, .float_val = 0.0 };
+    MirOperand xr = xc ? complex_part(b, x, 0, span) : x, xi = xc ? complex_part(b, x, 1, span) : zero;
+    MirOperand yr = yc ? complex_part(b, y, 0, span) : y, yi = yc ? complex_part(b, y, 1, span) : zero;
+    switch (op) {
+        case TOKEN_PLUS:
+        case TOKEN_MINUS: {
+            MirOperand im = xc && yc ? scalar_op(b, op, xi, yi, part, span)
+                          : xc ? xi : op == TOKEN_PLUS ? yi : negate(b, yi, span);
+            return make_complex(b, c, scalar_op(b, op, xr, yr, part, span), im, span);
+        }
+        case TOKEN_STAR:
+            if (xc && yc) return complex_libcall(b, "mul", c, (MirOperand[]){ xr, xi, yr, yi }, span);
+            return make_complex(b, c, scalar_op(b, op, xr, yr, part, span),
+                                scalar_op(b, op, xc ? xi : xr, yc ? yi : yr, part, span), span);
+        case TOKEN_SLASH:
+            if (yc) return complex_libcall(b, "div", c, (MirOperand[]){ xr, xi, yr, yi }, span);
+            return make_complex(b, c, scalar_op(b, op, xr, yr, part, span), scalar_op(b, op, xi, yr, part, span), span);
+        default: {   // `==` and `!=`: both parts
+            MirOperand re = scalar_op(b, op, xr, yr, ty, span), im = scalar_op(b, op, xi, yi, ty, span);
+            return scalar_op(b, op == TOKEN_EQUAL_EQUAL ? TOKEN_AMPERSAND : TOKEN_PIPE, re, im, ty, span);
+        }
+    }
+}
+
+static MirOperand lower_complex_unary(MirBuilder *b, TokenType op, MirOperand x, HirType *ty, Span span) {
+    MirOperand re = complex_part(b, x, 0, span), im = complex_part(b, x, 1, span);
+    if (op == TOKEN_MINUS) re = negate(b, re, span);
+    if (op == TOKEN_MINUS || op == TOKEN_TILDE) im = negate(b, im, span);   // `~z`: the conjugate
+    return make_complex(b, ty, re, im, span);
+}
+
 static MirOperand lower_expr_to_operand(MirBuilder *b, const HirExpr *expr) {
     switch (expr->kind) {
+        case HIR_EXPR_COMPLEX: {
+            MirOperand re = lower_expr_to_operand(b, expr->binary.lhs);
+            MirOperand im = lower_expr_to_operand(b, expr->binary.rhs);
+            return make_complex(b, expr->type, re, im, expr->span);
+        }
         case HIR_EXPR_INT_LIT:
             return (MirOperand){ .kind = MIR_OP_CONST_INT, .type = expr->type, .int_val = expr->int_val };
         case HIR_EXPR_FLOAT_LIT:
@@ -352,6 +487,7 @@ static MirOperand lower_expr_to_operand(MirBuilder *b, const HirExpr *expr) {
                 // `(void)expr`: evaluated above, value discarded
                 return (MirOperand){ .kind = MIR_OP_CONST_INT, .type = expr->type, .int_val = 0 };
             }
+            if (is_complex(expr->type) || is_complex(inner.type)) return convert_value(b, inner, expr->type, expr->span);
             bool to_ptr = expr->type->kind == HIR_TY_POINTER;
             bool adds_const = to_ptr && expr->type->pointee->is_const &&
                               !(inner.type && inner.type->kind == HIR_TY_POINTER && inner.type->pointee->is_const);
@@ -383,6 +519,7 @@ static MirOperand lower_expr_to_operand(MirBuilder *b, const HirExpr *expr) {
         }
         case HIR_EXPR_UNARY: {
             MirOperand inner = lower_expr_to_operand(b, expr->unary.operand);
+            if (is_complex(expr->type)) return lower_complex_unary(b, expr->unary.op, inner, expr->type, expr->span);
             MirLocalId tmp = mir_new_temp(b, expr->type, expr->span);
             MirPlace lhs = { .local = tmp };
             mir_push_stmt(b, (MirStmt){
@@ -422,6 +559,9 @@ static MirOperand lower_expr_to_operand(MirBuilder *b, const HirExpr *expr) {
 
             MirOperand lhs_op = lower_expr_to_operand(b, expr->binary.lhs);
             MirOperand rhs_op = lower_expr_to_operand(b, expr->binary.rhs);
+            if (is_complex(lhs_op.type) || is_complex(rhs_op.type)) {
+                return lower_complex_binary(b, expr->binary.op, lhs_op, rhs_op, expr->type, expr->span);
+            }
             MirLocalId tmp = mir_new_temp(b, expr->type, expr->span);
             MirPlace lhs = { .local = tmp };
             mir_push_stmt(b, (MirStmt){
@@ -529,6 +669,20 @@ static MirOperand lower_expr_to_operand(MirBuilder *b, const HirExpr *expr) {
                 }
 
                 MirOperand cur_val = { .kind = MIR_OP_COPY, .type = expr->type, .place = target };
+                if (expr->assign.op_type) {
+                    // In complex type `c`; a real target or value takes part as a real number
+                    HirType *c = expr->assign.op_type;
+                    MirOperand cur = convert_value(b, cur_val, is_complex(expr->type) ? c : complex_part_type(c),
+                                                   expr->span);
+                    MirOperand r = lower_complex_binary(b, bin_op, cur, rhs_op, c, expr->span);
+                    mir_push_stmt(b, (MirStmt){
+                        .kind = MIR_STMT_ASSIGN,
+                        .span = expr->span,
+                        .assign = { .lhs = target,
+                                    .rhs = { .kind = MIR_RV_USE, .use = convert_value(b, r, expr->type, expr->span) } }
+                    });
+                    return copy_assigned_value(b, expr, target);
+                }
                 MirOperand result = cur_val;
                 if (expr->assign.yields_old) result = copy_assigned_value(b, expr, target);
                 HirType *op_ty = rhs_op.type;

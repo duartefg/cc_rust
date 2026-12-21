@@ -31,7 +31,6 @@ static const char PREDEFINED[] =
     "#define __STDC_VERSION__ 201112L\n"
     "#define __STDC_HOSTED__ 1\n"
     "#define __STDC_NO_ATOMICS__ 1\n"
-    "#define __STDC_NO_COMPLEX__ 1\n"
     "#define __STDC_NO_THREADS__ 1\n"
     "#define __STDC_NO_VLA__ 1\n"
     "#define __CC_RUST__ 1\n"
@@ -1056,7 +1055,8 @@ static PPToken eval_has_include(Preprocessor *pp, const PPToken *name, bool is_n
 
 // The built-in functions and types this compiler has, for `__has_builtin`
 static const char *const BUILTINS[] = {
-    "__builtin_unreachable", "__builtin_trap", "__builtin_expect", "__builtin_constant_p", "__builtin_ia32_pause",
+    "__builtin_unreachable", "__builtin_trap", "__builtin_expect", "__builtin_complex", "__builtin_constant_p",
+    "__builtin_ia32_pause",
     "__builtin_offsetof", "__builtin_va_list",
     "__atomic_load_n", "__atomic_store_n", "__atomic_exchange_n", "__atomic_compare_exchange_n", "__atomic_load",
     "__atomic_store", "__atomic_exchange", "__atomic_compare_exchange", "__atomic_fetch_add", "__atomic_add_fetch",

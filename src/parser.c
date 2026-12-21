@@ -474,6 +474,10 @@ static InternedStr parse_asm_label(Parser *p) {
     return len > 0 ? intern_slice(p->interner, buf, len) : NULL;
 }
 
+static bool is_complex_word(Token tok) {
+    return token_is(tok, "_Complex") || token_is(tok, "__complex__");
+}
+
 static bool is_type_start(const Parser *p) {
     switch (p->current.type) {
         case TOKEN_CONST:
@@ -494,7 +498,7 @@ static bool is_type_start(const Parser *p) {
             return true;
         case TOKEN_IDENTIFIER:
             return is_typedef_name(p, p->current) || is_ignored_word(p->current) || is_typeof(p->current) ||
-                   token_is(p->current, "_Atomic") ||
+                   token_is(p->current, "_Atomic") || is_complex_word(p->current) ||
                    is_attribute_start(p->current) || is_alignas(p->current) || is_thread_word(p->current);
         case TOKEN_LBRACKET:
             return is_std_attribute_start((Parser *)p);   // Only reads ahead
@@ -805,9 +809,17 @@ static void parse_decl_specs(Parser *p, DeclSpecs *specs) {
     TypeSpecWords w = { .first = p->current };
     int words = 0;
     bool is_const = false, is_atomic = false, has_attributes = false;
+    Token complex_tok = { 0 };   // `_Complex`, if there is one
 
     for (;;) {
         if (match(p, TOKEN_CONST)) { is_const = true; continue; }
+        if (is_complex_word(p->current)) {
+            if (complex_tok.start) parser_error_at(p, p->current, "duplicate `_Complex`", "repeated");
+            complex_tok = p->current;
+            if (words == 0) w.first = p->current;
+            advance(p);
+            continue;
+        }
         if (token_is(p->current, "_Atomic")) {
             // `_Atomic(T)` is a type; `_Atomic` alone, a qualifier like `const`
             is_atomic = true;
@@ -917,6 +929,10 @@ static void parse_decl_specs(Parser *p, DeclSpecs *specs) {
         break;
     }
 
+    if (words == 0 && complex_tok.start) {   // `_Complex` alone is `double _Complex`
+        w.n_double = 1;
+        words = 1;
+    }
     if (words == 0 && has_attributes && check(p, TOKEN_SEMICOLON)) {
         specs->only_attributes = true;
         type->kind = TYPE_INT;
@@ -927,6 +943,14 @@ static void parse_decl_specs(Parser *p, DeclSpecs *specs) {
         parser_error_at(p, w.first, "these type specifiers cannot be combined", "invalid type");
     } else if (!w.n_other) {
         type_from_words(p, &w, type);
+    }
+    if (complex_tok.start) {
+        if (type->kind == TYPE_FLOAT || type->kind == TYPE_DOUBLE || type->kind == TYPE_LONG_DOUBLE) {
+            type->is_complex = true;
+        } else {
+            parser_error_at(p, complex_tok, "only `float`, `double` and `long double` can be `_Complex`",
+                            "integer complex types are not supported");
+        }
     }
     type->is_const = is_const;
     type->is_atomic = is_atomic;
@@ -1230,6 +1254,18 @@ static void invalid_suffix(Parser *p, Token tok, const char *suffix, const char 
     parser_error_at(p, tok, msg, "not a valid number");
 }
 
+// Removes the `i` or `j` of an imaginary constant from the suffix at `end`: `1.0i`, `1.0fi`,
+// `1.0iF`. Returns whether there was one.
+static bool take_imaginary(char *end) {
+    for (char *s = end; *s; s++) {
+        if (*s == 'i' || *s == 'I' || *s == 'j' || *s == 'J') {
+            memmove(s, s + 1, strlen(s));
+            return true;
+        }
+    }
+    return false;
+}
+
 // The value of integer constant `tok`, with its suffix as INT_LIT_* bits in `flags`
 static long long parse_int_literal(Parser *p, Token tok, int *flags) {
     char buf[128];
@@ -1247,6 +1283,11 @@ static long long parse_int_literal(Parser *p, Token tok, int *flags) {
         parser_error_at(p, tok, "integer literal is too large", "does not fit in `unsigned long`");
     }
     if (buf[0] == '0' && buf[1] != '\0') *flags |= INT_LIT_NOT_DEC;
+    if (take_imaginary(end)) {
+        parser_error_at(p, tok, "integer imaginary constants are not supported",
+                        "write a floating constant, such as `2.0i`");
+        return 0;
+    }
 
     // `u`, `l`/`ll` (same case twice) in either order
     const char *s = end;
@@ -1271,12 +1312,18 @@ static long long parse_int_literal(Parser *p, Token tok, int *flags) {
     return (long long)v;
 }
 
-static double parse_float_literal(Parser *p, Token tok) {
+static double parse_float_literal(Parser *p, Token tok, int *flags) {
     char buf[128];
+    *flags = 0;
     if (!copy_number(p, tok, buf, sizeof(buf))) return 0;
     char *end = NULL;
     double v = strtod(buf, &end);
-    if ((end[0] == 'f' || end[0] == 'F') && end[1] == '\0') return v;
+    if (take_imaginary(end)) *flags |= LIT_IMAGINARY;
+    if (end[0] == '\0') return v;
+    if ((end[0] == 'f' || end[0] == 'F') && end[1] == '\0') {
+        *flags |= LIT_FLOAT;
+        return v;
+    }
     if ((end[0] == 'l' || end[0] == 'L') && end[1] == '\0') {
         parser_error_at(p, tok, "`long double` constants are not supported yet", "`L` suffix");
         return v;
@@ -1429,12 +1476,22 @@ static AstExpr *parse_prefix(Parser *p) {
         return parse_alignof(p, tok);
     }
 
+    if (token_is(tok, "__real__") || token_is(tok, "__imag__")) {   // gcc's parts of a complex value
+        advance(p);
+        AstExpr *expr = ARENA_NEW(p->arena, AstExpr);
+        expr->kind = EXPR_COMPLEX_PART;
+        expr->span = tok.span;
+        expr->int_lit_flags = token_is(tok, "__imag__") ? LIT_IMAGINARY : 0;
+        expr->unary.operand = parse_expression_prec(p, PREC_UNARY);
+        return expr;
+    }
+
     if (match(p, TOKEN_NUMBER)) {
         AstExpr *expr = ARENA_NEW(p->arena, AstExpr);
         expr->span = tok.span;
         if (number_is_float(tok)) {
             expr->kind = EXPR_FLOAT_LIT;
-            expr->float_val = parse_float_literal(p, tok);
+            expr->float_val = parse_float_literal(p, tok, &expr->int_lit_flags);
         } else {
             expr->kind = EXPR_INT_LIT;
             expr->int_val = parse_int_literal(p, tok, &expr->int_lit_flags);
@@ -1725,7 +1782,8 @@ static int max_int(int a, int b) {
 static AstExpr *finish_expr(Parser *p, AstExpr *e) {
     int h = 0;
     switch (e->kind) {
-        case EXPR_UNARY:   h = expr_height(e->unary.operand); break;
+        case EXPR_UNARY:
+        case EXPR_COMPLEX_PART: h = expr_height(e->unary.operand); break;
         case EXPR_INC_DEC: h = expr_height(e->inc_dec.target); break;
         case EXPR_BINARY:  h = max_int(expr_height(e->binary.lhs), expr_height(e->binary.rhs)); break;
         case EXPR_CONDITIONAL:
@@ -2543,6 +2601,11 @@ static void print_expr(const AstExpr *e) {
                           e->unary.op == TOKEN_MINUS ? "-" :
                           e->unary.op == TOKEN_PLUS ? "+" :
                           e->unary.op == TOKEN_TILDE ? "~" : "!");
+            print_expr(e->unary.operand);
+            printf(")");
+            break;
+        case EXPR_COMPLEX_PART:
+            printf("(%s ", e->int_lit_flags & LIT_IMAGINARY ? "__imag__" : "__real__");
             print_expr(e->unary.operand);
             printf(")");
             break;

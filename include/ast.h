@@ -68,6 +68,7 @@ typedef struct AstType {
     AstTypeKind kind;
     bool is_const;
     bool is_atomic;                // `_Atomic`
+    bool is_complex;               // `_Complex`: `float`, `double` or `long double` only
     bool is_unsigned;              // Integer kinds only
     bool is_twin;                  // `signed char` or `long long`, see HirType
     bool is_union;                 // TYPE_STRUCT: `union T`
@@ -125,7 +126,8 @@ typedef enum {
     EXPR_COMPOUND,    // (T){ 1, 2 }
     EXPR_GENERIC,     // _Generic(expr, int: a, default: b)
     EXPR_STMT,        // ({ int x = f(); x + 1; })
-    EXPR_INIT_LIST    // { 1, .x = 2, [3] = 4 }: only as (part of) a variable's initializer
+    EXPR_INIT_LIST,   // { 1, .x = 2, [3] = 4 }: only as (part of) a variable's initializer
+    EXPR_COMPLEX_PART // `__real__ z` or, with LIT_IMAGINARY in int_lit_flags, `__imag__ z`: unary.operand
 } AstExprKind;
 
 // One step of a member designator, of `offsetof` or in an initializer: `.field` or `[index]`
@@ -147,6 +149,8 @@ typedef struct {
 #define INT_LIT_LONG     2   // `l`, `L`, `ll` or `LL` suffix
 #define INT_LIT_LONG_LONG 8  // `ll` or `LL`; INT_LIT_LONG is set as well
 #define INT_LIT_NOT_DEC  4   // Hex, octal or binary: may also take an unsigned type
+#define LIT_IMAGINARY    16  // `2.0i`, `1.0iF`: an imaginary floating constant; `__imag__`
+#define LIT_FLOAT        32  // EXPR_FLOAT_LIT: `f` or `F` suffix
 
 // `int: value` in `_Generic`
 typedef struct {
@@ -160,7 +164,7 @@ typedef struct AstExpr {
     Span span;
     int depth;         // Height of this expression tree (1 for a leaf), bounded by the parser
     int type_depth;    // Height of the tallest expression inside its type operand
-    int int_lit_flags; // EXPR_INT_LIT: INT_LIT_* bits
+    int int_lit_flags; // EXPR_INT_LIT: INT_LIT_* bits; EXPR_FLOAT_LIT: LIT_* bits
     size_t str_len;    // EXPR_STRING_LIT: its length, which counts any `\0` inside
     union {
         long long int_val;   // EXPR_INT_LIT: the value's bits (values above LLONG_MAX wrap)
