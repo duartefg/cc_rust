@@ -87,7 +87,8 @@ What `-std=c11` does *not* mean: the language the compiler **accepts** is a C su
   - `sizeof` is a compile-time `unsigned long` (`size_t`) constant; its operand is never evaluated. Arrays keep their full size (`sizeof(arr) / sizeof(arr[0])`), and `sizeof "abc"` is 4, as in gcc.
 - **MIR CFG, Safety Checker & Drop Elaboration (`mir.c`):** Lowers functions into basic blocks (`BasicBlock`), turning `&&`/`||` into branches so they short-circuit (in `if`/`while`/`for` conditions, `&&`, `||` and `!` become control flow directly, so each operand gets its own branch), and runs forward dataflow analysis to catch:
   - Uninitialized variable reads
-  - Dangling stack pointers (`return &local`), including pointers into local arrays, however they were computed (`return buf + 1`)
+  - Dangling stack pointers (`return &local`), including pointers into local arrays, however they were computed (`return buf + 1`), also by a function that returns one of its arguments: `return strcpy(buf, s)`, or a call to your own `char *skip(char *s)`. The checker looks into functions defined in the same file and knows the common libc ones; other functions are trusted
+  - Global variables left with the address of a local: `current = &item;` is fine if the same function stores something else in `current` before `item` goes out of scope, on every path. Locals that live until the end of `main` are exempt, as the program ends with them
   - Use-after-free & double-free
   - Use-after-move (`note: value moved here`); a heap pointer passed through `...` (e.g. to `printf`) is borrowed, not moved
   - Automatic `free()` insertion & conditional drop flags at scope exit

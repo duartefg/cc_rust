@@ -283,6 +283,15 @@ class Gen:
             self.emit(f"    if (lo {r.choice(['<', '<='])} hi) {{ hi -= (hi - lo) / 2; *hi = {v}; }}")
             self.emit(f"    {v} += (int)((char *)hi - (char *)arr);")
             self.emit("}")
+        elif k < 0.792:
+            v, w = r.choice(ints), r.choice(ints)
+            self.emit("{")
+            self.emit(f"    int near = {v}, row[3] = {{ {w}, 1 }};")
+            self.emit(f"    kept = {r.choice(['&near', 'row', 'row + 1', '&row[2]', 'same(row)'])};")
+            self.emit("    int *got = kept;")
+            self.emit(f"    if (got) {{ *got += 3; {w} = (near + row[0] + row[1] + row[2]) % 30011; }}")
+            self.emit("    kept = 0;")  # A global must not keep the address any longer
+            self.emit("}")
         elif k < 0.80:
             self.emit(f"c = {self.int_expr(ints, dbls, 2)};")
             self.emit(f"{r.choice(ints)} += c;")
@@ -344,6 +353,8 @@ class Gen:
             "    char tag;",
             "};",
             "",
+            "int *kept;",
+            "int *same(int *p) { return p; }",
             "struct State {",
             "    int n;",
             "    struct Inner inner;",

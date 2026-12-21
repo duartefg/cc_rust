@@ -1204,7 +1204,8 @@ typedef enum {
 typedef enum {
     PROV_UNKNOWN = 0,
     PROV_LOCAL_STACK,   // Points to a local stack variable (`&x`)!
-    PROV_HEAP           // Returned by `malloc()`
+    PROV_HEAP,          // Returned by `malloc()`
+    PROV_LOCAL_LOAN     // Computed from a pointer to a local; the borrow checker follows it
 } PtrProvenance;
 
 typedef enum {
@@ -1216,7 +1217,7 @@ typedef enum {
 typedef struct {
     LocalState state;
     PtrProvenance prov;
-    MirLocalId target_local; // If prov == PROV_LOCAL_STACK, which local it borrows
+    MirLocalId target_local; // If prov is PROV_LOCAL_STACK or PROV_LOCAL_LOAN, which local it borrows
     Nullness null;
     uint32_t null_src;       // Named slot the possibly-null value came from (for temps)
     // If prov == PROV_LOCAL_STACK: it points into an array, so pointers computed from it do
@@ -1229,10 +1230,23 @@ typedef struct {
     const HirGlobal *null_global; // Global variable it was read from, or NULL
 } SlotInfo;
 
+// Which parameters the result of a function may point into: `char *skip(char *s)` returns
+// `s` or a pointer computed from it. Only functions with a body in this file have one.
+typedef struct {
+    const MirBody *body;
+    uint64_t params;         // Bit i: parameter i
+} ResultFlow;
+
+typedef struct {
+    ResultFlow *items;
+    int count;
+} ResultFlows;
+
 typedef struct {
     const MirBody *body;
     const SlotTable *t;
     DiagEngine *diag;
+    const ResultFlows *flows;
     const HirGlobal *globals;
     int global_count;
     bool *reported;          // Per slot: report each slot's first error only
@@ -1263,10 +1277,10 @@ static SlotInfo join_slot(SlotInfo a, SlotInfo b) {
         }
     }
     if (a.prov != b.prov) {
-        out.prov = (a.prov == PROV_LOCAL_STACK || b.prov == PROV_LOCAL_STACK)
-                       ? PROV_LOCAL_STACK
-                       : PROV_UNKNOWN;
-        const SlotInfo *local = (b.prov == PROV_LOCAL_STACK) ? &b : &a;
+        PtrProvenance local_prov = (a.prov == PROV_LOCAL_STACK || b.prov == PROV_LOCAL_STACK) ? PROV_LOCAL_STACK
+                                                                                              : PROV_LOCAL_LOAN;
+        out.prov = (a.prov == local_prov || b.prov == local_prov) ? local_prov : PROV_UNKNOWN;
+        const SlotInfo *local = (b.prov == local_prov) ? &b : &a;
         out.target_local = local->target_local;
         out.in_array = local->in_array;
     }
@@ -1565,35 +1579,79 @@ static void null_transfer(const CheckCtx *cx, const SlotInfo *slots, SlotInfo *f
     }
 }
 
-// Whether `rhs` is a pointer into an array inside a local, such as `buf`, `buf + 1`,
-// `(char *)p`, `&s.buf[2]` or `&p[1]` with `p` one itself. Sets the local's id.
-static bool points_into_local_array(const CheckCtx *cx, const SlotInfo *slots, const MirRvalue *rhs,
-                                    MirLocalId *target) {
-    MirPlace place;
-    bool is_address = true;    // The pointer is the address of `place`, not its value
-    if (rhs->kind == MIR_RV_REF) {
-        place = rhs->ref_place;
-        const HirType *ty = mir_place_type(cx->body, place);
-        if (!place.deref && (!ty || ty->kind != HIR_TY_ARRAY)) return false;
-    } else {
-        MirOperand op;
-        if (rhs->kind == MIR_RV_USE)         op = rhs->use;
-        else if (rhs->kind == MIR_RV_CAST)   op = rhs->cast_from;
-        else if (rhs->kind == MIR_RV_BINARY) op = rhs->binary.lhs;
-        else return false;
-        if (op.kind != MIR_OP_COPY || !op.type) return false;
-        place = op.place;
-        is_address = op.type->kind == HIR_TY_ARRAY;
-        if (!is_address && op.type->kind != HIR_TY_POINTER) return false;
+// The parameters that the result of `call` may point into, as a bit set
+static uint64_t result_flow(const ResultFlows *flows, const MirRvalue *call) {
+    static const struct { const char *name; int param; } libc[] = {
+        { "strcpy", 0 }, { "strncpy", 0 }, { "strcat", 0 }, { "strncat", 0 }, { "stpcpy", 0 },
+        { "stpncpy", 0 }, { "memcpy", 0 }, { "memmove", 0 }, { "mempcpy", 0 }, { "memset", 0 },
+        { "strchr", 0 }, { "strrchr", 0 }, { "strchrnul", 0 }, { "strstr", 0 }, { "strcasestr", 0 },
+        { "strpbrk", 0 }, { "strtok", 0 }, { "memchr", 0 }, { "memrchr", 0 }, { "rawmemchr", 0 },
+        { "memmem", 0 }, { "fgets", 0 }, { "getcwd", 0 }, { "realpath", 1 }, { "bsearch", 1 },
+        { "inet_ntop", 2 }, { "asctime_r", 1 }, { "ctime_r", 1 }, { "gmtime_r", 1 }, { "localtime_r", 1 },
+    };
+    if (call->call.is_indirect) return 0;
+    for (int i = 0; i < flows->count; i++) {
+        if (flows->items[i].body->name == call->call.func_name) return flows->items[i].params;
     }
-    if (is_address && !place.deref) {
-        *target = place.local;
-        return true;
+    for (size_t i = 0; i < sizeof(libc) / sizeof(libc[0]); i++) {
+        if (strcmp(libc[i].name, call->call.func_name) == 0) return (uint64_t)1 << libc[i].param;
     }
-    uint32_t s = is_address ? place.local : slot_of_place(cx->t, place);
-    if (s == NO_SLOT || (!is_address && place.deref)) return false;   // Loaded from memory
+    return 0;
+}
+
+// Whether pointer value `op` points into a local. PROV_LOCAL_STACK: into an array inside it,
+// such as `buf` or `s.buf`, or a pointer computed from one. PROV_LOCAL_LOAN: another
+// pointer to a local, such as `p` after `p = &x`. Else PROV_UNKNOWN. Sets the local's id.
+static PtrProvenance operand_target(const CheckCtx *cx, const SlotInfo *slots, MirOperand op, MirLocalId *target) {
+    if (op.kind != MIR_OP_COPY || !op.type) return PROV_UNKNOWN;
+    bool is_array = op.type->kind == HIR_TY_ARRAY;   // Its address is the pointer
+    if (is_array && !op.place.deref) {
+        *target = op.place.local;
+        return PROV_LOCAL_STACK;
+    }
+    if (!is_array && (op.type->kind != HIR_TY_POINTER || op.place.deref)) return PROV_UNKNOWN;
+    uint32_t s = is_array ? op.place.local : slot_of_place(cx->t, op.place);
+    if (s == NO_SLOT || (slots[s].prov != PROV_LOCAL_STACK && slots[s].prov != PROV_LOCAL_LOAN)) return PROV_UNKNOWN;
     *target = slots[s].target_local;
-    return slots[s].prov == PROV_LOCAL_STACK && slots[s].in_array;
+    return slots[s].prov == PROV_LOCAL_STACK && slots[s].in_array ? PROV_LOCAL_STACK : PROV_LOCAL_LOAN;
+}
+
+// The same for the pointer that `rhs` computes: `buf + 1`, `(char *)p`, `&p[1]`, `strcpy(buf, s)`
+static PtrProvenance rvalue_target(const CheckCtx *cx, const SlotInfo *slots, const MirRvalue *rhs,
+                                   MirLocalId *target) {
+    switch (rhs->kind) {
+        case MIR_RV_USE:    return operand_target(cx, slots, rhs->use, target);
+        case MIR_RV_CAST:   return operand_target(cx, slots, rhs->cast_from, target);
+        case MIR_RV_BINARY: return operand_target(cx, slots, rhs->binary.lhs, target);
+        case MIR_RV_REF: {
+            MirPlace place = rhs->ref_place;
+            const HirType *ty = mir_place_type(cx->body, place);
+            if (!place.deref) {
+                *target = place.local;
+                return ty && ty->kind == HIR_TY_ARRAY ? PROV_LOCAL_STACK : PROV_LOCAL_LOAN;
+            }
+            const SlotInfo *base = &slots[place.local];
+            if (base->prov != PROV_LOCAL_STACK && base->prov != PROV_LOCAL_LOAN) return PROV_UNKNOWN;
+            *target = base->target_local;
+            return base->prov == PROV_LOCAL_STACK && base->in_array ? PROV_LOCAL_STACK : PROV_LOCAL_LOAN;
+        }
+        case MIR_RV_CALL: {
+            PtrProvenance found = PROV_UNKNOWN;
+            uint64_t params = 0;
+            for (int a = 0; a < rhs->call.arg_count && a < 64 && found != PROV_LOCAL_STACK; a++) {
+                MirLocalId local;
+                PtrProvenance prov = operand_target(cx, slots, rhs->call.args[a], &local);
+                if (prov == PROV_UNKNOWN) continue;
+                if (!params) params = result_flow(cx->flows, rhs);
+                if (!params) break;
+                if (!(params >> a & 1)) continue;
+                found = prov;
+                *target = local;
+            }
+            return found;
+        }
+        default: return PROV_UNKNOWN;
+    }
 }
 
 static void transfer_stmt(const CheckCtx *cx, SlotInfo *slots, const MirStmt *stmt) {
@@ -1670,14 +1728,8 @@ static void transfer_stmt(const CheckCtx *cx, SlotInfo *slots, const MirStmt *st
     // Catch storing a stack-local borrow into an outliving pointer parameter (`*out_ptr = &local`)
     if (cx->emit_errors && lhs.deref && body->locals[lhs.local].is_param &&
         rhs.kind == MIR_RV_USE && rhs.use.kind == MIR_OP_COPY) {
-        uint32_t s = slot_of_place(t, rhs.use.place);
-        MirLocalId target = 0;
-        bool is_local = points_into_local_array(cx, slots, &rhs, &target);
-        if (!is_local && s != NO_SLOT && slots[s].prov == PROV_LOCAL_STACK) {
-            is_local = true;
-            target = slots[s].target_local;
-        }
-        if (is_local) {
+        MirLocalId target;
+        if (operand_target(cx, slots, rhs.use, &target) != PROV_UNKNOWN) {
             char msg[256];
             snprintf(msg, sizeof(msg),
                      "dangling pointer: cannot store address of stack variable `%s` into outliving pointer `%s`",
@@ -1771,10 +1823,11 @@ static void transfer_stmt(const CheckCtx *cx, SlotInfo *slots, const MirStmt *st
         fresh.prov = PROV_HEAP;
     }
     MirLocalId target;
-    if (type_is_pointer(lhs_ty) && points_into_local_array(cx, slots, &rhs, &target)) {
-        fresh.prov = PROV_LOCAL_STACK;
+    PtrProvenance prov = type_is_pointer(lhs_ty) ? rvalue_target(cx, slots, &rhs, &target) : PROV_UNKNOWN;
+    if (prov == PROV_LOCAL_STACK || (prov == PROV_LOCAL_LOAN && fresh.prov != PROV_LOCAL_STACK)) {
+        fresh.prov = prov;
         fresh.target_local = target;
-        fresh.in_array = true;
+        fresh.in_array = prov == PROV_LOCAL_STACK;
     }
     null_transfer(cx, slots, &fresh, dst, &rhs, span);
     slots[dst] = fresh;
@@ -2726,7 +2779,250 @@ static void apply_null_tests(SlotInfo *slots, const NullTest *tests, int n, bool
     }
 }
 
-static void mir_check_body(const MirModule *mir, const MirBody *body, DiagEngine *diag) {
+// ----------------------------------------------------------------------------
+// Addresses of locals left in global variables
+// ----------------------------------------------------------------------------
+//
+// `current = &item; run(); current = 0;` is fine: the global is set again while `item`
+// still exists. So a store is followed along every path, and reported if the local can go
+// out of scope before the function stores something else in the same place.
+
+typedef struct {
+    InternedStr symbol;    // NULL: not a store to a global variable
+    bool is_exact;         // `lo` and `hi` are known: not `table[i]`
+    size_t lo, hi;
+    const HirType *type;
+} GlobalPlace;
+
+// The part of a global variable that statement `at` of `bb` writes
+static GlobalPlace stored_global(const MirBody *body, const MirBasicBlock *bb, int at) {
+    const MirStmt *st = &bb->stmts[at];
+    GlobalPlace out = { .is_exact = true };
+    if (st->kind != MIR_STMT_ASSIGN || !st->assign.lhs.deref) return out;
+    MirPlace place = st->assign.lhs;
+    out.type = mir_place_type(body, place);
+    size_t size = out.type ? out.type->size : 0;
+    // `g[i]` and `g.a[i].b` are computed in steps from the address of `g`, in temps
+    for (int i = at;; ) {
+        if (place.field) out.lo += place.field->offset;
+        const MirLocalDecl *base = &body->locals[place.local];
+        if (base->global) {
+            out.symbol = base->global;
+            out.hi = out.lo + size;
+            return out;
+        }
+        if (!base->is_temp) return out;
+        do i--;
+        while (i >= 0 && !(bb->stmts[i].kind == MIR_STMT_ASSIGN && !bb->stmts[i].assign.lhs.deref &&
+                           bb->stmts[i].assign.lhs.local == place.local));
+        if (i < 0) return out;
+        const MirRvalue *rhs = &bb->stmts[i].assign.rhs;
+        if (rhs->kind == MIR_RV_REF && rhs->ref_place.deref) {
+            place = rhs->ref_place;
+            continue;
+        }
+        if (rhs->kind != MIR_RV_BINARY || rhs->binary.lhs.kind != MIR_OP_COPY) return out;
+        MirOperand from = rhs->binary.lhs;
+        bool is_array = from.type->kind == HIR_TY_ARRAY;
+        if (is_array ? !from.place.deref : from.place.deref || !type_is_pointer(from.type)) return out;
+        const HirType *elem = is_array ? from.type->array.elem : from.type->pointee;
+        if (rhs->binary.rhs.kind == MIR_OP_CONST_INT && rhs->binary.op != TOKEN_MINUS) {
+            out.lo += (size_t)rhs->binary.rhs.int_val * elem->size;
+        } else {
+            out.is_exact = false;
+        }
+        place = from.place;
+    }
+}
+
+// Only the end of the function follows statement `at`: every other local dies as well
+static bool only_return_follows(const MirBasicBlock *bb, int at) {
+    if (bb->terminator.kind != MIR_TERM_RETURN) return false;
+    for (int i = at; i < bb->stmt_count; i++) {
+        if (bb->stmts[i].kind != MIR_STMT_STORAGE_DEAD) return false;
+    }
+    return true;
+}
+
+// Whether `target` can go out of scope while `stored`, set by statement `at` of block
+// `from`, still holds its address
+static bool outlives_local(const MirBody *body, MirBlockId from, int at, GlobalPlace stored, MirLocalId target) {
+    bool is_main = strcmp(body->name, "main") == 0;   // The program ends with it
+    bool *seen = calloc(body->block_count, sizeof(bool));
+    MirBlockId *work = malloc((body->block_count + 1) * sizeof(MirBlockId));
+    uint32_t n = 0;
+    bool found = false;
+    work[n++] = from;
+    for (int start = at + 1; n > 0 && !found; start = 0) {
+        const MirBasicBlock *bb = &body->blocks[work[--n]];
+        bool ends = false;
+        for (int i = start; i < bb->stmt_count && !ends; i++) {
+            const MirStmt *st = &bb->stmts[i];
+            if (st->kind == MIR_STMT_STORAGE_DEAD) {
+                if (st->dead_local != target) continue;
+                ends = true;
+                found = !(is_main && only_return_follows(bb, i));
+            } else if (stmt_is_noreturn(st)) {
+                ends = true;
+            } else {
+                GlobalPlace g = stored_global(body, bb, i);
+                ends = g.symbol == stored.symbol && g.is_exact && stored.is_exact &&
+                       g.lo <= stored.lo && g.hi >= stored.hi;
+            }
+        }
+        if (ends) continue;
+        // Parameters live until the function returns
+        if (bb->terminator.kind == MIR_TERM_RETURN) found = !is_main;
+        MirBlockId succs[2];
+        int count = block_succs(bb, succs);
+        for (int k = 0; k < count; k++) {
+            if (seen[succs[k]]) continue;
+            seen[succs[k]] = true;
+            work[n++] = succs[k];
+        }
+    }
+    free(seen);
+    free(work);
+    return found;
+}
+
+static void report_kept_address(const CheckCtx *cx, MirBlockId b, int at, GlobalPlace stored, MirLocalId target) {
+    if (!outlives_local(cx->body, b, at, stored, target)) return;
+    const HirGlobal *g = find_global(cx, stored.symbol);
+    const char *local = cx->body->locals[target].name;
+    char path[96] = "", msg[320];
+    if (g && g->type->kind == HIR_TY_STRUCT && stored.is_exact) {
+        field_path(g->type, stored.lo, stored.type, path, sizeof(path));
+    }
+    snprintf(msg, sizeof(msg),
+             "dangling pointer: %s variable `%s%s` can still hold the address of `%s` when `%s` goes out of scope",
+             g && g->link_name != g->name ? "static" : "global", g ? g->name : stored.symbol, path, local, local);
+    diag_emit(cx->diag, DIAG_ERROR, cx->body->blocks[b].stmts[at].span, msg,
+              "store something else there before the local is gone");
+}
+
+// Checks statement `at` of block `b`, if it stores the address of a local in a global
+static void check_global_store(const CheckCtx *cx, const SlotInfo *slots, MirBlockId b, int at) {
+    const MirBasicBlock *bb = &cx->body->blocks[b];
+    const MirStmt *st = &bb->stmts[at];
+    if (st->kind != MIR_STMT_ASSIGN || !st->assign.lhs.deref) return;
+    const MirRvalue *rhs = &st->assign.rhs;
+    HirType *ty = mir_place_type(cx->body, st->assign.lhs);
+    MirLocalId target;
+    if (type_is_pointer(ty)) {
+        if (rvalue_target(cx, slots, rhs, &target) == PROV_UNKNOWN) return;
+        GlobalPlace stored = stored_global(cx->body, bb, at);
+        if (stored.symbol) report_kept_address(cx, b, at, stored, target);
+        return;
+    }
+    // A struct: look at each pointer in it
+    uint32_t lo, hi;
+    if (rhs->kind != MIR_RV_USE || rhs->use.kind != MIR_OP_COPY ||
+        !place_field_slots(cx->t, rhs->use.place, rhs->use.type, &lo, &hi)) return;
+    size_t start = rhs->use.place.field ? rhs->use.place.field->offset : 0;
+    for (uint32_t f = lo; f < hi; f++) {
+        if (slots[f].prov != PROV_LOCAL_STACK && slots[f].prov != PROV_LOCAL_LOAN) continue;
+        GlobalPlace stored = stored_global(cx->body, bb, at);
+        if (!stored.symbol) return;
+        stored.lo += cx->t->field[f].offset - start;
+        stored.hi = stored.lo + 8;
+        stored.type = cx->t->field[f].type;
+        report_kept_address(cx, b, at, stored, slots[f].target_local);
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Which parameters a function's result may point into
+// ----------------------------------------------------------------------------
+
+// The parameters that pointer value `op` may point into; `into` has them for each local
+static uint64_t operand_flow(const uint64_t *into, MirOperand op) {
+    if (op.kind != MIR_OP_COPY || !op.type) return 0;
+    if (op.type->kind == HIR_TY_ARRAY) return op.place.deref ? into[op.place.local] : 0;   // `s->text`
+    if (op.type->kind != HIR_TY_POINTER || op.place.deref || op.place.field) return 0;
+    return into[op.place.local];
+}
+
+static uint64_t rvalue_flow(const ResultFlows *flows, const uint64_t *into, const MirRvalue *rhs) {
+    switch (rhs->kind) {
+        case MIR_RV_USE:    return operand_flow(into, rhs->use);
+        case MIR_RV_CAST:   return operand_flow(into, rhs->cast_from);
+        case MIR_RV_BINARY: return operand_flow(into, rhs->binary.lhs);
+        case MIR_RV_REF:    return rhs->ref_place.deref ? into[rhs->ref_place.local] : 0;
+        case MIR_RV_CALL: {
+            uint64_t params = result_flow(flows, rhs), out = 0;
+            for (int a = 0; a < rhs->call.arg_count && a < 64; a++) {
+                if (params >> a & 1) out |= operand_flow(into, rhs->call.args[a]);
+            }
+            return out;
+        }
+        default: return 0;
+    }
+}
+
+static uint64_t compute_result_flow(const ResultFlows *flows, const MirBody *body) {
+    if (!type_is_pointer(body->return_type)) return 0;
+    uint32_t n = body->local_count;
+    size_t row = n * sizeof(uint64_t);
+    uint64_t *in = calloc(body->block_count, row);
+    uint64_t *cur = malloc(row);
+    uint64_t result = 0;
+    for (uint32_t l = 0, param = 0; l < n && param < 64; l++) {
+        if (body->locals[l].is_param) in[l] = (uint64_t)1 << param++;
+    }
+    for (bool changed = true; changed;) {
+        changed = false;
+        for (uint32_t b = 0; b < body->block_count; b++) {
+            const MirBasicBlock *bb = &body->blocks[b];
+            memcpy(cur, in + (size_t)b * n, row);
+            for (int i = 0; i < bb->stmt_count; i++) {
+                const MirStmt *st = &bb->stmts[i];
+                if (st->kind != MIR_STMT_ASSIGN || st->assign.lhs.deref || st->assign.lhs.field) continue;
+                bool is_pointer = type_is_pointer(body->locals[st->assign.lhs.local].type);
+                cur[st->assign.lhs.local] = is_pointer ? rvalue_flow(flows, cur, &st->assign.rhs) : 0;
+            }
+            if (bb->terminator.kind == MIR_TERM_RETURN && bb->terminator.has_return_val) {
+                result |= operand_flow(cur, bb->terminator.return_val);
+            }
+            MirBlockId succs[2];
+            int count = block_succs(bb, succs);
+            for (int k = 0; k < count; k++) {
+                uint64_t *to = in + (size_t)succs[k] * n;
+                for (uint32_t l = 0; l < n; l++) {
+                    if (cur[l] & ~to[l]) {
+                        to[l] |= cur[l];
+                        changed = true;
+                    }
+                }
+            }
+        }
+    }
+    free(in);
+    free(cur);
+    return result;
+}
+
+static ResultFlows compute_result_flows(const MirModule *mir) {
+    ResultFlows flows = { .items = malloc((size_t)(mir->body_count + 1) * sizeof(ResultFlow)) };
+    for (int i = 0; i < mir->body_count; i++) {
+        const MirBody *body = mir->bodies[i];
+        bool is_prototype = body->block_count == 0 || body->blocks[0].terminator.kind == MIR_TERM_NONE;
+        if (!is_prototype) flows.items[flows.count++] = (ResultFlow){ .body = body };
+    }
+    // Functions can return each other's results, also in circles
+    for (bool changed = true; changed;) {
+        changed = false;
+        for (int i = 0; i < flows.count; i++) {
+            uint64_t params = compute_result_flow(&flows, flows.items[i].body);
+            if (params == flows.items[i].params) continue;
+            flows.items[i].params = params;
+            changed = true;
+        }
+    }
+    return flows;
+}
+
+static void mir_check_body(const MirModule *mir, const ResultFlows *flows, const MirBody *body, DiagEngine *diag) {
     uint32_t n_blocks = body->block_count;
     if (n_blocks == 0 || body->local_count == 0) return;
 
@@ -2739,6 +3035,7 @@ static void mir_check_body(const MirModule *mir, const MirBody *body, DiagEngine
         .body = body,
         .t = &table,
         .diag = diag,
+        .flows = flows,
         .globals = mir->globals,
         .global_count = mir->global_count,
         .reported = calloc(n_slots, sizeof(bool)),
@@ -2816,6 +3113,7 @@ static void mir_check_body(const MirModule *mir, const MirBody *body, DiagEngine
         const MirBasicBlock *bb = &body->blocks[b];
         for (int s = 0; s < bb->stmt_count; s++) {
             borrow_check_stmt(bc, b, s, cur);
+            check_global_store(&cx, cur, b, s);
             transfer_stmt(&cx, cur, &bb->stmts[s]);
             if (stmt_is_noreturn(&bb->stmts[s])) memset(cur, 0, sizeof(cur));
         }
@@ -2830,9 +3128,11 @@ static void mir_check_body(const MirModule *mir, const MirBody *body, DiagEngine
 }
 
 void mir_check_safety(const MirModule *mir, DiagEngine *diag) {
+    ResultFlows flows = compute_result_flows(mir);
     for (int i = 0; i < mir->body_count; i++) {
-        mir_check_body(mir, mir->bodies[i], diag);
+        mir_check_body(mir, &flows, mir->bodies[i], diag);
     }
+    free(flows.items);
 }
 
 // ============================================================================
