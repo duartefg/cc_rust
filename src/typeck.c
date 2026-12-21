@@ -2,6 +2,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <ctype.h>
 
 // ============================================================================
 // 1. SCOPED SYMBOL TABLE, TYPEDEFS & TYPE CHECKER STATE
@@ -968,11 +969,28 @@ static bool is_assignable(const HirType *target, const AstExpr *rhs_ast, const H
 static HirExpr *check_expr(TypeChecker *tc, const AstExpr *expr);
 
 // Checks `va_start(ap, last)`, `va_end(ap)` and `va_copy(dst, src)`
-// `__builtin_unreachable()` and `__builtin_trap()` call `abort()`, so that a path that
+// `__builtin_constant_p(e)` is 1 if `e` is an integer constant. `__builtin_unreachable()` and
+// `__builtin_trap()` call `abort()`, so that a path that
 // reaches one ends, also for the safety checks. `__builtin_expect(e, c)` is `e`, as a
 // `long`. NULL for another name.
 static HirExpr *check_gnu_builtin(TypeChecker *tc, const AstExpr *expr, HirExpr *out) {
     InternedStr name = expr->call.callee->ident;
+    if (strcmp(name, "__builtin_constant_p") == 0) {
+        // 1 for an integer constant expression; the operand is not evaluated
+        if (expr->call.arg_count != 1) {
+            diag_emit(tc->diag, DIAG_ERROR, expr->span, "`__builtin_constant_p` takes 1 argument",
+                      "wrong number of arguments");
+            return out;
+        }
+        HirExpr *value = check_expr(tc, expr->call.args[0]);
+        if (value->type->kind == HIR_TY_ERROR) return out;
+        ConstVal v;
+        const char *why;
+        out->kind = HIR_EXPR_INT_LIT;
+        out->type = tc->ty_int;
+        out->int_val = is_integer_type(value->type) && eval_const(value, &v, &why);
+        return out;
+    }
     bool is_expect = strcmp(name, "__builtin_expect") == 0;
     if (!is_expect && strcmp(name, "__builtin_unreachable") != 0 && strcmp(name, "__builtin_trap") != 0) return NULL;
     int wanted = is_expect ? 2 : 0;
@@ -2863,6 +2881,239 @@ static void declare_in_block(TypeChecker *tc, const AstStmt *stmt, bool is_unsiz
     });
 }
 
+// The x86-64 registers by number, in each size, for clobbers
+static const char *const ASM_REG_NAMES[4][16] = {
+    { "rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15" },
+    { "eax", "ecx", "edx", "ebx", "esp", "ebp", "esi", "edi", "r8d", "r9d", "r10d", "r11d", "r12d", "r13d", "r14d", "r15d" },
+    { "ax", "cx", "dx", "bx", "sp", "bp", "si", "di", "r8w", "r9w", "r10w", "r11w", "r12w", "r13w", "r14w", "r15w" },
+    { "al", "cl", "dl", "bl", "spl", "bpl", "sil", "dil", "r8b", "r9b", "r10b", "r11b", "r12b", "r13b", "r14b", "r15b" },
+};
+
+#define ASM_MAX_REGS 12   // Registers operands may take: all but %rsp, %rbp, and two for the outputs' addresses
+
+// Reads constraint `c` of operand `op` into `out`. `value` is the checked operand: an input's
+// value, or an output's address.
+static bool asm_constraint(TypeChecker *tc, const AstAsmOperand *op, const HirExpr *value, bool is_output,
+                           int output_count, HirAsmOperand *out) {
+    const char *c = op->constraint->str_val;
+    size_t len = op->constraint->str_len;
+    bool reg = false, mem = false, imm = false;
+    int fixed = -1, match = -1;
+    const char *bad = NULL;
+    if (is_output && (len == 0 || (c[0] != '=' && c[0] != '+'))) bad = "an output's constraint starts with `=` or `+`";
+    for (size_t i = 0; i < len && !bad && c[i] != ','; i++) {   // The first alternative
+        switch (c[i]) {
+            case '=': case '&': case '%': case '*': case '?': case '!': break;
+            case '+': out->is_readwrite = true; break;
+            case 'r': case 'q': case 'Q': case 'R': case 'l': reg = true; break;
+            case 'g': reg = imm = true; break;
+            case 'a': fixed = 0; break;
+            case 'b': fixed = 3; break;
+            case 'c': fixed = 1; break;
+            case 'd': fixed = 2; break;
+            case 'S': fixed = 6; break;
+            case 'D': fixed = 7; break;
+            case 'm': case 'o': case 'V': case '<': case '>': mem = true; break;
+            case 'i': case 'n': case 'I': case 'J': case 'K': case 'L': case 'M': case 'N': case 'e': case 'Z': case 'E':
+            case 'F': imm = true; break;
+            default:
+                if (c[i] >= '0' && c[i] <= '9' && !is_output) {
+                    match = c[i] - '0';
+                    if (match >= output_count) bad = "it names an operand that is not an output";
+                } else {
+                    bad = "this kind of operand is not supported (registers, `m`, `i` and digits are)";
+                }
+        }
+    }
+    if (bad) goto fail;
+    if (is_output && !value->type->pointee) return false;   // Reported
+    const HirType *ty = is_output ? value->type->pointee : value->type;
+    ConstVal v;
+    const char *why;
+    if (!is_output && imm && is_integer_type(ty) && eval_const(value, &v, &why)) {
+        out->kind = ASM_IMM;
+        out->imm = v.i;
+        return true;
+    }
+    if (match >= 0 || fixed >= 0 || reg) {
+        out->kind = ASM_REG;
+        out->fixed_reg = fixed;
+        out->match = match;
+        if (!(is_integer_type(ty) || ty->kind == HIR_TY_POINTER) || ty->size > 8) {
+            bad = "a register holds an integer or a pointer";
+            goto fail;
+        }
+        out->size = (int)ty->size;
+        return true;
+    }
+    if (mem) {
+        out->kind = ASM_MEM;
+        out->size = (int)ty->size;
+        return true;
+    }
+    if (imm) {
+        diag_emit(tc->diag, DIAG_ERROR, op->expr->span, "the `__asm__` operand must be a constant",
+                  "its constraint takes only a constant");
+        return false;
+    }
+    bad = "it names no register, memory or constant";
+fail: {
+        char msg[160];
+        snprintf(msg, sizeof(msg), "unsupported constraint \"%.*s\" in `__asm__`", (int)(len < 40 ? len : 40), c);
+        diag_emit(tc->diag, DIAG_ERROR, op->constraint->span, msg, bad);
+        return false;
+    }
+}
+
+// Checks the `%0`, `%b[name]`, `%%` in `__asm__` text against its operands
+static bool asm_check_text(TypeChecker *tc, const AstStmt *stmt, const HirAsm *a) {
+    const char *t = a->tmpl;
+    const char *bad = NULL;
+    for (size_t i = 0; i < a->tmpl_len && !bad; i++) {
+        if (t[i] != '%') continue;
+        if (++i >= a->tmpl_len) { bad = "the text ends with `%`"; break; }
+        char mod = 0;
+        if (strchr("%={|}", t[i])) continue;
+        if (strchr("bhwkqcPn", t[i]) && i + 1 < a->tmpl_len && (t[i + 1] == '[' || isdigit((unsigned char)t[i + 1]))) mod = t[i++];
+        int n = -1;
+        if (t[i] == '[') {
+            size_t end = i + 1;
+            while (end < a->tmpl_len && t[end] != ']') end++;
+            for (int k = 0; k < a->operand_count; k++) {
+                const char *name = a->operands[k].name;
+                if (name && strlen(name) == end - i - 1 && memcmp(name, t + i + 1, end - i - 1) == 0) n = k;
+            }
+            if (n < 0) bad = "it names no operand";
+            i = end;
+        } else if (isdigit((unsigned char)t[i])) {
+            n = 0;
+            while (i < a->tmpl_len && isdigit((unsigned char)t[i])) n = n * 10 + (t[i++] - '0');
+            i--;
+            if (n >= a->operand_count) bad = "there is no operand with that number";
+        } else {
+            bad = t[i] == 'l' ? "labels (`asm goto`) are not supported" : "this operand modifier is not supported";
+        }
+        if (bad || n < 0) break;
+        const HirAsmOperand *op = &a->operands[n];
+        if ((mod == 'c' || mod == 'P' || mod == 'n') && op->kind != ASM_IMM) bad = "`%c`, `%P` and `%n` need a constant operand";
+        if (mod == 'h' && !(op->kind == ASM_REG && op->fixed_reg >= 0 && op->fixed_reg <= 3)) {
+            bad = "`%h` needs an operand in `a`, `b`, `c` or `d`";
+        }
+    }
+    if (!bad) return true;
+    char msg[160];
+    snprintf(msg, sizeof(msg), "cannot use this `%%` in `__asm__` text: %s", bad);
+    diag_emit(tc->diag, DIAG_ERROR, stmt->asm_stmt.tmpl->span, msg, "in this text");
+    return false;
+}
+
+// `__asm__("..." : outputs : inputs : clobbers)`: a call to `__asm__`, see HirAsm
+static HirExpr *check_asm(TypeChecker *tc, const AstStmt *stmt) {
+    HirExpr *out = ARENA_NEW(tc->arena, HirExpr);
+    out->kind = HIR_EXPR_INT_LIT;   // Stands in after an error
+    out->type = tc->ty_int;
+    out->span = stmt->span;
+    int n = stmt->asm_stmt.operand_count;
+    HirAsm *a = ARENA_NEW(tc->arena, HirAsm);
+    a->tmpl = stmt->asm_stmt.tmpl->str_val;
+    a->tmpl_len = stmt->asm_stmt.tmpl->str_len;
+    a->is_basic = stmt->asm_stmt.is_basic;
+    a->operand_count = n;
+    a->operands = ARENA_ARRAY(tc->arena, HirAsmOperand, (size_t)(n > 0 ? n : 1));
+    HirExpr **args = ARENA_ARRAY(tc->arena, HirExpr *, (size_t)(n > 0 ? n : 1));
+    bool ok = true;
+    int regs = 0;
+    for (int i = 0; i < n; i++) {
+        const AstAsmOperand *op = &stmt->asm_stmt.operands[i];
+        bool is_output = i < stmt->asm_stmt.output_count;
+        HirAsmOperand *h = &a->operands[i];
+        h->name = op->name;
+        h->is_output = is_output;
+        h->fixed_reg = h->match = -1;
+        // The constraint says whether an input goes by value or by address, so look at it first
+        const char *c = op->constraint->str_val;
+        bool by_address = is_output || (memchr(c, 'm', op->constraint->str_len) && !strpbrk(c, "rgqabcdSD0123456789"));
+        HirExpr *value;
+        if (by_address) {
+            AstExpr *addr = ARENA_NEW(tc->arena, AstExpr);
+            addr->kind = EXPR_UNARY;
+            addr->span = op->expr->span;
+            addr->unary.op = TOKEN_AMPERSAND;
+            addr->unary.operand = op->expr;
+            addr->depth = op->expr->depth + 1;
+            value = check_expr(tc, addr);
+        } else {
+            value = check_expr(tc, op->expr);
+        }
+        args[i] = value;
+        if (value->type->kind == HIR_TY_ERROR) { ok = false; continue; }
+        if (is_output && value->type->pointee && value->type->pointee->is_const) {
+            diag_emit(tc->diag, DIAG_ERROR, op->expr->span, "an `__asm__` output cannot be `const`", "it is written");
+            ok = false;
+            continue;
+        }
+        if (!asm_constraint(tc, op, value, is_output, stmt->asm_stmt.output_count, h)) { ok = false; continue; }
+        if (h->kind != ASM_IMM && h->match < 0) regs++;
+    }
+    for (int i = 0; i < stmt->asm_stmt.clobber_count; i++) {
+        const AstExpr *c = stmt->asm_stmt.clobbers[i];
+        const char *name = c->str_val;
+        if (name[0] == '%') name++;
+        if (!strcmp(name, "memory") || !strcmp(name, "cc") || !strncmp(name, "xmm", 3) || !strncmp(name, "st", 2) ||
+            !strncmp(name, "ymm", 3) || !strcmp(name, "dirflag") || !strcmp(name, "fpsr") || !strcmp(name, "flags")) continue;
+        int found = -1;
+        for (int s = 0; s < 4; s++) {
+            for (int r = 0; r < 16; r++) if (!strcmp(name, ASM_REG_NAMES[s][r])) found = r;
+        }
+        if (found == 4 || found == 5) {
+            diag_emit(tc->diag, DIAG_ERROR, c->span, "`__asm__` cannot change %rsp or %rbp", "the frame needs them");
+            ok = false;
+        } else if (found < 0) {
+            char msg[96];
+            snprintf(msg, sizeof(msg), "unknown register `%s` in `__asm__` clobbers", name);
+            diag_emit(tc->diag, DIAG_ERROR, c->span, msg, "not an x86-64 register");
+            ok = false;
+        } else {
+            a->clobbers |= 1u << found;
+        }
+    }
+    if (!ok) return out;
+    // Two inputs, or two outputs, cannot be in the same named register, nor in a clobbered one.
+    // An input and an output can: the input goes in before, the output comes out after.
+    for (int i = 0; i < n; i++) {
+        const HirAsmOperand *h = &a->operands[i];
+        if (h->kind != ASM_REG || h->fixed_reg < 0) continue;
+        bool taken = a->clobbers >> h->fixed_reg & 1;
+        for (int k = 0; k < i && !taken; k++) {
+            const HirAsmOperand *o = &a->operands[k];
+            taken = o->kind == ASM_REG && o->fixed_reg == h->fixed_reg && o->is_output == h->is_output;
+        }
+        if (taken) {
+            diag_emit(tc->diag, DIAG_ERROR, stmt->asm_stmt.operands[i].span,
+                      "this `__asm__` operand's register is already used by another operand or a clobber",
+                      "two values cannot share it");
+            return out;
+        }
+    }
+    for (int r = 0; r < 16; r++) regs += a->clobbers >> r & 1;
+    if (regs > ASM_MAX_REGS) {
+        diag_emit(tc->diag, DIAG_ERROR, stmt->span, "this `__asm__` needs more registers than there are",
+                  "fewer register operands or clobbers");
+        return out;
+    }
+    if (!a->is_basic && !asm_check_text(tc, stmt, a)) return out;
+    InternedStr name = intern_cstr(tc->interner, "__asm__");
+    out->kind = HIR_EXPR_CALL;
+    out->type = tc->ty_void;
+    out->call.func_name = name;
+    out->call.link_name = name;
+    out->call.args = args;
+    out->call.arg_count = n;
+    out->call.fixed_arg_count = n;
+    out->call.asm_info = a;
+    return out;
+}
+
 static HirStmt *check_stmt(TypeChecker *tc, const AstStmt *stmt) {
     HirStmt *out = ARENA_NEW(tc->arena, HirStmt);
     out->span = stmt->span;
@@ -3193,6 +3444,11 @@ static HirStmt *check_stmt(TypeChecker *tc, const AstStmt *stmt) {
         case STMT_EXPR:
             out->kind = HIR_STMT_EXPR;
             out->expr_stmt.expr = check_discarded_expr(tc, stmt->expr_stmt.expr);
+            return out;
+
+        case STMT_ASM:
+            out->kind = HIR_STMT_EXPR;
+            out->expr_stmt.expr = check_asm(tc, stmt);
             return out;
 
         case STMT_TAGS:

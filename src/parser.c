@@ -1944,6 +1944,94 @@ static AstStmt *parse_local_declaration(Parser *p) {
     return group;
 }
 
+// `__asm__ volatile (` or `asm (` starting a statement
+static bool is_asm_start(Parser *p) {
+    if (!token_is(p->current, "__asm__") && !token_is(p->current, "__asm") && !token_is(p->current, "asm")) return false;
+    const Token *next = peek(p);
+    return next->type == TOKEN_LPAREN || next->type == TOKEN_VOLATILE || next->type == TOKEN_GOTO ||
+           is_ignored_word(*next);
+}
+
+// A string literal, as in `__asm__`; NULL after an error
+static AstExpr *parse_asm_string(Parser *p, const char *what) {
+    if (!check(p, TOKEN_STRING)) {
+        char msg[96];
+        snprintf(msg, sizeof(msg), "expected a string literal for the %s", what);
+        parser_error_at(p, p->current, msg, "expected a string");
+        return NULL;
+    }
+    return parse_prefix(p);
+}
+
+// `[name] "constraint" (expr), ...` up to the next `:` or `)`
+static bool parse_asm_operands(Parser *p, ArenaVec *ops) {
+    if (check(p, TOKEN_COLON) || check(p, TOKEN_RPAREN)) return true;
+    do {
+        AstAsmOperand op = { .span = p->current.span };
+        if (match(p, TOKEN_LBRACKET)) {
+            Token name = p->current;
+            if (!consume(p, TOKEN_IDENTIFIER, "expected an operand name", "expected a name")) return false;
+            op.name = intern_slice(p->interner, name.start, (size_t)name.length);
+            if (!consume(p, TOKEN_RBRACKET, "expected `]` after the operand name", "expected `]`")) return false;
+        }
+        op.constraint = parse_asm_string(p, "operand's constraint");
+        if (!op.constraint) return false;
+        if (!consume(p, TOKEN_LPAREN, "expected `(` before the operand", "expected `(`")) return false;
+        op.expr = parse_expression(p);
+        if (!consume(p, TOKEN_RPAREN, "expected `)` after the operand", "expected `)`")) return false;
+        ARENA_VEC_PUSH(p->arena, *ops, AstAsmOperand) = op;
+    } while (match(p, TOKEN_COMMA));
+    return true;
+}
+
+// `__asm__ [volatile] ("text" : outputs : inputs : clobbers);`. Without operands, the text
+// is used as it is. `volatile` changes nothing: an `__asm__` is never removed or moved.
+static AstStmt *parse_asm_statement(Parser *p) {
+    AstStmt *stmt = ARENA_NEW(p->arena, AstStmt);
+    stmt->kind = STMT_BLOCK;   // Until it is read without errors
+    stmt->span = p->current.span;
+    advance(p);
+    while (!check(p, TOKEN_LPAREN) && !check(p, TOKEN_EOF)) {
+        if (check(p, TOKEN_GOTO)) {
+            parser_error_at(p, p->current, "`asm goto` is not supported", "jumps out of assembly are not supported");
+        } else if (!check(p, TOKEN_VOLATILE) && !is_ignored_word(p->current)) {
+            break;
+        }
+        advance(p);
+    }
+    if (!consume(p, TOKEN_LPAREN, "expected `(` after `__asm__`", "expected `(`")) return stmt;
+    AstExpr *tmpl = parse_asm_string(p, "assembly text");
+    if (!tmpl) return stmt;
+    ArenaVec ops = {0}, clobbers = {0};
+    int output_count = 0;
+    bool is_basic = !check(p, TOKEN_COLON);
+    for (int part = 0; part < 4 && match(p, TOKEN_COLON); part++) {
+        if (part < 2) {
+            if (!parse_asm_operands(p, &ops)) return stmt;
+            if (part == 0) output_count = (int)ops.len;
+        } else if (part == 2) {
+            while (check(p, TOKEN_STRING)) {
+                ARENA_VEC_PUSH(p->arena, clobbers, AstExpr *) = parse_prefix(p);
+                if (!match(p, TOKEN_COMMA)) break;
+            }
+        } else {
+            parser_error_at(p, p->previous, "`asm goto` labels are not supported", "jumps out of assembly are not supported");
+            return stmt;
+        }
+    }
+    if (!consume(p, TOKEN_RPAREN, "expected `)` after the `__asm__` operands", "expected `)`")) return stmt;
+    consume(p, TOKEN_SEMICOLON, "expected `;` after `__asm__(...)`", "expected `;`");
+    stmt->kind = STMT_ASM;
+    stmt->asm_stmt.tmpl = tmpl;
+    stmt->asm_stmt.operands = ops.data;
+    stmt->asm_stmt.operand_count = (int)ops.len;
+    stmt->asm_stmt.output_count = output_count;
+    stmt->asm_stmt.clobbers = clobbers.data;
+    stmt->asm_stmt.clobber_count = (int)clobbers.len;
+    stmt->asm_stmt.is_basic = is_basic;
+    return stmt;
+}
+
 static AstStmt *parse_statement_node(Parser *p) {
     if (match(p, TOKEN_LBRACE)) {
         return parse_block(p);
@@ -1955,6 +2043,8 @@ static AstStmt *parse_statement_node(Parser *p) {
         stmt->span = p->previous.span;
         return stmt;
     }
+
+    if (is_asm_start(p)) return parse_asm_statement(p);
 
     if (is_static_assert(p->current)) {   // Goes before this empty statement, see parse_statement
         AstStmt *stmt = ARENA_NEW(p->arena, AstStmt);
@@ -2649,6 +2739,11 @@ static void print_stmt(const AstStmt *s, int depth) {
                 print_expr(s->return_stmt.value);
             }
             printf("\n");
+            break;
+        case STMT_ASM:
+            print_indent(depth);
+            printf("Asm: \"%.*s\" (%d outputs, %d inputs)\n", (int)s->asm_stmt.tmpl->str_len, s->asm_stmt.tmpl->str_val,
+                   s->asm_stmt.output_count, s->asm_stmt.operand_count - s->asm_stmt.output_count);
             break;
         case STMT_EXPR:
             print_indent(depth); printf("ExprStmt: ");

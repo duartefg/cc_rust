@@ -123,6 +123,35 @@ typedef enum {
     HIR_EXPR_STMT,        // `({ ... })`: runs `block`, and gives `block.value`, if not NULL
 } HirExprKind;
 
+// How an operand of `__asm__` is passed
+typedef enum {
+    ASM_REG,    // In a register: the call's argument is its value, or its address for an output
+    ASM_MEM,    // In memory, `(%reg)`: the argument is its address
+    ASM_IMM     // A constant, `$5`: in `imm`
+} HirAsmKind;
+
+typedef struct {
+    HirAsmKind kind;
+    int fixed_reg;       // ASM_REG: the register its constraint names (0 is %rax, as x86 numbers them), or -1
+    int match;           // An input that shares the register of this output, as in "0"; else -1
+    bool is_output;
+    bool is_readwrite;   // "+r": the output's value goes in too
+    InternedStr name;    // `[name]`, or NULL
+    int size;            // Bytes of the value: picks %al, %ax, %eax or %rax
+    long long imm;
+} HirAsmOperand;
+
+// `__asm__` in a function. It is a call (to `__asm__`) whose arguments are the operands,
+// so that the analyses treat it as one: it borrows them, and writes through the outputs.
+typedef struct HirAsm {
+    const char *tmpl;
+    size_t tmpl_len;
+    HirAsmOperand *operands;   // The outputs, then the inputs, as the call's arguments
+    int operand_count;
+    unsigned clobbers;         // Bit r: register r is changed by the text
+    bool is_basic;             // Text without operands, which is used as it is
+} HirAsm;
+
 typedef struct HirExpr {
     HirExprKind kind;
     HirType *type;        // Every HIR expression carries its resolved type!
@@ -183,6 +212,7 @@ typedef struct HirExpr {
             int fixed_arg_count;   // Args past this index were passed through `...`
             bool has_varargs;
             bool is_noreturn;      // The function is declared never to return
+            const struct HirAsm *asm_info; // `__asm__`, which this call stands for; else NULL
         } call;
 
         struct {

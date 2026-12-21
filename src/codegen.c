@@ -2,6 +2,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <ctype.h>
 
 // System V AMD64 integer/pointer argument registers
 static const char *ARG_REGS_64[6] = { "%rdi", "%rsi", "%rdx", "%rcx", "%r8", "%r9" };
@@ -189,6 +190,7 @@ typedef struct {
     int frame_size;       // Size of the stack frame, which leaves %rsp aligned for calls
     int entry_off;        // Realigned frames: %rbp offset of the saved entry stack pointer, else 0
     int string_lit_count;
+    int asm_count;          // `__asm__` statements so far, for `%=`
     int label_count;      // For unique local labels (e.g. va_arg branches)
 
     int sret_off;         // %rbp offset of the saved hidden pointer to the return value
@@ -622,6 +624,166 @@ static void emit_arg_to_stack(CodegenCtx *cg, MirOperand op, size_t off) {
     }
 }
 
+// The x86-64 registers by number (0 is %rax), in 8, 4, 2 and 1 bytes, and the high bytes
+static const char *const ASM_REGS[4][16] = {
+    { "%rax", "%rcx", "%rdx", "%rbx", "%rsp", "%rbp", "%rsi", "%rdi", "%r8", "%r9", "%r10", "%r11", "%r12", "%r13", "%r14", "%r15" },
+    { "%eax", "%ecx", "%edx", "%ebx", "%esp", "%ebp", "%esi", "%edi", "%r8d", "%r9d", "%r10d", "%r11d", "%r12d", "%r13d", "%r14d", "%r15d" },
+    { "%ax", "%cx", "%dx", "%bx", "%sp", "%bp", "%si", "%di", "%r8w", "%r9w", "%r10w", "%r11w", "%r12w", "%r13w", "%r14w", "%r15w" },
+    { "%al", "%cl", "%dl", "%bl", "%spl", "%bpl", "%sil", "%dil", "%r8b", "%r9b", "%r10b", "%r11b", "%r12b", "%r13b", "%r14b", "%r15b" },
+};
+static const char *const ASM_HIGH[4] = { "%ah", "%ch", "%dh", "%bh" };
+#define ASM_CALLEE_SAVED ((1u << 3) | (1u << 12) | (1u << 13) | (1u << 14) | (1u << 15))
+
+static const char *asm_reg(int reg, int size) {
+    return ASM_REGS[size >= 8 ? 0 : size >= 4 ? 1 : size >= 2 ? 2 : 3][reg];
+}
+
+// The free register to give an operand, callee-saved ones last
+static int asm_pick(unsigned *used) {
+    static const int order[] = { 0, 1, 2, 6, 7, 8, 9, 10, 11, 3, 12, 13, 14, 15 };
+    for (size_t i = 0; i < sizeof(order) / sizeof(order[0]); i++) {
+        if (!(*used >> order[i] & 1)) {
+            *used |= 1u << order[i];
+            return order[i];
+        }
+    }
+    return 11;   // Not reached: the type checker limits the registers operands use
+}
+
+// Writes operand `op` of `__asm__` text, in register `reg` (its address for ASM_MEM), as
+// modifier `mod` asks
+static void emit_asm_operand(FILE *out, const HirAsmOperand *op, int reg, char mod) {
+    if (op->kind == ASM_IMM) {
+        if (mod == 'n') fprintf(out, "%lld", -op->imm);
+        else fprintf(out, mod == 'c' || mod == 'P' ? "%lld" : "$%lld", op->imm);
+    } else if (op->kind == ASM_MEM) {
+        fprintf(out, "(%s)", ASM_REGS[0][reg]);
+    } else {
+        int size = mod == 'q' ? 8 : mod == 'k' ? 4 : mod == 'w' ? 2 : mod == 'b' ? 1 : op->size;
+        fputs(mod == 'h' ? ASM_HIGH[reg == 3 ? 3 : reg] : asm_reg(reg, size), out);
+    }
+}
+
+// The text of `__asm__`, with its operands put in: `%0`, `%[name]`, `%b0`, `%%`, `%=`, and
+// `{att|intel}` dialects, of which the first is used
+static void emit_asm_text(CodegenCtx *cg, const HirAsm *a, const int *regs, int unique) {
+    FILE *out = cg->out;
+    const char *t = a->tmpl;
+    fputs("    ", out);
+    for (size_t i = 0; i < a->tmpl_len; i++) {
+        char ch = t[i];
+        if (a->is_basic) {
+            fputc(ch, out);
+            continue;
+        }
+        if (ch == '{') continue;
+        if (ch == '|') {   // Skip the other dialects, to the `}`
+            while (i < a->tmpl_len && t[i] != '}') i++;
+            continue;
+        }
+        if (ch == '}') continue;
+        if (ch != '%' || i + 1 >= a->tmpl_len) {
+            fputc(ch, out);
+            continue;
+        }
+        ch = t[++i];
+        if (ch == '=') { fprintf(out, "%d", unique); continue; }
+        if (strchr("%{|}", ch)) { fputc(ch, out); continue; }
+        char mod = 0;
+        if (!isdigit((unsigned char)ch) && ch != '[') mod = t[i++];
+        int n = 0;
+        if (t[i] == '[') {
+            size_t end = i + 1;
+            while (end < a->tmpl_len && t[end] != ']') end++;
+            for (int k = 0; k < a->operand_count; k++) {
+                const char *name = a->operands[k].name;
+                if (name && strlen(name) == end - i - 1 && memcmp(name, t + i + 1, end - i - 1) == 0) n = k;
+            }
+            i = end;
+        } else {
+            while (i < a->tmpl_len && isdigit((unsigned char)t[i])) n = n * 10 + (t[i++] - '0');
+            i--;
+        }
+        emit_asm_operand(out, &a->operands[n], regs[n], mod);
+    }
+    fputc('\n', out);
+}
+
+// `__asm__`: the operands are the call's arguments, put on the stack like those of a call.
+// Then each goes in its register, the text runs, and the outputs are stored through their
+// addresses. Callee-saved registers it uses are saved around it.
+static void emit_asm(CodegenCtx *cg, MirRvalue rhs) {
+    const HirAsm *a = rhs.call.asm_info;
+    int n = a->operand_count;
+    int regs[64] = {0};
+    unsigned used = a->clobbers | (1u << 4) | (1u << 5);
+    for (int i = 0; i < n; i++) {   // Named registers first
+        const HirAsmOperand *op = &a->operands[i];
+        if (op->kind == ASM_REG && op->fixed_reg >= 0) {
+            regs[i] = op->fixed_reg;
+            used |= 1u << op->fixed_reg;
+        }
+    }
+    unsigned out_regs = 0;
+    for (int i = 0; i < n; i++) {
+        const HirAsmOperand *op = &a->operands[i];
+        if (op->kind == ASM_IMM || (op->kind == ASM_REG && op->fixed_reg >= 0)) continue;
+        if (op->match >= 0) continue;
+        regs[i] = asm_pick(&used);
+    }
+    for (int i = 0; i < n; i++) {
+        if (a->operands[i].match >= 0) regs[i] = regs[a->operands[i].match];
+        if (a->operands[i].is_output && a->operands[i].kind == ASM_REG) out_regs |= 1u << regs[i];
+    }
+    // Saved registers, and the arguments, keep %rsp aligned to 16
+    unsigned saved = used & ASM_CALLEE_SAVED;
+    int pushes = 0;
+    for (int r = 0; r < 16; r++) {
+        if (saved >> r & 1) {
+            fprintf(cg->out, "    pushq %s\n", ASM_REGS[0][r]);
+            pushes++;
+        }
+    }
+    size_t area = align_up(8 * (size_t)n + (pushes % 2 ? 8 : 0), 16);
+    if (area > 0) fprintf(cg->out, "    subq $%zu, %%rsp\n", area);
+    for (int i = 0; i < n; i++) {
+        if (a->operands[i].kind != ASM_IMM) emit_arg_to_stack(cg, rhs.call.args[i], 8 * (size_t)i);
+    }
+    // Outputs first, so that an input matching one goes in after it
+    for (int pass = 0; pass < 2; pass++) {
+        for (int i = 0; i < n; i++) {
+            const HirAsmOperand *op = &a->operands[i];
+            if (op->is_output != (pass == 0) || op->kind == ASM_IMM) continue;
+            if (op->kind == ASM_REG && op->is_output && !op->is_readwrite) continue;
+            fprintf(cg->out, "    movq %d(%%rsp), %s\n", 8 * i, ASM_REGS[0][regs[i]]);
+            if (op->kind == ASM_REG && op->is_output) {   // "+r": its value, through its address
+                const char *r64 = ASM_REGS[0][regs[i]];
+                switch (op->size) {
+                    case 1: fprintf(cg->out, "    movzbl (%s), %s\n", r64, asm_reg(regs[i], 4)); break;
+                    case 2: fprintf(cg->out, "    movzwl (%s), %s\n", r64, asm_reg(regs[i], 4)); break;
+                    case 4: fprintf(cg->out, "    movl (%s), %s\n", r64, asm_reg(regs[i], 4)); break;
+                    default: fprintf(cg->out, "    movq (%s), %s\n", r64, r64); break;
+                }
+            }
+        }
+    }
+    emit_asm_text(cg, a, regs, cg->asm_count++);
+    // Each output's address goes in a register that holds no output
+    unsigned spare_used = out_regs | (1u << 4) | (1u << 5);
+    int spare = asm_pick(&spare_used);
+    for (int i = 0; i < n; i++) {
+        const HirAsmOperand *op = &a->operands[i];
+        if (!op->is_output || op->kind != ASM_REG) continue;
+        fprintf(cg->out, "    movq %d(%%rsp), %s\n", 8 * i, ASM_REGS[0][spare]);
+        const char *mov = op->size == 1 ? "movb" : op->size == 2 ? "movw" : op->size == 4 ? "movl" : "movq";
+        fprintf(cg->out, "    %s %s, (%s)\n", mov, asm_reg(regs[i], op->size), ASM_REGS[0][spare]);
+    }
+    if (area > 0) fprintf(cg->out, "    addq $%zu, %%rsp\n", area);
+    for (int r = 15; r >= 0; r--) {
+        if (saved >> r & 1) fprintf(cg->out, "    popq %s\n", ASM_REGS[0][r]);
+    }
+}
+
 static void emit_call(CodegenCtx *cg, MirPlace lhs, const HirType *lhs_ty, MirRvalue rhs) {
     int argc = rhs.call.arg_count;
     ArgLoc *locs = calloc(argc > 0 ? (size_t)argc : 1, sizeof(ArgLoc));
@@ -1045,7 +1207,8 @@ static void emit_stmt(CodegenCtx *cg, MirStmt stmt) {
         }
 
         case MIR_RV_CALL:
-            emit_call(cg, lhs, lhs_ty, rhs);
+            if (rhs.call.asm_info) emit_asm(cg, rhs);
+            else emit_call(cg, lhs, lhs_ty, rhs);
             break;
     }
 }

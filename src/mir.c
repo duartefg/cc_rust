@@ -626,6 +626,7 @@ static MirOperand lower_expr_to_operand(MirBuilder *b, const HirExpr *expr) {
                             .fixed_arg_count = expr->call.fixed_arg_count,
                             .has_varargs = expr->call.has_varargs,
                             .is_noreturn = expr->call.is_noreturn || is_noreturn_func(expr->call.func_name),
+                            .asm_info = expr->call.asm_info,
                             .result_type = expr->type
                         }
                     }
@@ -1893,6 +1894,7 @@ static void null_transfer(const CheckCtx *cx, const SlotInfo *slots, SlotInfo *f
 static const struct { const char *name; int returned; } borrowing_libc[] = {
     { "strcpy", 0 }, { "strncpy", 0 }, { "strcat", 0 }, { "strncat", 0 }, { "stpcpy", 0 },
     { "stpncpy", 0 }, { "strlcpy", -1 }, { "strlcat", -1 }, { "strxfrm", -1 },
+    { "__asm__", -1 },   // Inline assembly: reads its inputs and writes its outputs, frees nothing
     { "memcpy", 0 }, { "memmove", 0 }, { "mempcpy", 0 }, { "memset", 0 }, { "memcmp", -1 },
     { "bzero", -1 }, { "explicit_bzero", -1 },
     { "strchr", 0 }, { "strrchr", 0 }, { "strchrnul", 0 }, { "strstr", 0 }, { "strcasestr", 0 },

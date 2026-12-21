@@ -82,6 +82,7 @@ typedef struct {
             bool is_noreturn;      // It never returns: declared so, or worked out from its body
             const HirType *result_type;
             uint64_t borrowed;     // Bit i: argument i is only borrowed, the caller still owns it
+            const struct HirAsm *asm_info; // `__asm__` (see HirAsm); else NULL
         } call;
     };
 } MirRvalue;

@@ -274,8 +274,17 @@ typedef enum {
     STMT_EXPR,
     STMT_GOTO,
     STMT_LABEL,
-    STMT_TAGS         // Struct, union and enum definitions met in the next statement
+    STMT_TAGS,        // Struct, union and enum definitions met in the next statement
+    STMT_ASM          // `__asm__("..." : outputs : inputs : clobbers)`
 } AstStmtKind;
+
+// An operand of `__asm__`: `[name] "constraint" (expr)`
+typedef struct {
+    InternedStr name;          // NULL without `[name]`
+    struct AstExpr *constraint; // EXPR_STRING_LIT
+    struct AstExpr *expr;
+    Span span;
+} AstAsmOperand;
 
 typedef struct {
     bool is_default;
@@ -347,6 +356,16 @@ typedef struct AstStmt {
             struct AstDecl **decls;
             int decl_count;
         } tags;
+
+        struct {
+            struct AstExpr *tmpl;      // EXPR_STRING_LIT
+            AstAsmOperand *operands;   // The outputs, then the inputs
+            int output_count;
+            int operand_count;
+            struct AstExpr **clobbers; // EXPR_STRING_LIT each
+            int clobber_count;
+            bool is_basic;             // No `:`: the text is used as it is, without operands
+        } asm_stmt;
     };
 } AstStmt;
 

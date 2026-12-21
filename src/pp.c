@@ -1035,7 +1035,7 @@ static PPToken eval_has_include(Preprocessor *pp, const PPToken *name, bool is_n
 
 // The built-in functions and types this compiler has, for `__has_builtin`
 static const char *const BUILTINS[] = {
-    "__builtin_unreachable", "__builtin_trap", "__builtin_expect", "__builtin_offsetof", "__builtin_va_list",
+    "__builtin_unreachable", "__builtin_trap", "__builtin_expect", "__builtin_constant_p", "__builtin_offsetof", "__builtin_va_list",
 };
 
 // `__has_builtin(name)`, read raw from the queue
