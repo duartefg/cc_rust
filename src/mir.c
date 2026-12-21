@@ -665,6 +665,14 @@ static void lower_cond(MirBuilder *b, const HirExpr *cond, MirBlockId then_bb,
         lower_cond(b, cond->unary.operand, else_bb, then_bb, span);
         return;
     }
+    if (cond->kind == HIR_EXPR_CAST && hir_is_integer(cond->type) && cond->unary.operand->type &&
+        (hir_is_integer(cond->unary.operand->type) || cond->unary.operand->type->kind == HIR_TY_POINTER) &&
+        (cond->type->kind == HIR_TY_BOOL || cond->type->size >= cond->unary.operand->type->size)) {
+        // A widening cast keeps whether the value is 0, as in `__builtin_expect(!!(p && q), 1)`:
+        // test the operand, so that what it says about `p` and `q` is seen
+        lower_cond(b, cond->unary.operand, then_bb, else_bb, span);
+        return;
+    }
     if (cond->kind == HIR_EXPR_CONDITIONAL && !cond->conditional.known) {
         // `is_int(v) ? (n = v->i, 1) : 0`: each arm goes on by itself, so `n` is set in the
         // code that only runs when the result is 1

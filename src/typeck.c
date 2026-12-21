@@ -970,7 +970,8 @@ static bool is_assignable(const HirType *target, const AstExpr *rhs_ast, const H
 static HirExpr *check_expr(TypeChecker *tc, const AstExpr *expr);
 
 // Checks `va_start(ap, last)`, `va_end(ap)` and `va_copy(dst, src)`
-// `__builtin_constant_p(e)` is 1 if `e` is an integer constant. `__builtin_unreachable()` and
+// `__builtin_constant_p(e)` is 1 if `e` is an integer constant, and `__builtin_ia32_pause()` is
+// the `pause` instruction. `__builtin_unreachable()` and
 // `__builtin_trap()` call `abort()`, so that a path that
 // reaches one ends, also for the safety checks. `__builtin_expect(e, c)` is `e`, as a
 // `long`. NULL for another name.
@@ -990,6 +991,24 @@ static HirExpr *check_gnu_builtin(TypeChecker *tc, const AstExpr *expr, HirExpr 
         out->kind = HIR_EXPR_INT_LIT;
         out->type = tc->ty_int;
         out->int_val = is_integer_type(value->type) && eval_const(value, &v, &why);
+        return out;
+    }
+    if (strcmp(name, "__builtin_ia32_pause") == 0) {   // The `pause` instruction, for spin loops
+        if (expr->call.arg_count != 0) {
+            diag_emit(tc->diag, DIAG_ERROR, expr->span, "`__builtin_ia32_pause` takes 0 arguments",
+                      "wrong number of arguments");
+            return out;
+        }
+        HirAsm *a = ARENA_NEW(tc->arena, HirAsm);
+        a->tmpl = "pause";
+        a->tmpl_len = 5;
+        a->is_basic = true;
+        InternedStr asm_name = intern_cstr(tc->interner, "__asm__");
+        out->kind = HIR_EXPR_CALL;
+        out->type = tc->ty_void;
+        out->call.func_name = asm_name;
+        out->call.link_name = asm_name;
+        out->call.asm_info = a;
         return out;
     }
     bool is_expect = strcmp(name, "__builtin_expect") == 0;

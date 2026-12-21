@@ -2328,6 +2328,7 @@ static AstDecl *new_decl(Parser *p, AstDeclKind kind, const DeclName *name) {
 // One declaration at file scope, which may declare several names (`int a, *b;`), or a
 // function definition. Its declarations go to `out`.
 static void parse_external_declaration(Parser *p, ArenaVec *out) {
+    if (match(p, TOKEN_SEMICOLON)) return;   // A stray `;`, as in `void f(void) { ... };`, which gcc accepts
     if (is_static_assert(p->current)) {
         parse_static_assert(p);
         flush_pending(p, out);
