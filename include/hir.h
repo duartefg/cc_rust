@@ -166,6 +166,7 @@ typedef struct HirExpr {
             InternedStr name;
             uint32_t local_id; // Unique slot ID for MIR/borrow checker (locals only)
             bool is_global;    // A global variable, addressed by `name`
+            bool is_thread_local; // A global with one copy per thread (`__thread`)
             InternedStr link_name; // The symbol of a function or global variable
         } var;
 
@@ -354,6 +355,7 @@ typedef struct {
     HirType *type;
     bool is_extern;       // Declared only (`extern int x;`): defined elsewhere
     bool is_static;       // Internal linkage: no `.globl`
+    bool is_thread_local; // `__thread`/`_Thread_local`: in `.tdata` or `.tbss`, one copy per thread
     HirConstInit *inits;  // By offset, without overlaps; the bytes between them are zero
     int init_count;       // 0: all zero (`.bss`)
     Span span;

@@ -1031,7 +1031,14 @@ static void emit_stmt(CodegenCtx *cg, MirStmt stmt) {
             break;
 
         case MIR_RV_GLOBAL_ADDR:
-            fprintf(cg->out, "    leaq %s(%%rip), %%rax\n", rhs.global_name);
+            if (rhs.is_thread_local) {
+                // Initial-exec: its offset from the thread pointer, from the GOT. It works for
+                // one in a shared library too, and the linker shortens it for one defined here.
+                fprintf(cg->out, "    movq %%fs:0, %%rax\n");
+                fprintf(cg->out, "    addq %s@GOTTPOFF(%%rip), %%rax\n", rhs.global_name);
+            } else {
+                fprintf(cg->out, "    leaq %s(%%rip), %%rax\n", rhs.global_name);
+            }
             emit_store_place(cg, lhs, lhs_ty);
             break;
 
@@ -1793,12 +1800,17 @@ static size_t emit_const_init(FILE *out, InternedStr name, const HirConstInit *c
     return 0;
 }
 
-// A global variable: zero-filled ones go in `.bss`, the rest in `.data`
+// A global variable: zero-filled ones go in `.bss`, the rest in `.data` (`.tbss` and
+// `.tdata` for thread-local ones)
 // `extern` declarations take no space here: the linker finds them elsewhere.
 static void emit_global(FILE *out, const HirGlobal *g) {
     const HirType *ty = g->type;
     if (g->is_extern) return;
-    fprintf(out, g->init_count == 0 ? "    .bss\n" : "    .data\n");
+    if (g->is_thread_local) {
+        fprintf(out, g->init_count == 0 ? "    .section .tbss,\"awT\",@nobits\n" : "    .section .tdata,\"awT\",@progbits\n");
+    } else {
+        fprintf(out, g->init_count == 0 ? "    .bss\n" : "    .data\n");
+    }
     if (!g->is_static) fprintf(out, "    .globl %s\n", g->link_name);
     fprintf(out, "    .align %zu\n", ty->align > 0 ? ty->align : 1);
     fprintf(out, "    .type %s, @object\n", g->link_name);

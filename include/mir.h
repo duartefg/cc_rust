@@ -55,6 +55,7 @@ typedef enum {
 
 typedef struct {
     MirRvalueKind kind;
+    bool is_thread_local;   // MIR_RV_GLOBAL_ADDR: the variable has one copy per thread
     union {
         MirOperand use;
         MirOperand cast_from;

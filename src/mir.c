@@ -189,7 +189,8 @@ static MirPlace lower_lvalue_to_place(MirBuilder *b, const HirExpr *expr) {
             .span = expr->span,
             .assign = {
                 .lhs = { .local = tmp },
-                .rhs = { .kind = MIR_RV_GLOBAL_ADDR, .global_name = expr->var.link_name }
+                .rhs = { .kind = MIR_RV_GLOBAL_ADDR, .is_thread_local = expr->var.is_thread_local,
+                         .global_name = expr->var.link_name }
             }
         });
         return (MirPlace){ .local = tmp, .deref = true, .field = NULL };

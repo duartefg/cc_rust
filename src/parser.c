@@ -227,6 +227,10 @@ static bool is_std_attribute_start(Parser *p) {
     return check(p, TOKEN_LBRACKET) && peek(p)->type == TOKEN_LBRACKET;
 }
 
+static bool is_thread_word(Token tok) {
+    return token_is(tok, "__thread") || token_is(tok, "_Thread_local") || token_is(tok, "thread_local");
+}
+
 static bool is_alignas(Token tok) {
     return token_is(tok, "_Alignas") || token_is(tok, "alignas");
 }
@@ -490,7 +494,7 @@ static bool is_type_start(const Parser *p) {
             return true;
         case TOKEN_IDENTIFIER:
             return is_typedef_name(p, p->current) || is_ignored_word(p->current) || is_typeof(p->current) ||
-                   is_attribute_start(p->current) || is_alignas(p->current);
+                   is_attribute_start(p->current) || is_alignas(p->current) || is_thread_word(p->current);
         case TOKEN_LBRACKET:
             return is_std_attribute_start((Parser *)p);   // Only reads ahead
         default:
@@ -570,6 +574,8 @@ typedef struct {
     AstAttr *attrs;     // They apply to every name declared
     bool only_attributes;   // `__attribute__((fallthrough));` declares nothing
     int mode;           // From a `mode` attribute among them, see Parser.mode
+    bool is_thread_local;   // `__thread`, `_Thread_local` or `thread_local`
+    Token thread_tok;
 } DeclSpecs;
 
 typedef enum {
@@ -814,6 +820,15 @@ static void parse_decl_specs(Parser *p, DeclSpecs *specs) {
         if (is_alignas(p->current)) {
             parse_alignas(p, &specs->attrs);
             has_attributes = true;
+            continue;
+        }
+
+        if (is_thread_word(p->current)) {
+            if (specs->is_thread_local) parser_error_at(p, p->current, "duplicate `__thread`", "repeated");
+            specs->is_thread_local = true;
+            specs->thread_tok = p->current;
+            advance(p);
+            has_attributes = true;   // Not a type: `__thread x;` still needs one
             continue;
         }
 
@@ -1896,6 +1911,11 @@ static AstStmt *parse_local_declaration(Parser *p) {
     Span start_span = p->current.span;
     DeclSpecs specs;
     parse_decl_specs(p, &specs);
+    if (specs.is_thread_local && (specs.is_typedef || specs.storage == STORAGE_NONE)) {
+        parser_error_at(p, specs.thread_tok, specs.is_typedef ? "a typedef cannot be `__thread`"
+                        : "a `__thread` variable in a function must be `static` or `extern`",
+                        "each thread has its own copy of a global, not of a local");
+    }
 
     ArenaVec decls = {0};
     if (check(p, TOKEN_SEMICOLON)) {   // `struct P { ... };` declares only the struct
@@ -1925,6 +1945,7 @@ static AstStmt *parse_local_declaration(Parser *p) {
             stmt->var_decl.is_static = specs.storage == STORAGE_STATIC;
             stmt->var_decl.is_extern = specs.storage == STORAGE_EXTERN;
             stmt->var_decl.is_typedef = specs.is_typedef;
+            stmt->var_decl.is_thread_local = specs.is_thread_local;
             if (specs.is_typedef && check(p, TOKEN_EQUAL)) {
                 parser_error_at(p, p->current, "a typedef cannot have an initializer", "remove the `= ...`");
             }
@@ -2331,6 +2352,10 @@ static void parse_external_declaration(Parser *p, ArenaVec *out) {
         type = with_mode(p, type, specs.mode);
         flush_pending(p, out);   // Structs defined in parameter lists
         if (!name.name) return;  // Reported by parse_declarator
+        if (specs.is_thread_local && (specs.is_typedef || type->kind == TYPE_FUNCTION)) {
+            parser_error_at(p, specs.thread_tok, specs.is_typedef ? "a typedef cannot be `__thread`"
+                            : "a function cannot be `__thread`", "only variables can");
+        }
 
         if (specs.is_typedef) {
             ARENA_VEC_PUSH(p->arena, p->typedefs, TypedefName) = (TypedefName){ name.name, false };
@@ -2371,6 +2396,7 @@ static void parse_external_declaration(Parser *p, ArenaVec *out) {
             decl->storage = specs.storage;
             decl->var.type = type;
             decl->var.attrs = attrs;
+            decl->var.is_thread_local = specs.is_thread_local;
             warn_ignored_attributes(p, attrs, true, PACKED_PLACEMENT);
             if (asm_name) {
                 parser_error_at(p, p->previous, "`__asm__` labels are only supported on functions",

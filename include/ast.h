@@ -312,6 +312,7 @@ typedef struct AstStmt {
             bool is_static;
             bool is_extern;           // Declares a global variable or a function
             bool is_typedef;          // `typedef int Count;`: `type` gets the name `name`
+            bool is_thread_local;     // `static __thread int n;`: one per thread
         } var_decl;
 
         struct {
@@ -436,6 +437,7 @@ typedef struct AstDecl {
             AstType *type;
             AstExpr *init;     // Constant initializer or EXPR_INIT_LIST, or NULL (zero-initialized)
             AstAttr *attrs;
+            bool is_thread_local; // `__thread` or `_Thread_local`: one per thread
         } var;
     };
 } AstDecl;

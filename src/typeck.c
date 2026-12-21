@@ -22,6 +22,7 @@ typedef struct {
     HirFunction *func_def; // For SYM_FUNC: its first declaration, which calls use
     bool is_defined;       // SYM_FUNC: a definition (with a body) was seen
     bool is_global;        // SYM_VAR declared at file scope, or a `static` local
+    bool is_thread_local;  // A global with one copy per thread
     InternedStr link_name; // Of a global variable: its symbol
     long long enum_val;    // SYM_ENUMERATOR: the value's bits
     Span span;
@@ -1423,6 +1424,7 @@ static HirExpr *check_expr_kind(TypeChecker *tc, const AstExpr *expr) {
             out->var.local_id = sym->local_id;
             out->var.link_name = sym->link_name;
             out->var.is_global = sym->is_global;
+            out->var.is_thread_local = sym->is_thread_local;
             return out;
         }
 
@@ -2846,6 +2848,13 @@ static void declare_in_block(TypeChecker *tc, const AstStmt *stmt, bool is_unsiz
     while (file->parent) file = file->parent;
     Symbol *outer = find_in_scope(file, name);
     if (outer && outer->kind == (is_func ? SYM_FUNC : SYM_VAR)) {
+        if (!is_func && outer->is_thread_local != stmt->var_decl.is_thread_local) {
+            char msg[160];
+            snprintf(msg, sizeof(msg), "`%s` was declared %sthread-local, and is %s here", name,
+                     outer->is_thread_local ? "" : "not ", stmt->var_decl.is_thread_local ? "thread-local" : "not");
+            diag_emit(tc->diag, DIAG_ERROR, stmt->span, msg, "declare it the same way each time");
+            return;
+        }
         if (!types_equal(outer->type, ty) && (is_func || !types_equal_unsized(outer->type, ty))) {
             report_conflicting_types(tc, name, outer->type, ty, stmt->span);
             return;
@@ -2877,7 +2886,8 @@ static void declare_in_block(TypeChecker *tc, const AstStmt *stmt, bool is_unsiz
         return;
     }
     insert_symbol(tc, (Symbol){
-        .name = name, .kind = SYM_VAR, .type = ty, .is_global = true, .link_name = name, .span = stmt->span
+        .name = name, .kind = SYM_VAR, .type = ty, .is_global = true, .link_name = name, .span = stmt->span,
+        .is_thread_local = stmt->var_decl.is_thread_local
     });
 }
 
@@ -3876,7 +3886,7 @@ static bool eval_place(const HirExpr *e, InternedStr *symbol, long long *addend)
         case HIR_EXPR_VAR:
             *symbol = e->var.link_name;
             *addend = 0;
-            return e->var.is_global;
+            return e->var.is_global && !e->var.is_thread_local;   // Each thread's is elsewhere
         case HIR_EXPR_FIELD:
             if (!eval_place(e->field.base, symbol, addend)) return false;
             *addend += (long long)e->field.field->offset;
@@ -3928,6 +3938,17 @@ static const char *global_word(const HirGlobal *g) {
     return g->link_name == g->name ? "global" : "static";
 }
 
+// Whether `e` is the address of (a part of) a thread-local variable: `&tls`, `&tls.f`, `tls_array + 1`
+static bool names_thread_local(const HirExpr *e) {
+    switch (e->kind) {
+        case HIR_EXPR_VAR: return e->var.is_thread_local;
+        case HIR_EXPR_CAST: case HIR_EXPR_ADDR_OF: case HIR_EXPR_DEREF: return names_thread_local(e->unary.operand);
+        case HIR_EXPR_FIELD: return names_thread_local(e->field.base);
+        case HIR_EXPR_BINARY: return names_thread_local(e->binary.lhs) || names_thread_local(e->binary.rhs);
+        default: return false;
+    }
+}
+
 // Folds `value`, which initializes the `ty` at byte `offset` of `g`, into `out`
 static bool fold_constant(TypeChecker *tc, const HirGlobal *g, HirType *ty, size_t offset, const HirExpr *value,
                           HirConstInit *out) {
@@ -3958,6 +3979,7 @@ static bool fold_constant(TypeChecker *tc, const HirGlobal *g, HirType *ty, size
     const char *why = NULL;
     if (!eval_const(value, &v, &why)) {
         char msg[256];
+        if (names_thread_local(value)) why = "the address of a thread-local variable is different in each thread";
         snprintf(msg, sizeof(msg), "the initializer of %s `%s` is not a constant", global_word(g), g->name);
         diag_emit(tc->diag, DIAG_ERROR, value->span, msg, why);
         return false;
@@ -4085,11 +4107,19 @@ static void check_global(TypeChecker *tc, const AstDecl *d) {
         ty = tc->ty_error;
     }
 
+    bool tls = d->var.is_thread_local;
     HirGlobal def = {
         .name = d->name, .link_name = d->name, .type = ty, .span = d->span,
-        .is_extern = is_extern, .is_static = d->storage == STORAGE_STATIC
+        .is_extern = is_extern, .is_static = d->storage == STORAGE_STATIC, .is_thread_local = tls
     };
     Symbol *prev = find_in_scope(tc->current_scope, d->name);
+    if (prev && prev->kind == SYM_VAR && prev->is_global && prev->is_thread_local != tls) {
+        char msg[160];
+        snprintf(msg, sizeof(msg), "`%s` was declared %sthread-local, and is %s here", d->name,
+                 prev->is_thread_local ? "" : "not ", tls ? "thread-local" : "not");
+        diag_emit(tc->diag, DIAG_ERROR, d->span, msg, "declare it the same way each time");
+        return;
+    }
     if (prev) {
         HirGlobal *g = find_global(tc, d->name);
         if (prev->kind == SYM_FUNC || !prev->is_global || (g && !g->is_extern && !is_extern)) {
@@ -4136,6 +4166,7 @@ static void check_global(TypeChecker *tc, const AstDecl *d) {
         .kind = SYM_VAR,
         .type = ty,
         .is_global = true,
+        .is_thread_local = tls,
         .link_name = d->name,
         .span = d->span
     });
@@ -4150,11 +4181,11 @@ static void define_static_local(TypeChecker *tc, const AstStmt *stmt, HirType *t
     snprintf(symbol, sizeof(symbol), "%.200s.%d", stmt->var_decl.name, tc->static_count++);
     HirGlobal def = {
         .name = stmt->var_decl.name, .link_name = intern_cstr(tc->interner, symbol),
-        .type = ty, .is_static = true, .span = stmt->span
+        .type = ty, .is_static = true, .is_thread_local = stmt->var_decl.is_thread_local, .span = stmt->span
     };
     insert_symbol(tc, (Symbol){
         .name = def.name, .kind = SYM_VAR, .type = ty, .is_global = true,
-        .link_name = def.link_name, .span = stmt->span
+        .is_thread_local = def.is_thread_local, .link_name = def.link_name, .span = stmt->span
     });
     if (ty->kind == HIR_TY_ERROR) return;
     if (stmt->var_decl.init) fold_global_init(tc, stmt->var_decl.init, is_unsized, &def);
