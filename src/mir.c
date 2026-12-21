@@ -24,7 +24,18 @@ typedef struct {
     ControlTarget *ctrl_stack;   // Enclosing loops / switches, innermost at `ctrl_top`
     int ctrl_top;
     int ctrl_cap;
+    ArenaVec labels;             // JumpPoint, each label of the function used so far
+    ArenaVec gotos;              // JumpPoint
 } MirBuilder;
+
+// Where a `goto` or label is: the locals in scope there tell which ones a jump leaves
+typedef struct {
+    InternedStr label;
+    MirBlockId bb;               // The label's block, or the one that ends in the `goto`
+    Span span;
+    const MirLocalId *active;
+    int active_count;
+} JumpPoint;
 
 static void push_active_local(MirBuilder *b, MirLocalId id) {
     if (b->active_local_count == b->active_local_cap) {
@@ -121,6 +132,7 @@ static bool mir_block_terminated(const MirBuilder *b, MirBlockId id) {
 // ============================================================================
 
 static MirOperand lower_expr_to_operand(MirBuilder *b, const HirExpr *expr);
+static void lower_stmt(MirBuilder *b, const HirStmt *stmt);
 static void lower_cond(MirBuilder *b, const HirExpr *cond, MirBlockId then_bb,
                        MirBlockId else_bb, Span span);
 
@@ -163,6 +175,9 @@ static MirPlace lower_lvalue_to_place(MirBuilder *b, const HirExpr *expr) {
     if (expr->kind == HIR_EXPR_VAR) {
         return (MirPlace){ .local = expr->var.local_id, .deref = false, .field = NULL };
     }
+    if (expr->kind == HIR_EXPR_DEREF && expr->unary.operand->kind == HIR_EXPR_ADDR_OF) {
+        return lower_lvalue_to_place(b, expr->unary.operand->unary.operand);   // `(&x)->n` is `x.n`
+    }
     if (expr->kind == HIR_EXPR_DEREF) {
         return (MirPlace){ .local = lower_pointer_to_local(b, expr->unary.operand), .deref = true };
     }
@@ -190,14 +205,6 @@ static MirPlace lower_lvalue_to_place(MirBuilder *b, const HirExpr *expr) {
         .assign = { .lhs = lhs, .rhs = { .kind = MIR_RV_USE, .use = op } }
     });
     return lhs;
-}
-
-// A zero constant of `ty` (float or int), for comparing an operand against zero
-static MirOperand mir_zero_like(HirType *ty, HirType *int_ty) {
-    if (ty && (ty->kind == HIR_TY_FLOAT || ty->kind == HIR_TY_DOUBLE)) {
-        return (MirOperand){ .kind = MIR_OP_CONST_FLOAT, .type = ty, .float_val = 0.0 };
-    }
-    return (MirOperand){ .kind = MIR_OP_CONST_INT, .type = int_ty, .int_val = 0 };
 }
 
 // Whether argument `a` takes ownership of the heap pointer passed in it. Arguments passed
@@ -367,62 +374,25 @@ static MirOperand lower_expr_to_operand(MirBuilder *b, const HirExpr *expr) {
         }
         case HIR_EXPR_BINARY: {
             if (expr->binary.op == TOKEN_AMP_AMP || expr->binary.op == TOKEN_PIPE_PIPE) {
-                // Short-circuit: `a && b` only evaluates `b` when `a != 0`,
-                // `a || b` only evaluates `b` when `a == 0`.
-                bool is_and = expr->binary.op == TOKEN_AMP_AMP;
-                MirLocalId tmp = mir_new_temp(b, expr->type, expr->span);
-                MirPlace res = { .local = tmp };
-                MirOperand lhs_op = lower_expr_to_operand(b, expr->binary.lhs);
-
-                MirBlockId rhs_bb = mir_new_block(b);
-                MirBlockId short_bb = mir_new_block(b);
+                // Short-circuit, as a condition does: `p && p->n && p->n->m` as a value also
+                // tells the null checker what each operand found out
+                MirPlace res = { .local = mir_new_temp(b, expr->type, expr->span) };
+                MirBlockId ends[2] = { mir_new_block(b), mir_new_block(b) };   // False, true
+                lower_cond(b, expr, ends[1], ends[0], expr->span);
                 MirBlockId join_bb = mir_new_block(b);
-
-                mir_terminate(b, (MirTerminator){
-                    .kind = MIR_TERM_SWITCH_INT,
-                    .span = expr->span,
-                    .switch_int = {
-                        .cond = lhs_op,
-                        .then_bb = is_and ? rhs_bb : short_bb,
-                        .else_bb = is_and ? short_bb : rhs_bb
-                    }
-                });
-
-                // Short path: result is known from the lhs alone
-                b->current_bb = short_bb;
-                mir_push_stmt(b, (MirStmt){
-                    .kind = MIR_STMT_ASSIGN,
-                    .span = expr->span,
-                    .assign = {
-                        .lhs = res,
-                        .rhs = {
-                            .kind = MIR_RV_USE,
-                            .use = { .kind = MIR_OP_CONST_INT, .type = expr->type, .int_val = is_and ? 0 : 1 }
+                for (int i = 0; i < 2; i++) {
+                    b->current_bb = ends[i];
+                    mir_push_stmt(b, (MirStmt){
+                        .kind = MIR_STMT_ASSIGN,
+                        .span = expr->span,
+                        .assign = {
+                            .lhs = res,
+                            .rhs = { .kind = MIR_RV_USE,
+                                     .use = { .kind = MIR_OP_CONST_INT, .type = expr->type, .int_val = i } }
                         }
-                    }
-                });
-                mir_terminate(b, (MirTerminator){ .kind = MIR_TERM_GOTO, .span = expr->span, .goto_target = join_bb });
-
-                // Long path: result is `rhs != 0`
-                b->current_bb = rhs_bb;
-                MirOperand rhs_op = lower_expr_to_operand(b, expr->binary.rhs);
-                mir_push_stmt(b, (MirStmt){
-                    .kind = MIR_STMT_ASSIGN,
-                    .span = expr->span,
-                    .assign = {
-                        .lhs = res,
-                        .rhs = {
-                            .kind = MIR_RV_BINARY,
-                            .binary = {
-                                .op = TOKEN_BANG_EQUAL,
-                                .lhs = rhs_op,
-                                .rhs = mir_zero_like(rhs_op.type, expr->type)
-                            }
-                        }
-                    }
-                });
-                mir_terminate(b, (MirTerminator){ .kind = MIR_TERM_GOTO, .span = expr->span, .goto_target = join_bb });
-
+                    });
+                    mir_terminate(b, (MirTerminator){ .kind = MIR_TERM_GOTO, .span = expr->span, .goto_target = join_bb });
+                }
                 b->current_bb = join_bb;
                 return (MirOperand){ .kind = MIR_OP_COPY, .type = expr->type, .place = res };
             }
@@ -447,7 +417,16 @@ static MirOperand lower_expr_to_operand(MirBuilder *b, const HirExpr *expr) {
         case HIR_EXPR_COMMA:
             lower_expr_to_operand(b, expr->binary.lhs);
             return lower_expr_to_operand(b, expr->binary.rhs);
+        case HIR_EXPR_COMPOUND:
+            lower_stmt(b, expr->compound);
+            return (MirOperand){
+                .kind = MIR_OP_COPY, .type = expr->type, .place = { .local = expr->compound->local_decl.local_id }
+            };
         case HIR_EXPR_CONDITIONAL: {
+            if (expr->conditional.known) {
+                return lower_expr_to_operand(b, expr->conditional.known == 1 ? expr->conditional.then_expr
+                                                                             : expr->conditional.else_expr);
+            }
             bool is_void = expr->type->kind == HIR_TY_VOID;
             MirPlace res = { .local = mir_new_temp(b, expr->type, expr->span) };
             MirBlockId arms[2] = { mir_new_block(b), mir_new_block(b) };
@@ -598,7 +577,8 @@ static MirOperand lower_expr_to_operand(MirBuilder *b, const HirExpr *expr) {
                             .args = args,
                             .arg_count = expr->call.arg_count,
                             .fixed_arg_count = expr->call.fixed_arg_count,
-                            .has_varargs = expr->call.has_varargs
+                            .has_varargs = expr->call.has_varargs,
+                            .result_type = expr->type
                         }
                     }
                 }
@@ -709,8 +689,76 @@ static void lower_loop_cond(MirBuilder *b, const HirExpr *cond, MirBlockId body_
     });
 }
 
+// The point of label `name`, made on its first use
+static JumpPoint *find_jump_label(MirBuilder *b, InternedStr name) {
+    JumpPoint *all = b->labels.data;
+    for (size_t i = 0; i < b->labels.len; i++) {
+        if (all[i].label == name) return &all[i];
+    }
+    MirBlockId bb = mir_new_block(b);
+    ARENA_VEC_PUSH(b->arena, b->labels, JumpPoint) = (JumpPoint){ .label = name, .bb = bb };
+    all = b->labels.data;
+    return &all[b->labels.len - 1];
+}
+
+static const MirLocalId *copy_active_locals(MirBuilder *b) {
+    size_t n = (size_t)b->active_local_count;
+    MirLocalId *copy = ARENA_ARRAY(b->arena, MirLocalId, n + 1);
+    if (n > 0) memcpy(copy, b->active_locals, n * sizeof(MirLocalId));
+    return copy;
+}
+
+// Ends the scope of the locals that each `goto` leaves: those not in scope at its label
+static void finish_gotos(MirBuilder *b) {
+    const JumpPoint *gotos = b->gotos.data;
+    for (size_t g = 0; g < b->gotos.len; g++) {
+        const JumpPoint *to = find_jump_label(b, gotos[g].label);
+        int common = 0;
+        while (common < gotos[g].active_count && common < to->active_count &&
+               gotos[g].active[common] == to->active[common]) common++;
+        b->current_bb = gotos[g].bb;
+        for (int i = gotos[g].active_count - 1; i >= common; i--) {
+            mir_push_stmt(b, (MirStmt){
+                .kind = MIR_STMT_STORAGE_DEAD, .span = gotos[g].span, .dead_local = gotos[g].active[i]
+            });
+        }
+        mir_terminate(b, (MirTerminator){ .kind = MIR_TERM_GOTO, .span = gotos[g].span, .goto_target = to->bb });
+    }
+}
+
+static bool has_label(const HirStmt *s) {
+    if (!s) return false;
+    switch (s->kind) {
+        case HIR_STMT_LABEL: return true;
+        case HIR_STMT_BLOCK:
+            for (int i = 0; i < s->block.stmt_count; i++) {
+                if (has_label(s->block.stmts[i])) return true;
+            }
+            return false;
+        case HIR_STMT_IF:    return has_label(s->if_stmt.then_branch) || has_label(s->if_stmt.else_branch);
+        case HIR_STMT_WHILE: return has_label(s->while_stmt.body);
+        case HIR_STMT_SWITCH:
+            for (int c = 0; c < s->switch_stmt.case_count; c++) {
+                for (int i = 0; i < s->switch_stmt.cases[c].stmt_count; i++) {
+                    if (has_label(s->switch_stmt.cases[c].stmts[i])) return true;
+                }
+            }
+            return false;
+        default: return false;
+    }
+}
+
 static void lower_stmt(MirBuilder *b, const HirStmt *stmt) {
-    if (!stmt || mir_block_terminated(b, b->current_bb)) return;
+    if (!stmt) return;
+    if (mir_block_terminated(b, b->current_bb)) {
+        // Code that is never reached, unless a `goto` leads to a label in it. A declaration
+        // still counts: its variable is in scope after such a label.
+        bool is_group = stmt->kind == HIR_STMT_BLOCK && stmt->block.is_decl_group;
+        if (stmt->kind != HIR_STMT_LOCAL_DECL && !is_group && !has_label(stmt)) return;
+        if (stmt->kind == HIR_STMT_IF || stmt->kind == HIR_STMT_WHILE || stmt->kind == HIR_STMT_SWITCH) {
+            b->current_bb = mir_new_block(b);
+        }
+    }
 
     switch (stmt->kind) {
         case HIR_STMT_BLOCK: {
@@ -737,8 +785,9 @@ static void lower_stmt(MirBuilder *b, const HirStmt *stmt) {
             b->body->locals[id].type = stmt->local_decl.type;
             b->body->locals[id].span = stmt->span;
 
-            if (stmt->local_decl.has_init_list) lower_init_list(b, stmt);
-            if (stmt->local_decl.init) {
+            bool is_dead = mir_block_terminated(b, b->current_bb);
+            if (stmt->local_decl.has_init_list && !is_dead) lower_init_list(b, stmt);
+            if (stmt->local_decl.init && !is_dead) {
                 MirOperand init_op = lower_expr_to_operand(b, stmt->local_decl.init);
                 mir_push_stmt(b, (MirStmt){
                     .kind = MIR_STMT_ASSIGN,
@@ -919,6 +968,28 @@ static void lower_stmt(MirBuilder *b, const HirStmt *stmt) {
             break;
         }
 
+        case HIR_STMT_GOTO:
+            if (!stmt->jump.label) break;
+            ARENA_VEC_PUSH(b->arena, b->gotos, JumpPoint) = (JumpPoint){
+                stmt->jump.label, b->current_bb, stmt->span, copy_active_locals(b), b->active_local_count
+            };
+            find_jump_label(b, stmt->jump.label);
+            // Ends this block; finish_gotos fills in the rest once the label is known
+            b->current_bb = mir_new_block(b);
+            mir_terminate(b, (MirTerminator){ .kind = MIR_TERM_GOTO, .span = stmt->span, .goto_target = b->current_bb });
+            break;
+
+        case HIR_STMT_LABEL: {
+            JumpPoint *label = find_jump_label(b, stmt->jump.label);
+            label->active = copy_active_locals(b);
+            label->active_count = b->active_local_count;
+            MirBlockId bb = label->bb;
+            mir_terminate(b, (MirTerminator){ .kind = MIR_TERM_GOTO, .span = stmt->span, .goto_target = bb });
+            b->current_bb = bb;
+            lower_stmt(b, stmt->jump.body);
+            break;
+        }
+
         case HIR_STMT_BREAK: {
             if (b->ctrl_top >= 0) {
                 ControlTarget target = b->ctrl_stack[b->ctrl_top];
@@ -1071,6 +1142,16 @@ MirModule *mir_lower_hir(const HirModule *hir, Arena *mir_arena,
                     .has_return_val = false
                 });
             }
+        }
+
+        finish_gotos(&builder);
+        for (uint32_t l = 0; l < body->local_count; l++) {
+            if (body->locals[l].type) continue;   // Of code that is never evaluated, as in `sizeof`
+            HirType *unused = ARENA_NEW(mir_arena, HirType);
+            unused->kind = HIR_TY_INT;
+            unused->size = unused->align = 4;
+            body->locals[l].type = unused;
+            body->locals[l].name = "(unused)";
         }
 
         mod->bodies[i] = body;
@@ -1692,6 +1773,17 @@ typedef struct {
     bool returned;   // The result may point into it
 } ArgUse;
 
+// Whether a pointer of type `result` cannot point into what an argument of type `arg` does,
+// going by their types: `const char *name(int id, size_t *len)` does not return a `len`.
+// `char *` and `void *` arguments, structs and pointers may hold anything.
+static bool cannot_point_into(const HirType *result, const HirType *arg) {
+    if (!result || !arg || result->kind != HIR_TY_POINTER || arg->kind != HIR_TY_POINTER) return false;
+    const HirType *to = result->pointee, *from = arg->pointee;
+    if (!to || !from || to->kind == HIR_TY_VOID || to->kind == from->kind) return false;
+    return (hir_is_integer(from) && from->kind != HIR_TY_CHAR) || from->kind == HIR_TY_FLOAT ||
+           from->kind == HIR_TY_DOUBLE;
+}
+
 // What `call` may do with the pointer in argument `a`, on the safe side
 static ArgUse arg_use(const ResultFlows *flows, const MirRvalue *call, int a) {
     if (call->call.has_varargs && a >= call->call.fixed_arg_count) return (ArgUse){0};
@@ -1703,7 +1795,7 @@ static ArgUse arg_use(const ResultFlows *flows, const MirRvalue *call, int a) {
     // Unknown: only a pointer to `const` is a borrow for certain
     const HirType *ty = call->call.args[a].type;
     bool is_const = ty && ty->kind == HIR_TY_POINTER && ty->pointee && ty->pointee->is_const;
-    return (ArgUse){ !is_const, true };
+    return (ArgUse){ !is_const, !cannot_point_into(call->call.result_type, ty) };
 }
 
 // Whether pointer value `op` points into a local. PROV_LOCAL_STACK: into an array inside it,
@@ -2401,8 +2493,9 @@ static void holds_transfer(const BorrowCk *bc, uint64_t *H, const MirStmt *st, i
             if (dst_ty->pointee && dst_ty->pointee->kind == HIR_TY_FUNC) break;
             for (int a = 0; a < rhs.call.arg_count; a++) {
                 // `strdup(p)` is known to be new memory
-                if (!find_flow(bc->flows, &rhs) && find_borrowing_libc(&rhs) >= 0 &&
-                    !arg_use(bc->flows, &rhs, a).returned) continue;
+                bool returned = arg_use(bc->flows, &rhs, a).returned;
+                if (!returned && (!find_flow(bc->flows, &rhs) ||
+                                  cannot_point_into(dst_ty, rhs.call.args[a].type))) continue;
                 holds_add_operand(bc, H, rhs.call.args[a], acc);
             }
             break;

@@ -43,6 +43,12 @@ typedef struct {
 } TypedefEntry;
 
 typedef struct {
+    InternedStr name;
+    Span span;           // Of its definition, or else of the first `goto`
+    bool is_defined;
+} Label;
+
+typedef struct {
     Arena *arena;
     StringInterner *interner;
     DiagEngine *diag;
@@ -81,6 +87,8 @@ typedef struct {
     int loop_depth;
     int switch_depth;
     int static_count;    // `static` locals so far, to name their symbols
+    int in_dead_code;    // In the arm that a constant `?:` does not take
+    ArenaVec labels;     // Label, of the current function
 } TypeChecker;
 
 // The value of a constant expression
@@ -954,7 +962,7 @@ static HirType *int_literal_type(TypeChecker *tc, const AstExpr *expr) {
 // `long double` (x87 extended precision) can be declared, so headers that mention it
 // compile, but no value of it can be computed yet. False (and an error) for that type.
 static bool reject_long_double(TypeChecker *tc, const HirType *ty, Span span, const char *label) {
-    if (!ty || ty->kind != HIR_TY_LONG_DOUBLE) return true;
+    if (!ty || ty->kind != HIR_TY_LONG_DOUBLE || tc->in_dead_code) return true;
     diag_emit(tc->diag, DIAG_ERROR, span, "`long double` values are not supported yet", label);
     return false;
 }
@@ -1028,6 +1036,8 @@ static bool is_func_name(TypeChecker *tc, const AstExpr *expr) {
     return strcmp(expr->ident, "__func__") == 0 || strcmp(expr->ident, "__FUNCTION__") == 0 ||
            strcmp(expr->ident, "__PRETTY_FUNCTION__") == 0;
 }
+
+static HirExpr *check_compound(TypeChecker *tc, const AstExpr *expr, HirExpr *out);
 
 static HirExpr *check_expr_kind(TypeChecker *tc, const AstExpr *expr) {
     HirExpr *out = ARENA_NEW(tc->arena, HirExpr);
@@ -1377,8 +1387,18 @@ static HirExpr *check_expr_kind(TypeChecker *tc, const AstExpr *expr) {
         case EXPR_CONDITIONAL: {
             const AstExpr *then_ast = expr->conditional.then_expr, *else_ast = expr->conditional.else_expr;
             HirExpr *cond = check_expr(tc, expr->conditional.cond);
+            // <math.h> picks a function by type: `sizeof(x) == sizeof(double) ? __isnan(x) : __isnanl(x)`
+            ConstVal picked;
+            const char *why = NULL;
+            int known = 0;
+            if (is_numeric_type(cond->type) && eval_const(cond, &picked, &why)) {
+                known = (picked.is_float ? picked.f != 0.0 : picked.i != 0) ? 1 : 2;
+            }
+            tc->in_dead_code += known == 2;
             HirExpr *a = check_expr(tc, then_ast);
+            tc->in_dead_code += (known == 1) - (known == 2);
             HirExpr *b = check_expr(tc, else_ast);
+            tc->in_dead_code -= known == 1;
             if (cond->type->kind == HIR_TY_STRUCT || cond->type->kind == HIR_TY_VOID) {
                 diag_emit(tc->diag, DIAG_ERROR, expr->conditional.cond->span,
                           "`?:` condition must be a scalar (integer, float, or pointer)",
@@ -1432,6 +1452,7 @@ static HirExpr *check_expr_kind(TypeChecker *tc, const AstExpr *expr) {
             out->kind = HIR_EXPR_CONDITIONAL;
             out->type = common;
             out->conditional.cond = cond;
+            out->conditional.known = known;
             out->conditional.then_expr = coerce_value(tc, a, common, then_ast->span);
             out->conditional.else_expr = coerce_value(tc, b, common, else_ast->span);
             return out;
@@ -1650,6 +1671,8 @@ static HirExpr *check_expr_kind(TypeChecker *tc, const AstExpr *expr) {
                         }
                         continue;
                     }
+                    if (tc->in_dead_code && is_numeric_type(args[i]->type) &&
+                        fn->func.params[i]->kind == HIR_TY_LONG_DOUBLE) continue;   // Never passed
                     if (!reject_long_double(tc, fn->func.params[i], expr->call.args[i]->span,
                                             "this parameter has type `long double`")) {
                         continue;
@@ -1920,9 +1943,12 @@ static HirExpr *check_expr_kind(TypeChecker *tc, const AstExpr *expr) {
             return out;
         }
 
+        case EXPR_COMPOUND:
+            return check_compound(tc, expr, out);
+
         case EXPR_INIT_LIST:
             diag_emit(tc->diag, DIAG_ERROR, expr->span, "an initializer list is not a value",
-                      "only a variable's initializer can be a list");
+                      "write its type before it: `(T){ ... }`");
             return out;
 
         case EXPR_INDEX: {
@@ -1986,6 +2012,15 @@ static const AstExpr *unwrap_scalar_init(const HirType *ty, const AstExpr *init)
         init = init->init_list.items[0].value;
     }
     return init;
+}
+
+// The list of `(T){ ... }` if that initializes a global of type `ty`, else `init`. gcc
+// allows this, although it is not a constant expression.
+static const AstExpr *unwrap_compound(TypeChecker *tc, const HirType *ty, const AstExpr *init) {
+    if (init->kind != EXPR_COMPOUND) return init;
+    const AstType *from = init->compound.type;
+    if (from->kind == TYPE_ARRAY && !from->array.length) return init;
+    return types_equal(ty, resolve_ast_type(tc, from, init->span)) ? init->compound.init : init;
 }
 
 // Whether `init` sets a variable of type `ty` piece by piece, rather than with one value
@@ -2128,6 +2163,7 @@ static const AstExpr *string_init(const AstExpr *init) {
 
 // Initializes the whole of the `ty` at `off` from `init`, which stands for all of it
 static void init_object(InitCtx *ic, HirType *ty, size_t off, const AstExpr *init) {
+    if (strcmp(ic->what, "variable") != 0) init = unwrap_compound(ic->tc, ty, init);
     const AstExpr *str = string_init(init);
     if (str && is_char_array(ty)) {
         init_string(ic, ty, off, str);
@@ -2326,6 +2362,79 @@ static bool check_init_list(TypeChecker *tc, HirType *ty, bool is_unsized, const
 // ============================================================================
 
 static void define_static_local(TypeChecker *tc, const AstStmt *stmt, HirType *ty, bool is_unsized);
+static void fold_global_init(TypeChecker *tc, const AstExpr *init, bool is_unsized, HirGlobal *g);
+
+// Makes `out` the declaration of a local of type `ty`, set from `init` unless that is NULL
+static void check_local_init(TypeChecker *tc, HirStmt *out, HirType *ty, bool is_unsized, const AstExpr *init) {
+    out->kind = HIR_STMT_LOCAL_DECL;
+    out->local_decl.type = ty;
+    if (!init) return;
+    init = unwrap_scalar_init(ty, init);
+    if (!needs_init_list(ty, init)) {
+        out->local_decl.init = check_init_value(tc, ty, init, NULL, "variable");
+        return;
+    }
+    ArenaVec items = {0};
+    if (check_init_list(tc, ty, is_unsized, init, "variable", &items)) {
+        out->local_decl.has_init_list = true;
+        out->local_decl.items = items.data;
+        out->local_decl.item_count = (int)items.len;
+    }
+}
+
+// `(T){ ... }`: a variable without a name. Outside of functions it is a global.
+static HirExpr *check_compound(TypeChecker *tc, const AstExpr *expr, HirExpr *out) {
+    const AstType *ast_ty = expr->compound.type;
+    const AstExpr *init = expr->compound.init;
+    bool is_unsized = ast_ty->kind == TYPE_ARRAY && !ast_ty->array.length;
+    HirType *ty = is_unsized ? resolve_unsized_array(tc, ast_ty, expr->span)
+                             : completed_type(tc, resolve_ast_type(tc, ast_ty, expr->span));
+    if (ty->kind == HIR_TY_ERROR || !reject_long_double(tc, ty, expr->span, "this has type `long double`")) return out;
+    if (ty->kind == HIR_TY_VOID || ty->kind == HIR_TY_FUNC || is_incomplete(ty)) {
+        char tbuf[128], msg[256];
+        format_type_name(ty, tbuf, sizeof(tbuf));
+        snprintf(msg, sizeof(msg), "a value of type `%s` cannot be written out", tbuf);
+        diag_emit(tc->diag, DIAG_ERROR, expr->span, msg, "not a complete type");
+        return out;
+    }
+    out->is_lvalue = true;
+    if (!tc->current_func) {
+        char symbol[32];
+        snprintf(symbol, sizeof(symbol), ".compound.%d", tc->static_count++);
+        HirGlobal def = {
+            .name = intern_cstr(tc->interner, "(compound literal)"), .link_name = intern_cstr(tc->interner, symbol),
+            .type = ty, .is_static = true, .span = expr->span
+        };
+        fold_global_init(tc, init, is_unsized, &def);
+        ARENA_VEC_PUSH(tc->arena, tc->globals, HirGlobal) = def;
+        out->kind = HIR_EXPR_VAR;
+        out->type = ty;
+        out->var.name = def.name;
+        out->var.is_global = true;
+        out->var.link_name = def.link_name;
+        return out;
+    }
+    HirStmt *decl = ARENA_NEW(tc->arena, HirStmt);
+    decl->span = expr->span;
+    decl->local_decl.name = intern_cstr(tc->interner, "(compound literal)");
+    decl->local_decl.local_id = tc->next_local_id++;
+    check_local_init(tc, decl, ty, is_unsized, init);
+    out->kind = HIR_EXPR_COMPOUND;
+    out->type = ty;
+    out->compound = decl;
+    return out;
+}
+
+// The entry for `name` in the current function, made on its first use
+static Label *find_label(TypeChecker *tc, InternedStr name, Span span) {
+    Label *all = tc->labels.data;
+    for (size_t i = 0; i < tc->labels.len; i++) {
+        if (all[i].name == name) return &all[i];
+    }
+    ARENA_VEC_PUSH(tc->arena, tc->labels, Label) = (Label){ name, span, false };
+    all = tc->labels.data;
+    return &all[tc->labels.len - 1];
+}
 
 static HirStmt *check_stmt(TypeChecker *tc, const AstStmt *stmt) {
     HirStmt *out = ARENA_NEW(tc->arena, HirStmt);
@@ -2394,24 +2503,9 @@ static HirStmt *check_stmt(TypeChecker *tc, const AstStmt *stmt) {
                 .span = stmt->span
             });
 
-            const AstExpr *init = unwrap_scalar_init(var_ty, stmt->var_decl.init);
-            HirExpr *init_hir = NULL;
-            if (init && needs_init_list(var_ty, init)) {
-                ArenaVec items = {0};
-                if (check_init_list(tc, var_ty, is_unsized, init, "variable", &items)) {
-                    out->local_decl.has_init_list = true;
-                    out->local_decl.items = items.data;
-                    out->local_decl.item_count = (int)items.len;
-                }
-            } else if (init) {
-                init_hir = check_init_value(tc, var_ty, init, NULL, "variable");
-            }
-
-            out->kind = HIR_STMT_LOCAL_DECL;
             out->local_decl.name = stmt->var_decl.name;
             out->local_decl.local_id = id;
-            out->local_decl.type = var_ty;
-            out->local_decl.init = init_hir;
+            check_local_init(tc, out, var_ty, is_unsized, stmt->var_decl.init);
             return out;
         }
 
@@ -2588,6 +2682,27 @@ static HirStmt *check_stmt(TypeChecker *tc, const AstStmt *stmt) {
             }
             out->kind = HIR_STMT_BREAK;
             return out;
+
+        case STMT_GOTO:
+            out->kind = HIR_STMT_GOTO;
+            out->jump.label = stmt->jump.label;
+            if (stmt->jump.label) find_label(tc, stmt->jump.label, stmt->span);
+            return out;
+
+        case STMT_LABEL: {
+            Label *label = find_label(tc, stmt->jump.label, stmt->span);
+            if (label->is_defined) {
+                char msg[160];
+                snprintf(msg, sizeof(msg), "label `%s` is already defined in this function", stmt->jump.label);
+                diag_emit(tc->diag, DIAG_ERROR, stmt->span, msg, "redefined here");
+            }
+            label->is_defined = true;
+            label->span = stmt->span;
+            out->kind = HIR_STMT_LABEL;
+            out->jump.label = stmt->jump.label;
+            out->jump.body = stmt->jump.body ? check_stmt(tc, stmt->jump.body) : NULL;
+            return out;
+        }
 
         case STMT_CONTINUE:
             if (tc->loop_depth == 0) {
@@ -3123,8 +3238,8 @@ static bool fold_constant(TypeChecker *tc, const HirGlobal *g, HirType *ty, size
     while (is_integer_type(ty) && ty->size == 8 && address->kind == HIR_EXPR_CAST &&
            is_integer_type(address->type) && address->type->size == 8) address = address->unary.operand;
     if ((ty->kind == HIR_TY_POINTER || is_address_type(address->type)) &&
-        eval_address(address, &out->str_val, &out->int_val) && out->str_val) {
-        out->kind = HIR_INIT_ADDR;
+        eval_address(address, &out->str_val, &out->int_val) && (out->str_val || out->int_val == 0)) {
+        if (out->str_val) out->kind = HIR_INIT_ADDR;   // Else a null pointer: `(char *)NULL`
         return true;
     }
 
@@ -3173,7 +3288,7 @@ static void fold_bits(TypeChecker *tc, const HirInitItem *item, long long v, Are
 // Checks the initializer of `g` against its type and folds it into `g`
 static void fold_global_init(TypeChecker *tc, const AstExpr *init, bool is_unsized, HirGlobal *g) {
     HirType *ty = g->type;
-    init = unwrap_scalar_init(ty, init);
+    init = unwrap_scalar_init(ty, is_unsized ? init : unwrap_compound(tc, ty, init));
     ArenaVec items = {0};
     if (needs_init_list(ty, init)) {
         if (!check_init_list(tc, ty, is_unsized, init, global_word(g), &items)) return;
@@ -3274,7 +3389,10 @@ static void check_global(TypeChecker *tc, const AstDecl *d) {
             diag_emit(tc->diag, DIAG_ERROR, d->span, msg, "redefined here");
             return;
         }
-        if (d->var.init && ty->kind != HIR_TY_ERROR) fold_global_init(tc, d->var.init, is_unsized, &def);
+        if (d->var.init && ty->kind != HIR_TY_ERROR) {
+            fold_global_init(tc, d->var.init, is_unsized, &def);
+            g = find_global(tc, d->name);   // A compound literal in it adds a global
+        }
         if (g && types_equal_unsized(prev->type, ty)) {
             // One of them gives the length: from here on both have it
             if (ty->array.length == 0) ty = prev->type;
@@ -3648,7 +3766,15 @@ HirModule *typeck_lower_ast(const AstTranslationUnit *tu, Arena *hir_arena,
             });
         }
 
+        tc.labels.len = 0;
         fn->body = check_stmt(&tc, d->func.body);
+        const Label *labels = tc.labels.data;
+        for (size_t l = 0; l < tc.labels.len; l++) {
+            if (labels[l].is_defined) continue;
+            char msg[160];
+            snprintf(msg, sizeof(msg), "there is no label `%s` in this function", labels[l].name);
+            diag_emit(diag, DIAG_ERROR, labels[l].span, msg, "unknown label");
+        }
         fn->local_count = tc.next_local_id;
         pop_scope(&tc);
         tc.current_func = NULL;
@@ -3705,6 +3831,8 @@ static void hir_print_expr(const HirExpr *e) {
             hir_print_expr(e->assign.value); printf("): %s", ty_buf); break;
         case HIR_EXPR_CAST:
             printf("(%s)", ty_buf); hir_print_expr(e->unary.operand); break;
+        case HIR_EXPR_COMPOUND:
+            printf("compound#%u: %s", e->compound->local_decl.local_id, ty_buf); break;
         case HIR_EXPR_VA_START:
             printf("va_start("); hir_print_expr(e->unary.operand); printf(")"); break;
         case HIR_EXPR_VA_ARG:
@@ -3784,6 +3912,13 @@ static void hir_print_stmt(const HirStmt *s, int depth) {
             break;
         case HIR_STMT_BREAK:
             printf("HirBreak\n");
+            break;
+        case HIR_STMT_GOTO:
+            printf("HirGoto %s\n", s->jump.label ? s->jump.label : "");
+            break;
+        case HIR_STMT_LABEL:
+            printf("HirLabel %s\n", s->jump.label);
+            if (s->jump.body) hir_print_stmt(s->jump.body, depth);
             break;
         case HIR_STMT_CONTINUE:
             printf("HirContinue\n");

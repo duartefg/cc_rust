@@ -108,6 +108,18 @@ class Gen:
                 out.append(f"{{ char **pp = &{v}; if (*pp) touch(*pp); }}")
             elif k < 0.85 and ret:
                 out.append(f"if (n > {r.randrange(4)}) return {self.ptr(vs)};" if ret == "ptr" else "if (n > 1) return;")
+            elif k < 0.90 and depth > 0:
+                # A scope that is entered again, left early, or whose pointer is not always set
+                new, lab = f"w{r.randrange(100000)}", f"l{r.randrange(100000)}"
+                get = f"{new} = malloc(16); if (!{new}) exit(1); {new}[0] = 'b'; {new}[1] = 0;"
+                body = " ".join(self.stmts(vs + [new], r.randint(0, 2), 0, ret))
+                out.append(r.choice([
+                    f"for (int i = 0; i < 3; i++) {{ char *{new}; if (i == n) {{ {get} {body} }} }}",
+                    f"switch (n) {{ case 0:; char *{new}; {get} {body} break; case 1: {new} = 0; default: break; }}",
+                    f"{{ int c = 0; {lab}:; char *{new}; {get} {body} if (c++ < 2) goto {lab}; }}",
+                    f"{{ char *{new} = 0; if (n > 2) goto {lab}; {get} {body} {lab}: if ({new}) touch({new}); }}",
+                    f"for (int i = 0; i < 3; i++) {{ char *{new}; {get} if (i == n) goto {lab}; {body} }} {lab}:;",
+                    f"while (n < 9) {{ char *{new}; {get} {body} if (n) break; goto {lab}; }} {lab}:;"]))
             elif depth > 0:
                 body = self.stmts(vs, r.randint(1, 3), depth - 1, ret)
                 head = r.choice([f"if (n > {r.randrange(4)}) {{", "for (int i = 0; i < 2; i++) {", "{"])

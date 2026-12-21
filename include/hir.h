@@ -116,7 +116,8 @@ typedef enum {
     HIR_EXPR_VA_START,    // va_start(unary.operand): initialize a `va_list`
     HIR_EXPR_VA_ARG,      // va_arg(unary.operand, type): fetch the next variadic argument
     HIR_EXPR_VA_END,      // va_end(unary.operand): no-op on x86_64
-    HIR_EXPR_VA_COPY      // va_copy(binary.lhs, binary.rhs)
+    HIR_EXPR_VA_COPY,   // va_copy(binary.lhs, binary.rhs)
+    HIR_EXPR_COMPOUND      // `(T){ ... }`: a local without a name, set when this is evaluated
 } HirExprKind;
 
 typedef struct HirExpr {
@@ -151,7 +152,10 @@ typedef struct HirExpr {
             struct HirExpr *cond;
             struct HirExpr *then_expr;
             struct HirExpr *else_expr;
+            int known;         // The condition is constant: 1 or 2 is the arm it picks, else 0
         } conditional;
+
+        struct HirStmt *compound;   // The HIR_STMT_LOCAL_DECL of its variable
 
         struct {
             TokenType op;
@@ -198,7 +202,9 @@ typedef enum {
     HIR_STMT_BREAK,
     HIR_STMT_CONTINUE,
     HIR_STMT_RETURN,
-    HIR_STMT_EXPR
+    HIR_STMT_EXPR,
+    HIR_STMT_GOTO,
+    HIR_STMT_LABEL
 } HirStmtKind;
 
 typedef struct {
@@ -255,6 +261,11 @@ typedef struct HirStmt {
         struct {
             HirExpr *expr;
         } expr_stmt;
+
+        struct {
+            InternedStr label;
+            struct HirStmt *body;   // HIR_STMT_LABEL: the statement after it, or NULL
+        } jump;                     // HIR_STMT_GOTO, HIR_STMT_LABEL
     };
 } HirStmt;
 

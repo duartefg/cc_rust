@@ -79,6 +79,7 @@ typedef struct {
             int arg_count;
             int fixed_arg_count;   // With has_varargs, args from here on went through `...`
             bool has_varargs;
+            const HirType *result_type;
             uint64_t borrowed;     // Bit i: argument i is only borrowed, the caller still owns it
         } call;
     };

@@ -107,6 +107,7 @@ typedef enum {
     EXPR_CAST,        // (T)expr
     EXPR_SIZEOF,      // sizeof(T) or sizeof expr
     EXPR_OFFSETOF,    // __builtin_offsetof(T, member.designator[3])
+    EXPR_COMPOUND,    // (T){ 1, 2 }
     EXPR_INIT_LIST    // { 1, .x = 2, [3] = 4 }: only as (part of) a variable's initializer
 } AstExprKind;
 
@@ -199,6 +200,11 @@ typedef struct AstExpr {
         } cast;
 
         struct {
+            AstType *type;
+            struct AstExpr *init;     // An EXPR_INIT_LIST
+        } compound;
+
+        struct {
             struct AstType *type;     // `sizeof(T)`; NULL for `sizeof expr`
             struct AstExpr *operand;  // `sizeof expr`, never evaluated
         } size_of;
@@ -231,6 +237,8 @@ typedef enum {
     STMT_CONTINUE,
     STMT_RETURN,
     STMT_EXPR,
+    STMT_GOTO,
+    STMT_LABEL,
     STMT_TAGS         // Struct, union and enum definitions met in the next statement
 } AstStmtKind;
 
@@ -292,6 +300,11 @@ typedef struct AstStmt {
             AstSwitchCase *cases;
             int case_count;
         } switch_stmt;
+
+        struct {
+            InternedStr label;
+            struct AstStmt *body;     // STMT_LABEL: the statement after `label:`, or NULL
+        } jump;                       // STMT_GOTO, STMT_LABEL
 
         struct {
             struct AstDecl **decls;

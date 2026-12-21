@@ -949,6 +949,9 @@ static Precedence get_infix_precedence(TokenType type) {
 }
 
 static AstExpr *parse_expression_prec(Parser *p, Precedence min_prec);
+static AstExpr *parse_initializer(Parser *p);
+static AstExpr *parse_operators(Parser *p, AstExpr *lhs, Precedence min_prec);
+static AstExpr *finish_expr(Parser *p, AstExpr *e);
 
 // A full expression, which the comma operator may join from several
 static AstExpr *parse_expression(Parser *p) {
@@ -1227,8 +1230,15 @@ static AstExpr *parse_prefix(Parser *p) {
             AstExpr *expr = ARENA_NEW(p->arena, AstExpr);
             expr->kind = EXPR_CAST;
             expr->span = tok.span;
-            expr->cast.type = parse_type(p);
+            AstType *type = parse_type(p);
             consume(p, TOKEN_RPAREN, "expected `)` after the type in a cast", "expected `)` here");
+            if (check(p, TOKEN_LBRACE)) {
+                expr->kind = EXPR_COMPOUND;
+                expr->compound.type = type;
+                expr->compound.init = parse_initializer(p);
+                return expr;
+            }
+            expr->cast.type = type;
             expr->cast.operand = parse_expression_prec(p, PREC_UNARY);
             return expr;
         }
@@ -1242,12 +1252,24 @@ static AstExpr *parse_prefix(Parser *p) {
         expr->kind = EXPR_SIZEOF;
         expr->span = tok.span;
         if (match(p, TOKEN_LPAREN)) {
+            AstExpr *operand = NULL;
             if (is_type_start(p)) {
                 expr->size_of.type = parse_type(p);
             } else {
-                expr->size_of.operand = parse_expression(p);
+                operand = parse_expression(p);
             }
             consume(p, TOKEN_RPAREN, "expected `)` after the operand of `sizeof`", "expected `)` here");
+            if (!operand && check(p, TOKEN_LBRACE)) {   // `sizeof (int[]){ 1, 2 }`
+                operand = ARENA_NEW(p->arena, AstExpr);
+                operand->kind = EXPR_COMPOUND;
+                operand->span = tok.span;
+                operand->compound.type = expr->size_of.type;
+                operand->compound.init = parse_initializer(p);
+                expr->size_of.type = NULL;
+                finish_expr(p, operand);
+            }
+            // The parentheses may only be the start: `sizeof (x)[0]`, `sizeof (p)->field`
+            if (operand) expr->size_of.operand = parse_operators(p, operand, PREC_UNARY);
         } else {
             expr->size_of.operand = parse_expression_prec(p, PREC_UNARY);
         }
@@ -1396,6 +1418,7 @@ static AstExpr *finish_expr(Parser *p, AstExpr *e) {
         case EXPR_INDEX:   h = max_int(expr_height(e->index.array), expr_height(e->index.index)); break;
         case EXPR_VA_ARG:  h = expr_height(e->va_arg.ap); break;
         case EXPR_CAST:    h = expr_height(e->cast.operand); break;
+        case EXPR_COMPOUND: h = e->compound.init->depth; break;
         case EXPR_SIZEOF:  h = expr_height(e->size_of.operand); break;
         case EXPR_CALL:
             h = expr_height(e->call.callee);
@@ -1409,6 +1432,15 @@ static AstExpr *finish_expr(Parser *p, AstExpr *e) {
     return e;
 }
 
+// Parses the operators after `lhs` that bind at least as tightly as `min_prec`
+static AstExpr *parse_operators(Parser *p, AstExpr *lhs, Precedence min_prec) {
+    while (!p->too_deep && min_prec <= get_infix_precedence(p->current.type)) {
+        advance(p);
+        lhs = finish_expr(p, parse_infix(p, lhs));
+    }
+    return lhs;
+}
+
 static AstExpr *parse_expression_prec(Parser *p, Precedence min_prec) {
     if (!enter_nesting(p)) {
         leave_nesting(p);
@@ -1419,13 +1451,7 @@ static AstExpr *parse_expression_prec(Parser *p, Precedence min_prec) {
         return err;
     }
 
-    AstExpr *lhs = finish_expr(p, parse_prefix(p));
-
-    while (!p->too_deep && min_prec <= get_infix_precedence(p->current.type)) {
-        advance(p);
-        lhs = finish_expr(p, parse_infix(p, lhs));
-    }
-
+    AstExpr *lhs = parse_operators(p, finish_expr(p, parse_prefix(p)), min_prec);
     leave_nesting(p);
     return lhs;
 }
@@ -1802,8 +1828,31 @@ static AstStmt *parse_statement_node(Parser *p) {
         return stmt;
     }
 
+    if (match(p, TOKEN_GOTO)) {
+        AstStmt *stmt = ARENA_NEW(p->arena, AstStmt);
+        stmt->kind = STMT_GOTO;
+        stmt->span = p->previous.span;
+        if (check(p, TOKEN_IDENTIFIER)) {
+            stmt->jump.label = intern_slice(p->interner, p->current.start, (size_t)p->current.length);
+            stmt->span = p->current.span;
+        }
+        consume(p, TOKEN_IDENTIFIER, "expected a label after `goto`", "expected a name");
+        consume(p, TOKEN_SEMICOLON, "expected `;` after `goto`", "expected `;`");
+        return stmt;
+    }
+
     Span expr_span = p->current.span;
     AstExpr *expr = parse_expression(p);
+    if (expr->kind == EXPR_IDENT && match(p, TOKEN_COLON)) {   // `label: statement`
+        AstStmt *stmt = ARENA_NEW(p->arena, AstStmt);
+        stmt->kind = STMT_LABEL;
+        stmt->span = expr_span;
+        stmt->jump.label = expr->ident;
+        if (!check(p, TOKEN_RBRACE) && !check(p, TOKEN_CASE) && !check(p, TOKEN_DEFAULT)) {
+            stmt->jump.body = parse_statement(p);
+        }
+        return stmt;
+    }
     consume(p, TOKEN_SEMICOLON, "expected `;` after expression", "expected `;`");
 
     AstStmt *stmt = ARENA_NEW(p->arena, AstStmt);
@@ -2075,6 +2124,12 @@ static void print_expr(const AstExpr *e) {
             print_designator(e->offset_of.steps, e->offset_of.step_count, false);
             printf(")");
             break;
+        case EXPR_COMPOUND:
+            printf("(");
+            print_type(e->compound.type);
+            printf(")");
+            print_expr(e->compound.init);
+            break;
         case EXPR_INIT_LIST:
             printf("{");
             for (int i = 0; i < e->init_list.count; i++) {
@@ -2192,6 +2247,13 @@ static void print_stmt(const AstStmt *s, int depth) {
             break;
         case STMT_BREAK:
             print_indent(depth); printf("Break\n");
+            break;
+        case STMT_GOTO:
+            print_indent(depth); printf("Goto %s\n", s->jump.label ? s->jump.label : "");
+            break;
+        case STMT_LABEL:
+            print_indent(depth); printf("Label %s:\n", s->jump.label);
+            if (s->jump.body) print_stmt(s->jump.body, depth);
             break;
         case STMT_CONTINUE:
             print_indent(depth); printf("Continue\n");
