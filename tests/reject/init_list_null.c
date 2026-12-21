@@ -1,7 +1,7 @@
 // expect-error: dereference of null pointer `s.buf`
 // expect-error: dereference of null pointer `t.in.next`
-// expect-error: call through `writable`, which may be null
-// expect-error: call through `ops`, which may be null
+// expect-error: call through `writable.open`, which may be null
+// expect-error: call through `ops.close`, which may be null
 // A list leaves the pointers it does not mention null
 struct S { int n; char *buf; struct { int *next; } in; };
 struct Ops { int (*open)(void); int (*close)(void); };

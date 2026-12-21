@@ -1,13 +1,13 @@
 // expect-error: dereference of `after_call`, which may be null
 // expect-error: dereference of `after_store`, which may be null
-// expect-error: dereference of `after_struct`, which may be null
+// expect-error: dereference of `after_struct.p`, which may be null
 // expect-error: dereference of `after_alias`, which may be null
 // expect-error: dereference of `wrong_branch`, which may be null
 // expect-error: dereference of `one_path`, which may be null
-// expect-error: dereference of `other_member`, which may be null
+// expect-error: dereference of `other_member.q`, which may be null
 // expect-error: dereference of `in_loop`, which may be null
-// expect-error: dereference of `after_memset`, which may be null
-// expect-error: dereference of `in_union`, which may be null
+// expect-error: dereference of `after_memset.p`, which may be null
+// expect-error: dereference of `in_union.p`, which may be null
 // expect-error: dereference of `between`, which may be null
 // expect-error: call through `after_itself`, which may be null
 // A null check of a global pointer ends when something may have changed the pointer.

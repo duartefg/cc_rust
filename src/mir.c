@@ -1323,13 +1323,13 @@ typedef struct {
     Nullness null;
     uint32_t null_src;       // Named slot the possibly-null value came from (for temps)
     // If prov == PROV_LOCAL_STACK: it points into an array, so pointers computed from it do
-    // too. Other pointers to locals are followed by the borrow checker, as loans. (32 bits, to
-    // keep the struct free of implicit padding: it is compared with memcmp.)
-    uint32_t in_array;
+    // too. Other pointers to locals are followed by the borrow checker, as loans. (No implicit
+    // padding here: the struct is compared with memcmp.)
+    uint32_t in_array : 1;
+    uint32_t null_ptr : 31;  // 1 + the entry of `global_ptrs` it was read from, or 0
     Span move_span;          // Exact source location where ownership was moved
     Span null_span;          // Where the value may have become null
     const char *null_fn;     // Allocation function that produced it, or NULL
-    const HirGlobal *null_global; // Global variable it was read from, or NULL
 } SlotInfo;
 
 // Which parameters the result of a function may point into: `char *skip(char *s)` returns
@@ -1346,6 +1346,9 @@ typedef struct {
 typedef struct GlobalPtr {
     InternedStr symbol;
     size_t offset;
+    const HirGlobal *global;
+    const HirField *field;   // NULL: the variable itself
+    bool in_union;           // Shares memory with something else, so checks do not last
 } GlobalPtr;
 
 typedef struct ResultFlows {
@@ -1360,7 +1363,7 @@ typedef struct {
     const ResultFlows *flows;
     const HirGlobal *globals;
     int global_count;
-    bool *reported;          // Per slot: report each slot's first error only
+    bool *reported;          // Per slot, and per entry of `global_ptrs`: report each slot's first error only
     const bool *never_null;  // Per global: a pointer that is never null, see find_never_null
     // The global pointers that `body` reads. Slot `t->n_slots + k` only tells whether number
     // `k` is known not to be null right now.
@@ -1416,13 +1419,15 @@ static SlotInfo join_slot(SlotInfo a, SlotInfo b) {
         out.null_src = why->null_src;
         out.null_span = why->null_span;
         out.null_fn = why->null_fn;
-        out.null_global = why->null_global;
+        out.null_ptr = why->null_ptr;
     }
     return out;
 }
 
 // Dereferencing a pointer that is null, or may be: `malloc()` and friends return null
 // on failure, so like Rust's `Option<Box<T>>` the result must be checked before use.
+static bool field_path(const HirType *ty, size_t off, const HirType *want, char *buf, size_t cap);
+
 static void report_null_deref(const CheckCtx *cx, const SlotInfo *info, uint32_t id, bool is_call, Span span) {
     // A temp (`p[i]` lowers to `_t = p + i; *_t`) is reported under the variable it came from
     uint32_t named = id;
@@ -1430,10 +1435,21 @@ static void report_null_deref(const CheckCtx *cx, const SlotInfo *info, uint32_t
         named = info->null_src;
     }
     const char *name = slot_name(cx->body, cx->t, named);
-    if (named < cx->t->n_locals && cx->body->locals[named].is_temp && info->null_global) {
-        name = info->null_global->name;  // `*g` straight through the global
+    char msg[256], label[160], note[256], note_label[400], global_name[96] = "", path[64] = "";
+    if (info->null_ptr) {
+        const HirGlobal *g = cx->global_ptrs[info->null_ptr - 1].global;
+        const HirField *f = cx->global_ptrs[info->null_ptr - 1].field;
+        if (f && !field_path(g->type, f->offset, f->type, path, sizeof(path))) {
+            snprintf(path, sizeof(path), ".%s", f->name ? f->name : "");
+        }
+        snprintf(global_name, sizeof(global_name), "%.31s%s", g->name, path);
+        if (named < cx->t->n_locals && cx->body->locals[named].is_temp) {   // `*g` straight through the global
+            name = global_name;
+            bool *reported = &cx->reported[cx->t->n_slots + info->null_ptr - 1];
+            if (*reported) return;
+            *reported = true;
+        }
     }
-    char msg[256], label[160], note[256], note_label[240];
     if (info->null == NULL_IS) {
         snprintf(msg, sizeof(msg), is_call ? "call through null function pointer `%s`"
                                            : "dereference of null pointer `%s`", name);
@@ -1446,10 +1462,10 @@ static void report_null_deref(const CheckCtx *cx, const SlotInfo *info, uint32_t
     diag_emit(cx->diag, DIAG_ERROR, span, msg, label);
 
     if (info->null_span.file == NULL) return;
-    if (info->null_global) {
-        const HirGlobal *g = info->null_global;
+    if (info->null_ptr) {
+        const HirGlobal *g = cx->global_ptrs[info->null_ptr - 1].global;
         snprintf(note, sizeof(note), "%s pointer `%s` is null until it is set, and any function may reset it",
-                 g->link_name == g->name ? "global" : "static", g->name);
+                 g->link_name == g->name ? "global" : "static", global_name);
         snprintf(note_label, sizeof(note_label),
                  "read here: check it first. A check lasts until a call or a store that may change it");
     } else if (info->null_fn) {
@@ -1610,7 +1626,7 @@ static void escape_slot(const CheckCtx *cx, SlotInfo *slots, uint32_t s) {
     si->null = NULL_NONNULL;
     si->null_span = (Span){0};
     si->null_fn = NULL;
-    si->null_global = NULL;
+    si->null_ptr = 0;
     si->null_src = 0;
 }
 
@@ -1655,7 +1671,7 @@ static void set_null(SlotInfo *si, uint32_t s, Span span) {
     si->null = NULL_IS;
     si->null_span = span;
     si->null_fn = NULL;
-    si->null_global = NULL;
+    si->null_ptr = 0;
     si->null_src = s;
 }
 
@@ -1677,9 +1693,8 @@ static bool is_constant_pointer(const HirGlobal *g, MirOperand op) {
     return false;
 }
 
-// The slot that tells whether the pointer in global memory that `place` names is known not
-// to be null, or NO_SLOT
-static uint32_t global_ptr_slot(const CheckCtx *cx, MirPlace place) {
+// The slot for the pointer in global memory that `place` names, or NO_SLOT
+static uint32_t find_global_ptr(const CheckCtx *cx, MirPlace place) {
     if (!place.deref || place.local >= cx->t->n_locals) return NO_SLOT;
     InternedStr symbol = cx->body->locals[place.local].global;
     size_t offset = place.field ? place.field->offset : 0;
@@ -1687,6 +1702,12 @@ static uint32_t global_ptr_slot(const CheckCtx *cx, MirPlace place) {
         if (cx->global_ptrs[k].symbol == symbol && cx->global_ptrs[k].offset == offset) return cx->t->n_slots + k;
     }
     return NO_SLOT;
+}
+
+// The same, if a null check of the pointer lasts
+static uint32_t global_ptr_slot(const CheckCtx *cx, MirPlace place) {
+    uint32_t s = find_global_ptr(cx, place);
+    return s != NO_SLOT && cx->global_ptrs[s - cx->t->n_slots].in_union ? NO_SLOT : s;
 }
 
 // A pointer read out of a global variable may be null: globals start out zeroed, and any
@@ -1698,12 +1719,12 @@ static bool null_from_global(const CheckCtx *cx, const SlotInfo *slots, SlotInfo
     const HirGlobal *global = find_global(cx, cx->body->locals[op.place.local].global);
     if (!global || is_constant_pointer(global, op)) return false;
     if (cx->never_null[global - cx->globals]) return false;
-    uint32_t known = global_ptr_slot(cx, op.place);
-    if (known != NO_SLOT && slots[known].null == NULL_NONNULL) return false;
+    uint32_t ptr = find_global_ptr(cx, op.place);
+    if (ptr == NO_SLOT || slots[ptr].null == NULL_NONNULL) return false;
     fresh->null = NULL_MAYBE;
     fresh->null_span = span;
     fresh->null_fn = NULL;
-    fresh->null_global = global;
+    fresh->null_ptr = ptr - cx->t->n_slots + 1;
     fresh->null_src = src;
     return true;
 }
@@ -1733,7 +1754,7 @@ static void null_transfer(const CheckCtx *cx, const SlotInfo *slots, SlotInfo *f
                 fresh->null = NULL_MAYBE;
                 fresh->null_span = span;
                 fresh->null_fn = rhs->call.func_name;
-                fresh->null_global = NULL;
+                fresh->null_ptr = 0;
                 fresh->null_src = dst;
             }
             return;
@@ -1758,7 +1779,7 @@ static void null_transfer(const CheckCtx *cx, const SlotInfo *slots, SlotInfo *f
         fresh->null = from->null;
         fresh->null_span = from->null_span;
         fresh->null_fn = from->null_fn;
-        fresh->null_global = from->null_global;
+        fresh->null_ptr = from->null_ptr;
         fresh->null_src = dst_named ? dst : from->null_src;
     }
 }
@@ -1799,6 +1820,11 @@ static int find_borrowing_libc(const MirRvalue *call) {
         if (strcmp(borrowing_libc[i].name, call->call.func_name) == 0) return i;
     }
     return -1;
+}
+
+// Whether nothing is known about what `call` does with its arguments
+static bool is_unknown_call(const ResultFlows *flows, const MirRvalue *call) {
+    return !find_flow(flows, call) && find_borrowing_libc(call) < 0;
 }
 
 // The parameters that the result of `call` may point into, as a bit set
@@ -2223,6 +2249,7 @@ typedef enum {
 typedef struct {
     BorrowPlace place;
     AccessKind kind;
+    bool is_unknown_call; // ACC_MOVE: passed to a function that may do anything with it
     char name[96];
 } Access;
 
@@ -2240,6 +2267,8 @@ typedef struct {
     uint32_t n_slots;
     uint32_t n_blocks;
     uint32_t n_loans;
+    // A loan set has two bits for each loan. Bit `l`: the slot may hold loan `l`. Bit
+    // `n_loans + l`: other than as the result of an unknown function that got such a pointer.
     uint32_t lw;              // 64-bit words per loan set
     uint32_t sw;              // 64-bit words per slot set
     Loan *loans;
@@ -2509,7 +2538,10 @@ static void holds_transfer(const BorrowCk *bc, uint64_t *H, const MirStmt *st, i
     if (dst == NO_SLOT) return;
     uint64_t *acc = bc->scratch;
     memset(acc, 0, lw * sizeof(uint64_t));
-    if (loan >= 0) bit_set(acc, (uint32_t)loan);
+    if (loan >= 0) {
+        bit_set(acc, (uint32_t)loan);
+        bit_set(acc, bc->n_loans + (uint32_t)loan);
+    }
     // Only pointers carry borrows: `int v = *p` does not keep `p`'s loans alive
     HirType *dst_ty = mir_place_type(bc->body, lhs);
     if (!dst_ty || dst_ty->kind != HIR_TY_POINTER) rhs.kind = MIR_RV_VA_START;
@@ -2538,6 +2570,9 @@ static void holds_transfer(const BorrowCk *bc, uint64_t *H, const MirStmt *st, i
                 if (!returned && (!find_flow(bc->flows, &rhs) ||
                                   cannot_point_into(dst_ty, rhs.call.args[a].type))) continue;
                 holds_add_operand(bc, H, rhs.call.args[a], acc);
+            }
+            if (is_unknown_call(bc->flows, &rhs)) {
+                for (uint32_t l = bc->n_loans; l < 2 * bc->n_loans; l++) bit_clear(acc, l);
             }
             break;
         default:
@@ -2627,7 +2662,7 @@ static BorrowCk *borrow_ck_new(const MirBody *body, const SlotTable *t, const Re
         }
     }
 
-    bc->lw = (bc->n_loans + 63) / 64;
+    bc->lw = (2 * bc->n_loans + 63) / 64;
     if (bc->lw == 0) bc->lw = 1;
     size_t block_words = (size_t)bc->n_slots * bc->lw;
     bc->hold_in = calloc(bc->n_blocks * block_words, sizeof(uint64_t));
@@ -2677,6 +2712,7 @@ static void add_access(AccessList *list, BorrowPlace place, AccessKind kind, con
     Access *a = &list->items[list->count++];
     a->place = place;
     a->kind = kind;
+    a->is_unknown_call = false;
     snprintf(a->name, sizeof(a->name), "%s", name);
 }
 
@@ -2776,7 +2812,9 @@ static void collect_accesses(const BorrowCk *bc, const MirStmt *st, AccessList *
                                    slot_name(bc->body, bc->t, s));
                     }
                 } else if (!is_free && !(rhs.call.has_varargs && a >= rhs.call.fixed_arg_count)) {
+                    int before = list->count;
                     access_pointer_handoff(bc, list, arg, !arg_takes_ownership(&rhs, a));
+                    if (list->count > before) list->items[before].is_unknown_call = is_unknown_call(bc->flows, &rhs);
                 }
             }
             break;
@@ -2920,6 +2958,18 @@ static bool loan_holders(const BorrowCk *bc, uint32_t b, int i, const uint64_t *
     return any;
 }
 
+// `text = print(root); clear(root); puts(text);`, where both functions are in other files
+// and this one does not own `root`. Whether `text` points into `*root` is a guess, and so is
+// whether `clear` frees it. After such a call `root` itself may still be used, so `text` may.
+static bool is_harmless_move(const BorrowCk *bc, const Access *acc, const SlotInfo *slots, uint32_t l,
+                             const uint64_t *holders) {
+    if (!acc->is_unknown_call || slots[acc->place.key].prov != PROV_UNKNOWN) return false;
+    for (uint32_t s = 0; s < bc->n_slots; s++) {
+        if (bit_get(holders, s) && bit_get(holds(bc, bc->cur, s), bc->n_loans + l)) return false;
+    }
+    return true;
+}
+
 // `free((char *)view)`, where the owner of the memory still has it and would free it again.
 // Memory that only a temporary owned, as in `const char *s = malloc(n);`, is not freed twice.
 static void check_borrowed_free(BorrowCk *bc, const MirStmt *st, const SlotInfo *slots) {
@@ -3016,6 +3066,7 @@ static void borrow_check_stmt(BorrowCk *bc, uint32_t b, int i, const SlotInfo *s
                 if (acc->kind == ACC_WRITE && acc->place.deref && loan->place.deref &&
                     acc->place.key < bc->body->local_count && bc->body->locals[acc->place.key].is_temp) continue;
                 if (!loan_holders(bc, b, i, defs, l, holders)) continue;
+                if (acc->kind == ACC_MOVE && is_harmless_move(bc, acc, slots, l, holders)) continue;
                 report_conflict(bc, acc, l, st->span, b, i, holders);
                 reported = true;
             }
@@ -3110,7 +3161,7 @@ static bool has_union(const HirType *ty) {
 }
 
 // Lists the pointers that `cx->body` reads from global variables; the caller frees them.
-// Those that share memory with something else in a union are left out.
+// These are the reads that null_from_global looks at.
 static GlobalPtr *find_global_ptrs(const CheckCtx *cx, uint32_t *count) {
     GlobalPtr *out = NULL;
     uint32_t n = 0, cap = 0;
@@ -3128,12 +3179,12 @@ static GlobalPtr *find_global_ptrs(const CheckCtx *cx, uint32_t *count) {
             while (k < n && (out[k].symbol != symbol || out[k].offset != offset)) k++;
             if (!symbol || k < n) continue;
             const HirGlobal *g = find_global(cx, symbol);
-            if (!g || has_union(g->type)) continue;
+            if (!g) continue;
             if (n == cap) {
                 cap = cap ? cap * 2 : 8;
                 out = realloc(out, cap * sizeof(GlobalPtr));
             }
-            out[n++] = (GlobalPtr){ symbol, offset };
+            out[n++] = (GlobalPtr){ symbol, offset, g, op.place.field, has_union(g->type) };
         }
     }
     *count = n;
@@ -3261,13 +3312,13 @@ static void apply_null_tests(const CheckCtx *cx, SlotInfo *slots, const NullTest
             si->null = NULL_NONNULL;
             si->null_span = (Span){0};
             si->null_fn = NULL;
-            si->null_global = NULL;
+            si->null_ptr = 0;
             si->null_src = 0;
         } else {
             si->null = NULL_IS;
             si->null_span = span;
             si->null_fn = NULL;
-            si->null_global = NULL;
+            si->null_ptr = 0;
             si->null_src = tests[k].slot;
         }
     }
@@ -4017,7 +4068,6 @@ static void mir_check_body(const MirModule *mir, const MirBody *body, DiagEngine
         .flows = mir->flows,
         .globals = mir->globals,
         .global_count = mir->global_count,
-        .reported = calloc(table.n_slots, sizeof(bool)),
         .never_null = never_null,
         .emit_errors = false
     };
@@ -4025,6 +4075,7 @@ static void mir_check_body(const MirModule *mir, const MirBody *body, DiagEngine
     cx.global_ptrs = global_ptrs;
 
     uint32_t n_slots = table.n_slots + cx.n_global_ptrs;
+    cx.reported = calloc(n_slots, sizeof(bool));
     SlotInfo (*in_state)[n_slots]  = calloc(n_blocks, sizeof(*in_state));
     SlotInfo (*out_state)[n_slots] = calloc(n_blocks, sizeof(*out_state));
 
