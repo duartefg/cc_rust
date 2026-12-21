@@ -41,7 +41,7 @@ static void print_usage(const char *prog) {
         "  --emit-ast     Print parsed Abstract Syntax Tree and exit\n"
         "  --emit-hir     Print type-checked High-Level IR and exit\n"
         "  --emit-mir     Print Mid-Level IR Control Flow Graph and exit\n"
-        "  --no-safety    Disable compile-time Rust-style borrow & memory safety checks\n"
+        "  --no-safety    Compile as plain C: no borrow & memory safety checks, no inserted free()\n"
         "  --no-color     Disable ANSI terminal colors in diagnostics\n"
         "  -h, --help     Show this help message\n",
         prog);
@@ -226,10 +226,11 @@ static int compile(int argc, char **argv) {
     if (!opts.no_safety) {
         mir_check_safety(mir, &diag);
         if (diag.error_count > 0) goto finish;
-    }
 
-    // Synthesize Rust-style `free()` calls and drop flags, after the safety checks
-    mir_elaborate_drops(mir, &mir_arena, &interner);
+        // Synthesize Rust-style `free()` calls and drop flags. They are only right in a
+        // program that passed the checks: another may still use what they free.
+        mir_elaborate_drops(mir, &mir_arena, &interner);
+    }
 
     if (opts.emit_mir) {
         mir_print(mir);

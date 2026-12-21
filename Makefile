@@ -126,6 +126,13 @@ test: $(TARGET) | $(OBJ_DIR)
 		if [ "$$want" != "$$got" ]; then echo "FAIL: $$f exited $$got, expected $$want"; exit 1; fi; \
 		echo "  accept/$$name.c -> exit $$got"; \
 	done
+	@# With --no-safety a program is plain C: nothing is checked, and no free() is inserted
+	@if ./$(TARGET) $(TEST_DIR)/no_safety.c --no-color -o $(OBJ_DIR)/no_safety 2> /dev/null; then \
+		echo "FAIL: no_safety.c should have been rejected without --no-safety"; exit 1; \
+	fi
+	./$(TARGET) $(TEST_DIR)/no_safety.c --no-safety -o $(OBJ_DIR)/no_safety
+	@./$(OBJ_DIR)/no_safety || { echo "FAIL: --no-safety changed what the program does"; exit 1; }
+	@echo "  no_safety      -> --no-safety inserts no free()"
 	@echo "=== Running Size Limit Tests (no silently dropped code) ==="
 	@python3 $(TEST_DIR)/limits.py ./$(TARGET) $(OBJ_DIR)/limits
 	@$(MAKE) --no-print-directory difftest

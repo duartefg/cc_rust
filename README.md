@@ -146,7 +146,7 @@ make
 | `--emit-ast` | Print the parsed AST and exit |
 | `--emit-hir` | Print the type-checked HIR and exit |
 | `--emit-mir` | Print the MIR control-flow graph, after drop elaboration, and exit |
-| `--no-safety` | Skip the safety and borrow checker (drops are still inserted) |
+| `--no-safety` | Compile as plain C: skip the safety and borrow checker, and insert no `free()` (which is only right in code that passed the checks) |
 | `--no-color` | Print diagnostics without ANSI colors |
 | `-h`, `--help` | Show the usage message |
 
