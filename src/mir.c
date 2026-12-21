@@ -1005,6 +1005,7 @@ static void lower_stmt(MirBuilder *b, const HirStmt *stmt) {
 }
 
 static void infer_borrowed_args(MirModule *mir, Arena *arena);
+static bool is_malloc_call(MirRvalue rhs);
 
 MirModule *mir_lower_hir(const HirModule *hir, Arena *mir_arena,
                          StringInterner *interner, DiagEngine *diag) {
@@ -1441,6 +1442,14 @@ static void release_borrows(const CheckCtx *cx, SlotInfo *slots, uint32_t owner,
         if (slots[s].prov != PROV_HEAP_BORROW || slots[s].target_local != owner) continue;
         slots[s].prov = PROV_UNKNOWN;
         if (is_freed && slots[s].state == STATE_INIT) slots[s].state = STATE_FREED;
+    }
+}
+
+// Slot `to` takes over the memory of slot `from`, and with it the pointers computed from it
+static void hand_over_borrows(const CheckCtx *cx, SlotInfo *slots, uint32_t from, uint32_t to) {
+    release_borrows(cx, slots, to, false);   // Those of its previous memory
+    for (uint32_t s = 0; s < cx->t->n_slots; s++) {
+        if (slots[s].prov == PROV_HEAP_BORROW && slots[s].target_local == from) slots[s].target_local = to;
     }
 }
 
@@ -1886,7 +1895,14 @@ static void transfer_stmt(const CheckCtx *cx, SlotInfo *slots, const MirStmt *st
         }
     }
 
+    for (int i = 0; i < stmt->given_up_count; i++) slot_move_out(cx, slots, stmt->given_up[i], span);
+
     if (rhs.kind == MIR_RV_REF && !rhs.ref_place.deref) {
+        // The new owner may have freed what a moved pointer still points to
+        uint32_t s = slot_of_place(t, rhs.ref_place);
+        if (s != NO_SLOT && (slots[s].state == STATE_MOVED || slots[s].state == STATE_MAYBE_MOVED)) {
+            check_slot_read(cx, slots, s, READ_VALUE, span);
+        }
         check_escape_place(cx, slots, rhs.ref_place);
     }
 
@@ -1900,8 +1916,9 @@ static void transfer_stmt(const CheckCtx *cx, SlotInfo *slots, const MirStmt *st
             if (slo != dlo) {
                 for (uint32_t i = 0; i < dhi - dlo; i++) {
                     SlotInfo v = slots[slo + i];
+                    if (v.prov == PROV_HEAP) hand_over_borrows(cx, slots, slo + i, dlo + i);
+                    else if (slots[dlo + i].prov == PROV_HEAP) release_borrows(cx, slots, dlo + i, false);
                     slot_move_out(cx, slots, slo + i, span);
-                    if (slots[dlo + i].prov == PROV_HEAP) release_borrows(cx, slots, dlo + i, false);
                     slots[dlo + i] = v;
                 }
             }
@@ -1926,6 +1943,7 @@ static void transfer_stmt(const CheckCtx *cx, SlotInfo *slots, const MirStmt *st
     }
 
     SlotInfo fresh = { .state = STATE_INIT };
+    bool has_moved = false;
     if (rhs.kind == MIR_RV_REF && !rhs.ref_place.deref) {
         fresh.prov = PROV_LOCAL_STACK;
         fresh.target_local = rhs.ref_place.local;
@@ -1938,6 +1956,8 @@ static void transfer_stmt(const CheckCtx *cx, SlotInfo *slots, const MirStmt *st
                 fresh.state = STATE_INIT;
                 if (fresh.prov == PROV_HEAP) fresh.prov = PROV_UNKNOWN;
             } else if (src != dst) {
+                has_moved = fresh.prov == PROV_HEAP;
+                if (has_moved) hand_over_borrows(cx, slots, src, dst);
                 slot_move_out(cx, slots, src, span);  // Ownership moved to `dst`!
             }
         }
@@ -1958,7 +1978,7 @@ static void transfer_stmt(const CheckCtx *cx, SlotInfo *slots, const MirStmt *st
         fresh.prov = PROV_HEAP_BORROW;
         fresh.target_local = owner;
     }
-    if (slots[dst].prov == PROV_HEAP || fresh.prov == PROV_HEAP) release_borrows(cx, slots, dst, false);
+    if (!has_moved && (slots[dst].prov == PROV_HEAP || fresh.prov == PROV_HEAP)) release_borrows(cx, slots, dst, false);
     if (fresh.prov == PROV_HEAP_BORROW && fresh.target_local == dst) fresh.prov = PROV_UNKNOWN;
     null_transfer(cx, slots, &fresh, dst, &rhs, span);
     slots[dst] = fresh;
@@ -2040,6 +2060,7 @@ typedef struct {
     const MirBody *body;
     const SlotTable *t;
     DiagEngine *diag;
+    const ResultFlows *flows;
     uint32_t n_slots;
     uint32_t n_blocks;
     uint32_t n_loans;
@@ -2339,7 +2360,12 @@ static void holds_transfer(const BorrowCk *bc, uint64_t *H, const MirStmt *st, i
             // Like Rust's lifetime elision: a returned pointer may borrow from any pointer
             // argument. A function pointer borrows nothing.
             if (dst_ty->pointee && dst_ty->pointee->kind == HIR_TY_FUNC) break;
-            for (int a = 0; a < rhs.call.arg_count; a++) holds_add_operand(bc, H, rhs.call.args[a], acc);
+            for (int a = 0; a < rhs.call.arg_count; a++) {
+                // `strdup(p)` is known to be new memory
+                if (!find_flow(bc->flows, &rhs) && find_borrowing_libc(&rhs) >= 0 &&
+                    !arg_use(bc->flows, &rhs, a).returned) continue;
+                holds_add_operand(bc, H, rhs.call.args[a], acc);
+            }
             break;
         default:
             break;
@@ -2380,10 +2406,11 @@ static void compute_holds(BorrowCk *bc) {
     free(out);
 }
 
-static BorrowCk *borrow_ck_new(const MirBody *body, const SlotTable *t, DiagEngine *diag) {
+static BorrowCk *borrow_ck_new(const MirBody *body, const SlotTable *t, const ResultFlows *flows, DiagEngine *diag) {
     BorrowCk *bc = calloc(1, sizeof(BorrowCk));
     bc->body = body;
     bc->t = t;
+    bc->flows = flows;
     bc->diag = diag;
     bc->n_slots = t->n_slots;
     bc->n_blocks = body->block_count;
@@ -3257,6 +3284,264 @@ static void mark_borrowed_args(const ResultFlows *flows, MirBody *body) {
     }
 }
 
+// ----------------------------------------------------------------------------
+// Owners that lose their memory to a stored pointer
+// ----------------------------------------------------------------------------
+//
+// After `g = p + 1;`, `p` must not be freed at the end of its scope: `g` still points into
+// its memory. So storing a pointer computed from `p`, in memory or by passing it to a
+// function that does, moves `p`, just as storing `p` itself does.
+
+typedef struct {
+    uint32_t slot;
+    bool is_derived;   // The value is computed from the pointer in `slot`, not a copy that owns it
+} PointerSource;
+
+static int operand_source(const SlotTable *t, MirOperand op, bool is_derived, PointerSource *out) {
+    if (op.kind != MIR_OP_COPY || !op.type) return 0;
+    if (op.type->kind == HIR_TY_ARRAY && op.place.deref) {   // `p->text`
+        *out = (PointerSource){ op.place.local, true };
+        return 1;
+    }
+    uint32_t s = op.place.deref || !type_is_pointer(op.type) ? NO_SLOT : slot_of_place(t, op.place);
+    if (s == NO_SLOT) return 0;
+    *out = (PointerSource){ s, is_derived };
+    return 1;
+}
+
+// The slots that the pointer assigned by `st` comes from. `out` has room for every argument.
+static int pointer_sources(const ResultFlows *flows, const MirBody *body, const SlotTable *t,
+                           const MirStmt *st, PointerSource *out) {
+    const MirRvalue *rhs = &st->assign.rhs;
+    MirPlace lhs = st->assign.lhs;
+    int n = 0;
+    if (!type_is_pointer(mir_place_type(body, lhs))) return 0;
+    switch (rhs->kind) {
+        case MIR_RV_USE: {
+            bool is_borrow = !lhs.deref && !lhs.field && body->locals[lhs.local].is_borrow;
+            return operand_source(t, rhs->use, is_borrow, out);
+        }
+        case MIR_RV_CAST:   return operand_source(t, rhs->cast_from, true, out);
+        case MIR_RV_BINARY: return operand_source(t, rhs->binary.lhs, true, out);
+        case MIR_RV_REF:
+            if (!rhs->ref_place.deref) return 0;
+            out[0] = (PointerSource){ rhs->ref_place.local, true };
+            return 1;
+        case MIR_RV_CALL:
+            for (int a = 0; a < rhs->call.arg_count; a++) {
+                if (arg_use(flows, rhs, a).returned) n += operand_source(t, rhs->call.args[a], true, out + n);
+            }
+            return n;
+        default: return 0;
+    }
+}
+
+// The arguments that a function defined in this file may store. Others are trusted.
+static int stored_args(const ResultFlows *flows, const SlotTable *t, const MirRvalue *call, PointerSource *out) {
+    int n = 0;
+    if (call->kind != MIR_RV_CALL || !find_flow(flows, call)) return 0;
+    for (int a = 0; a < call->call.arg_count; a++) {
+        if (arg_use(flows, call, a).kept) n += operand_source(t, call->call.args[a], false, out + n);
+    }
+    return n;
+}
+
+// The pointer fields of the struct that `st` copies: `count` slots from `from`, to those
+// from `to`, or to memory if that is NO_SLOT
+static uint32_t copied_fields(const MirBody *body, const SlotTable *t, const MirStmt *st, uint32_t *from, uint32_t *to) {
+    const MirRvalue *rhs = &st->assign.rhs;
+    uint32_t end, to_end;
+    if (rhs->kind != MIR_RV_USE || rhs->use.kind != MIR_OP_COPY ||
+        !place_field_slots(t, rhs->use.place, rhs->use.type, from, &end)) return 0;
+    if (!place_field_slots(t, st->assign.lhs, mir_place_type(body, st->assign.lhs), to, &to_end)) *to = NO_SLOT;
+    return end - *from;
+}
+
+typedef struct {
+    const ResultFlows *flows;
+    const MirBody *body;
+    const SlotTable *t;
+    PointerSource *sources;    // Room for the sources of any statement
+    bool *is_stored;           // Per slot: its value may reach memory
+    int32_t *owner_index;      // Per slot: its number among the owners to follow, or -1
+    int owner_count;
+} StoreCtx;
+
+// The bit of slot `s` when the owners from number `first` on are followed
+static uint64_t owner_bit(const StoreCtx *sc, uint32_t s, int first) {
+    int k = sc->owner_index[s] - first;
+    return sc->owner_index[s] >= 0 && k >= 0 && k < 64 ? (uint64_t)1 << k : 0;
+}
+
+// Slot `to` now has the pointer, and maybe the memory, of slot `from`
+static void copy_derived(const StoreCtx *sc, uint64_t *of, uint32_t to, uint32_t from, uint64_t value, int first) {
+    uint64_t to_bit = owner_bit(sc, to, first), from_bit = from == NO_SLOT ? 0 : owner_bit(sc, from, first);
+    if (from == to) return;
+    if (to_bit) {
+        for (uint32_t s = 0; s < sc->t->n_slots; s++) {
+            of[s] &= ~to_bit;
+            if (of[s] & from_bit) of[s] |= to_bit;
+        }
+        value &= ~to_bit;
+    }
+    of[to] = value;
+}
+
+// `of` has, for each slot, the owners that its pointer is computed from. Returns those
+// that `st` takes the memory from.
+static uint64_t derived_transfer(const StoreCtx *sc, uint64_t *of, const MirStmt *st, int first) {
+    if (st->kind != MIR_STMT_ASSIGN) return 0;
+    uint64_t taken = 0, value = 0;
+    int n = stored_args(sc->flows, sc->t, &st->assign.rhs, sc->sources);
+    for (int i = 0; i < n; i++) taken |= of[sc->sources[i].slot];
+
+    uint32_t from, to;
+    uint32_t fields = copied_fields(sc->body, sc->t, st, &from, &to);
+    for (uint32_t i = 0; i < fields; i++) {
+        if (to == NO_SLOT) taken |= of[from + i];
+        else copy_derived(sc, of, to + i, from + i, of[from + i], first);
+    }
+
+    n = pointer_sources(sc->flows, sc->body, sc->t, st, sc->sources);
+    for (int i = 0; i < n; i++) {
+        value |= of[sc->sources[i].slot];
+        if (sc->sources[i].is_derived) value |= owner_bit(sc, sc->sources[i].slot, first);
+    }
+    uint32_t dst = slot_of_place(sc->t, st->assign.lhs);
+    if (!type_is_pointer(mir_place_type(sc->body, st->assign.lhs))) return taken;
+    if (dst == NO_SLOT) return taken | value;
+    copy_derived(sc, of, dst, n == 1 && !sc->sources[0].is_derived ? sc->sources[0].slot : NO_SLOT, value, first);
+    return taken;
+}
+
+static bool mark_slot(bool *set, uint32_t s) {
+    bool is_new = !set[s];
+    set[s] = true;
+    return is_new;
+}
+
+// Finds the slots worth following: those with a pointer computed from them that may be stored
+static void find_store_owners(StoreCtx *sc) {
+    const MirBody *body = sc->body;
+    uint32_t n_slots = sc->t->n_slots;
+    bool *is_owner = calloc(n_slots, sizeof(bool));
+    for (int pass = 0; pass < 2; pass++) {       // First `is_stored`, then the owners
+        for (bool changed = true; changed;) {
+            changed = false;
+            for (uint32_t k = 0; k < body->block_count; k++) {
+                // Stored values are followed backwards, owners forwards
+                const MirBasicBlock *bb = &body->blocks[pass == 0 ? body->block_count - 1 - k : k];
+                for (int i = 0; i < bb->stmt_count; i++) {
+                    const MirStmt *st = &bb->stmts[pass == 0 ? bb->stmt_count - 1 - i : i];
+                    if (st->kind != MIR_STMT_ASSIGN) continue;
+                    uint32_t from, to, dst = slot_of_place(sc->t, st->assign.lhs);
+                    uint32_t fields = copied_fields(body, sc->t, st, &from, &to);
+                    for (uint32_t f = 0; f < fields; f++) {
+                        if (pass == 0 && (to == NO_SLOT || sc->is_stored[to + f])) {
+                            changed |= mark_slot(sc->is_stored, from + f);
+                        } else if (pass == 1 && to != NO_SLOT && is_owner[from + f]) {
+                            changed |= mark_slot(is_owner, to + f);
+                        }
+                    }
+                    if (pass == 0) {
+                        int n = stored_args(sc->flows, sc->t, &st->assign.rhs, sc->sources);
+                        for (int a = 0; a < n; a++) changed |= mark_slot(sc->is_stored, sc->sources[a].slot);
+                    }
+                    int n = pointer_sources(sc->flows, body, sc->t, st, sc->sources);
+                    bool reaches_memory = dst == NO_SLOT || sc->is_stored[dst];
+                    for (int a = 0; a < n; a++) {
+                        PointerSource src = sc->sources[a];
+                        if (pass == 0) {
+                            if (reaches_memory) changed |= mark_slot(sc->is_stored, src.slot);
+                        } else if (src.is_derived) {
+                            if (reaches_memory) changed |= mark_slot(is_owner, src.slot);
+                        } else if (dst != NO_SLOT && is_owner[src.slot]) {
+                            changed |= mark_slot(is_owner, dst);     // `q = p`: `q` owns it now
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for (uint32_t s = 0; s < n_slots; s++) sc->owner_index[s] = is_owner[s] ? sc->owner_count++ : -1;
+    free(is_owner);
+}
+
+static void record_given_up(const StoreCtx *sc, MirStmt *st, uint64_t taken, int first, Arena *arena) {
+    int extra = 0;
+    for (uint64_t rest = taken; rest; rest &= rest - 1) extra++;
+    uint32_t *slots = ARENA_ARRAY(arena, uint32_t, (size_t)(st->given_up_count + extra));
+    int n = 0;
+    for (; n < st->given_up_count; n++) slots[n] = st->given_up[n];
+    for (uint32_t s = 0; s < sc->t->n_slots; s++) {
+        if (taken & owner_bit(sc, s, first)) slots[n++] = s;
+    }
+    st->given_up = slots;
+    st->given_up_count = n;
+}
+
+static void find_given_up(const ResultFlows *flows, MirBody *body, Arena *arena) {
+    bool allocates = false;
+    int max_args = 1;
+    for (uint32_t b = 0; b < body->block_count; b++) {
+        for (int i = 0; i < body->blocks[b].stmt_count; i++) {
+            const MirStmt *st = &body->blocks[b].stmts[i];
+            if (st->kind != MIR_STMT_ASSIGN || st->assign.rhs.kind != MIR_RV_CALL) continue;
+            allocates |= is_malloc_call(st->assign.rhs);
+            if (st->assign.rhs.call.arg_count > max_args) max_args = st->assign.rhs.call.arg_count;
+        }
+    }
+    if (!allocates) return;   // It owns nothing
+
+    SlotTable table = slot_table_build(body);
+    uint32_t n = table.n_slots;
+    StoreCtx sc = {
+        .flows = flows, .body = body, .t = &table,
+        .sources = malloc((size_t)max_args * sizeof(PointerSource)),
+        .is_stored = calloc(n, sizeof(bool)),
+        .owner_index = malloc(n * sizeof(int32_t)),
+    };
+    find_store_owners(&sc);
+    size_t row = n * sizeof(uint64_t);
+    uint64_t *in = sc.owner_count ? malloc(body->block_count * row) : NULL;
+    uint64_t *cur = malloc(row);
+    for (int first = 0; first < sc.owner_count; first += 64) {
+        memset(in, 0, body->block_count * row);
+        for (bool changed = true; changed;) {
+            changed = false;
+            for (uint32_t b = 0; b < body->block_count; b++) {
+                const MirBasicBlock *bb = &body->blocks[b];
+                memcpy(cur, in + (size_t)b * n, row);
+                for (int i = 0; i < bb->stmt_count; i++) derived_transfer(&sc, cur, &bb->stmts[i], first);
+                MirBlockId succs[2];
+                int count = block_succs(bb, succs);
+                for (int k = 0; k < count; k++) {
+                    uint64_t *to = in + (size_t)succs[k] * n;
+                    for (uint32_t s = 0; s < n; s++) {
+                        if (!(cur[s] & ~to[s])) continue;
+                        to[s] |= cur[s];
+                        changed = true;
+                    }
+                }
+            }
+        }
+        for (uint32_t b = 0; b < body->block_count; b++) {
+            MirBasicBlock *bb = &body->blocks[b];
+            memcpy(cur, in + (size_t)b * n, row);
+            for (int i = 0; i < bb->stmt_count; i++) {
+                uint64_t taken = derived_transfer(&sc, cur, &bb->stmts[i], first);
+                if (taken) record_given_up(&sc, &bb->stmts[i], taken, first, arena);
+            }
+        }
+    }
+    free(in);
+    free(cur);
+    free(sc.sources);
+    free(sc.is_stored);
+    free(sc.owner_index);
+    slot_table_free(&table);
+}
+
 static void infer_borrowed_args(MirModule *mir, Arena *arena) {
     ResultFlows *flows = ARENA_NEW(arena, ResultFlows);
     flows->items = ARENA_ARRAY(arena, ResultFlow, (size_t)mir->body_count + 1);
@@ -3279,7 +3564,9 @@ static void infer_borrowed_args(MirModule *mir, Arena *arena) {
         }
     }
     for (int i = 0; i < mir->body_count; i++) {
-        if (mir->bodies[i]->block_count > 0) mark_borrowed_args(flows, mir->bodies[i]);
+        if (mir->bodies[i]->block_count == 0) continue;
+        mark_borrowed_args(flows, mir->bodies[i]);
+        find_given_up(flows, mir->bodies[i], arena);
     }
     mir->flows = flows;
 }
@@ -3366,7 +3653,7 @@ static void mir_check_body(const MirModule *mir, const MirBody *body, DiagEngine
 
     // Final diagnostic pass using converged fixed-point states
     cx.emit_errors = true;
-    BorrowCk *bc = borrow_ck_new(body, &table, diag);
+    BorrowCk *bc = borrow_ck_new(body, &table, mir->flows, diag);
     for (uint32_t b = 0; b < n_blocks; b++) {
         SlotInfo cur[n_slots];
         memcpy(cur, in_state[b], sizeof(cur));
@@ -3638,6 +3925,8 @@ static void drop_transfer_stmt(DropCtx *dc, OwnershipState *own, MirStmt stmt) {
             if (arg_takes_ownership(&rhs, i)) own_move_operand(dc, own, rhs.call.args[i]);
         }
     }
+
+    for (int i = 0; i < stmt.given_up_count; i++) own_move_out(dc, own, stmt.given_up[i]);
 
     // 3. `&x` escapes every pointer stored in `x`
     if (rhs.kind == MIR_RV_REF && !rhs.ref_place.deref) {

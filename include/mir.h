@@ -103,6 +103,10 @@ typedef struct {
         } assign;
         MirLocalId dead_local;
     };
+    // The statement stores a pointer computed from what these slots own (`g = p + 1`) where
+    // it may outlive them, so they give up their memory. Set by find_given_up.
+    const uint32_t *given_up;
+    int given_up_count;
 } MirStmt;
 
 typedef enum {

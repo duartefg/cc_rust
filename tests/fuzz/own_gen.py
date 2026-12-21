@@ -17,7 +17,7 @@ class Gen:
             "#include <stdlib.h>", "#include <string.h>",
             "void touch(const char *p);",
             "struct Box { char *p; struct Box *next; char text[8]; };",
-            "char *g0, *g1;",
+            "char *g0, *g1;", "const char *gc;", "struct Box gb;",
             "char *make(void) { char *p = malloc(16); if (!p) exit(1); p[0] = 'a'; p[1] = 0; return p; }",
         ]
         self.funcs = []  # (name, parameter count, returns a pointer)
@@ -63,8 +63,11 @@ class Gen:
                         out.append(f"touch({new});")
                         continue
                 vs.append(new)
-            elif k < 0.34:
+            elif k < 0.30:
                 out.append(f"if ({v}) touch({v});")
+            elif k < 0.34:
+                out.append(r.choice(["if (gc) touch(gc);", "{ char *k = gb.p; if (k) touch(k); }",
+                                     "{ char *k = g0; if (k) touch(k); }", "{ char *k = g1; if (k) touch(k); }"]))
             elif k < 0.40:
                 out.append(f"free({v});")
             elif k < 0.62:
@@ -74,13 +77,19 @@ class Gen:
             elif k < 0.70:
                 out.append(f"{v} = {self.ptr(vs)};")
             elif k < 0.74:
-                out.append(f"{r.choice(['g0', 'g1'])} = {self.ptr(vs)};")
+                e = self.ptr(vs)
+                out.append(r.choice([
+                    f"g0 = {e};", f"g1 = {e};", f"gc = {e};", f"gb.p = {e};",
+                    f"{{ const char *k = {e}; gc = k; }}",
+                    f"{{ char *k = {e}; char *m = k; g0 = m; }}",
+                    f"{{ struct Box b = {{ {e}, 0, \"\" }}; gb = b; }}",
+                    f"{{ struct Box *q = &gb; q->p = {e}; }}"]))
             elif k < 0.79:
                 w = r.choice(vs)
                 out.append(f"{{ struct Box b = {{ {w}, 0, \"\" }}; if (b.p) touch(b.p); "
                            + r.choice(["", f"{v} = b.p; ", "touch(b.text); "]) + "}")
             elif k < 0.82:
-                out.append(f"if ({v}) {{ char **pp = &{v}; if (*pp) touch(*pp); }}")
+                out.append(f"{{ char **pp = &{v}; if (*pp) touch(*pp); }}")
             elif k < 0.85 and ret:
                 out.append(f"if (n > {r.randrange(4)}) return {self.ptr(vs)};" if ret == "ptr" else "if (n > 1) return;")
             elif depth > 0:
