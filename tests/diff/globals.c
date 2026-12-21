@@ -43,6 +43,12 @@ int *counter_addr(void) {
     return &counter;
 }
 
+char shared_text[8];
+struct Labels { int n; char text[8]; } shared_labels;
+char *text_of_global() { return shared_text; }
+char *text_of_member() { return shared_labels.text; }
+const char *text_through(const struct Labels *l) { return l->text; }
+
 int main() {
     printf("init %d %d %c %.2f %.2f %d %d %d\n", counter, limit, letter, ratio, half, mask, neg, sz);
     const char *g = greeting;
@@ -73,6 +79,10 @@ int main() {
     heap_buf = 0;
     limit = limit / 2;
     letter++;
+    text_of_global()[0] = 'g';
+    text_of_member()[1] = 'm';
+    text_of_member()[0] = shared_text[0];
+    printf("%s %s %s\n", text_of_global(), text_of_member(), text_through(&shared_labels));
     ratio *= 8;
     printf("after %d %c %.1f\n", limit, letter, ratio);
     return 0;

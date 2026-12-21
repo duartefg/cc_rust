@@ -154,6 +154,8 @@ typedef struct HirExpr {
             struct HirExpr *target;
             struct HirExpr *value;
             bool yields_old;   // `x++`: the value is the one before; else the one stored
+            bool is_step;      // `x++`: a pointer's value is only borrowed from `x`
+            bool is_unused;    // The value is not used
         } assign;
 
         struct {

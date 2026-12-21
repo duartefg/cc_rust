@@ -1088,6 +1088,11 @@ static HirExpr *check_expr_kind(TypeChecker *tc, const AstExpr *expr) {
                           "cannot increment/decrement non-lvalue expression", "invalid target");
                 return out;
             }
+            if (target->type->is_const) {
+                diag_emit(tc->diag, DIAG_ERROR, expr->post_inc.target->span,
+                          "cannot assign to `const`-qualified variable", "cannot mutate const");
+                return out;
+            }
             if (!is_numeric_type(target->type) && target->type->kind != HIR_TY_POINTER) {
                 diag_emit(tc->diag, DIAG_ERROR, expr->span,
                           "cannot apply `++`/`--` to this type", "invalid operand type");
@@ -1110,6 +1115,7 @@ static HirExpr *check_expr_kind(TypeChecker *tc, const AstExpr *expr) {
             out->assign.target = target;
             out->assign.value = one;
             out->assign.yields_old = true;
+            out->assign.is_step = true;
             return out;
         }
 
@@ -2119,7 +2125,7 @@ static bool check_init_list(TypeChecker *tc, HirType *ty, bool is_unsized, const
 // Checks an expression whose value is not used
 static HirExpr *check_discarded_expr(TypeChecker *tc, const AstExpr *expr) {
     HirExpr *e = check_expr(tc, expr);
-    if (e->kind == HIR_EXPR_ASSIGN) e->assign.yields_old = false;   // `i++;` needs no copy of `i`
+    if (e->kind == HIR_EXPR_ASSIGN) e->assign.is_unused = true;   // `i++;` needs no copy of `i`
     return e;
 }
 

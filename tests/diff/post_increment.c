@@ -14,6 +14,9 @@ static int length(const char *s) {
 }
 static void copy(char *to, const char *from) { while ((*to++ = *from++) != 0) { } }
 
+int shared;
+int reset_shared(void) { shared = 100; return 1; }
+
 int main(void) {
     int i = 5, n = 3, rounds = 0;
     int a = i++, b = i--;
@@ -55,5 +58,9 @@ int main(void) {
     printf("%d\n", (i++ > 6 ? i : -i));
     for (int x = 0, y = 3; x++ < y--; ) printf("%d%d ", x, y);
     printf("\n");
+    // An assignment's value stays what it was, whatever changes the variable next
+    shared = 5; printf("%d\n", (shared += 2) * reset_shared());
+    shared = 5; printf("%d\n", (shared = 3) + reset_shared());
+    shared = 5; printf("%d\n", shared++ + reset_shared());
     return a;
 }

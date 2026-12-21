@@ -206,6 +206,25 @@ static int call_owning_arg_count(MirRvalue rhs) {
     return rhs.call.has_varargs ? rhs.call.fixed_arg_count : rhs.call.arg_count;
 }
 
+// The value of assignment `expr`, which is in `target` now. A number is copied out, since
+// something else may change `target` before the value is used: `(i += 1) * f()`. So is the
+// pointer of `p++`, but it is only borrowed: `p` stays in charge.
+static MirOperand copy_assigned_value(MirBuilder *b, const HirExpr *expr, MirPlace target) {
+    MirOperand value = { .kind = MIR_OP_COPY, .type = expr->type, .place = target };
+    bool is_number = hir_is_integer(expr->type) || expr->type->kind == HIR_TY_FLOAT ||
+                     expr->type->kind == HIR_TY_DOUBLE;
+    if (expr->assign.is_unused || !(is_number || expr->assign.is_step)) return value;
+    MirLocalId copy = mir_new_temp(b, expr->type, expr->span);
+    b->body->locals[copy].is_borrow = !is_number;
+    mir_push_stmt(b, (MirStmt){
+        .kind = MIR_STMT_ASSIGN,
+        .span = expr->span,
+        .assign = { .lhs = { .local = copy }, .rhs = { .kind = MIR_RV_USE, .use = value } }
+    });
+    value.place = (MirPlace){ .local = copy };
+    return value;
+}
+
 static MirOperand lower_expr_to_operand(MirBuilder *b, const HirExpr *expr) {
     switch (expr->kind) {
         case HIR_EXPR_INT_LIT:
@@ -479,17 +498,7 @@ static MirOperand lower_expr_to_operand(MirBuilder *b, const HirExpr *expr) {
 
                 MirOperand cur_val = { .kind = MIR_OP_COPY, .type = expr->type, .place = target };
                 MirOperand result = cur_val;
-                if (expr->assign.yields_old) {
-                    // `x++`: keep the old value. A pointer is only borrowed: `x` stays in charge.
-                    MirLocalId old = mir_new_temp(b, expr->type, expr->span);
-                    b->body->locals[old].is_borrow = expr->type->kind == HIR_TY_POINTER;
-                    result.place = (MirPlace){ .local = old };
-                    mir_push_stmt(b, (MirStmt){
-                        .kind = MIR_STMT_ASSIGN,
-                        .span = expr->span,
-                        .assign = { .lhs = result.place, .rhs = { .kind = MIR_RV_USE, .use = cur_val } }
-                    });
-                }
+                if (expr->assign.yields_old) result = copy_assigned_value(b, expr, target);
                 HirType *op_ty = rhs_op.type;
                 // The type checker gave the value the type to compute in; when the target's
                 // type differs (in kind or signedness), convert there and back
@@ -534,7 +543,7 @@ static MirOperand lower_expr_to_operand(MirBuilder *b, const HirExpr *expr) {
                             }
                         }
                     });
-                    return result;
+                    return expr->assign.yields_old ? result : copy_assigned_value(b, expr, target);
                 }
                 mir_push_stmt(b, (MirStmt){
                     .kind = MIR_STMT_ASSIGN,
@@ -547,7 +556,7 @@ static MirOperand lower_expr_to_operand(MirBuilder *b, const HirExpr *expr) {
                         }
                     }
                 });
-                return result;
+                return expr->assign.yields_old ? result : copy_assigned_value(b, expr, target);
             } else {
                 mir_push_stmt(b, (MirStmt){
                     .kind = MIR_STMT_ASSIGN,
@@ -555,7 +564,7 @@ static MirOperand lower_expr_to_operand(MirBuilder *b, const HirExpr *expr) {
                     .assign = { .lhs = target, .rhs = { .kind = MIR_RV_USE, .use = rhs_op } }
                 });
             }
-            return (MirOperand){ .kind = MIR_OP_COPY, .type = expr->type, .place = target };
+            return copy_assigned_value(b, expr, target);
         }
         case HIR_EXPR_CALL: {
             MirLocalId callee = 0;
@@ -928,14 +937,20 @@ static void lower_stmt(MirBuilder *b, const HirStmt *stmt) {
                 val = lower_expr_to_operand(b, stmt->return_stmt.value);
                 has_val = true;
                 // Read `*p` / `s.f` now, while every local they may point into is still live
-                if (val.kind == MIR_OP_COPY && (val.place.deref || val.place.field)) {
-                    MirPlace tmp = { .local = mir_new_temp(b, val.type, stmt->span) };
+                if (val.kind == MIR_OP_COPY &&
+                    (val.place.deref || val.place.field || val.type->kind == HIR_TY_ARRAY)) {
+                    // An array becomes a pointer to it, which dangles if the array is a local
+                    bool is_array = val.type->kind == HIR_TY_ARRAY;
+                    HirType *ty = is_array ? b->body->return_type : val.type;
+                    MirRvalue rhs = { .kind = MIR_RV_USE, .use = val };
+                    if (is_array && !val.place.deref) rhs = (MirRvalue){ .kind = MIR_RV_REF, .ref_place = val.place };
+                    MirPlace tmp = { .local = mir_new_temp(b, ty, stmt->span) };
                     mir_push_stmt(b, (MirStmt){
                         .kind = MIR_STMT_ASSIGN,
                         .span = stmt->span,
-                        .assign = { .lhs = tmp, .rhs = { .kind = MIR_RV_USE, .use = val } }
+                        .assign = { .lhs = tmp, .rhs = rhs }
                     });
-                    val = (MirOperand){ .kind = MIR_OP_COPY, .type = val.type, .place = tmp };
+                    val = (MirOperand){ .kind = MIR_OP_COPY, .type = ty, .place = tmp };
                 }
             }
             // Emit StorageDead for all active locals before returning!
