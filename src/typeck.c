@@ -91,6 +91,7 @@ typedef struct {
 } ConstVal;
 
 static bool eval_const(const HirExpr *e, ConstVal *out, const char **why);
+static bool eval_address(const HirExpr *e, InternedStr *symbol, long long *addend);
 static HirExpr *check_expr(TypeChecker *tc, const AstExpr *expr);
 static bool eval_int_constant(TypeChecker *tc, const AstExpr *e, const char *what, long long *out);
 static void define_tag(TypeChecker *tc, const AstDecl *d);
@@ -184,6 +185,11 @@ static bool is_float_type(const HirType *t) {
 // A pointer, or an array, which becomes one
 static bool is_address_type(const HirType *t) {
     return t->kind == HIR_TY_POINTER || t->kind == HIR_TY_ARRAY;
+}
+
+// What a value of address type `t` points to
+static const HirType *pointed_type(const HirType *t) {
+    return t->kind == HIR_TY_ARRAY ? t->array.elem : t->pointee;
 }
 
 static bool is_numeric_type(const HirType *t) {
@@ -1212,6 +1218,36 @@ static HirExpr *check_expr_kind(TypeChecker *tc, const AstExpr *expr) {
                 }
                 out->kind = HIR_EXPR_BINARY;
                 out->type = tc->ty_int;
+                out->binary.op = op;
+                out->binary.lhs = lhs;
+                out->binary.rhs = rhs;
+                return out;
+            }
+
+            // `p - q`, and `p < q`: two pointers into the same array
+            bool is_order = op == TOKEN_LT || op == TOKEN_LT_EQUAL || op == TOKEN_GT || op == TOKEN_GT_EQUAL;
+            if ((op == TOKEN_MINUS || is_order) && is_address_type(lhs->type) && is_address_type(rhs->type)) {
+                const HirType *a = pointed_type(lhs->type), *b = pointed_type(rhs->type);
+                bool either_void = a->kind == HIR_TY_VOID || b->kind == HIR_TY_VOID;
+                if (!types_equal(a, b) && !(is_order && either_void)) {
+                    char lbuf[128], rbuf[128], msg[320];
+                    format_type_name(lhs->type, lbuf, sizeof(lbuf));
+                    format_type_name(rhs->type, rbuf, sizeof(rbuf));
+                    snprintf(msg, sizeof(msg), "cannot %s `%s` and `%s`", is_order ? "order" : "subtract", lbuf, rbuf);
+                    diag_emit(tc->diag, DIAG_ERROR, expr->span, msg, "the pointers have different types");
+                    return out;
+                }
+                if (!is_order && is_incomplete(a)) {
+                    report_incomplete(tc, a, expr->span, "pointer arithmetic needs the size");
+                    return out;
+                }
+                if (!is_order && a->size == 0 && a->kind != HIR_TY_VOID) {
+                    diag_emit(tc->diag, DIAG_ERROR, expr->span, "cannot subtract pointers to a type of size zero",
+                              "every element has the same address");
+                    return out;
+                }
+                out->kind = HIR_EXPR_BINARY;
+                out->type = is_order ? tc->ty_int : tc->ty_long;   // `ptrdiff_t`
                 out->binary.op = op;
                 out->binary.lhs = lhs;
                 out->binary.rhs = rhs;
@@ -2607,6 +2643,18 @@ static bool eval_const(const HirExpr *e, ConstVal *out, const char **why) {
             return eval_const(taken ? e->conditional.then_expr : e->conditional.else_expr, out, why);
         }
         case HIR_EXPR_BINARY: {
+            if (e->binary.op == TOKEN_MINUS && is_address_type(e->binary.lhs->type) &&
+                is_address_type(e->binary.rhs->type)) {   // `&table[5] - table`
+                InternedStr x, y;
+                long long at_x, at_y;
+                if (!eval_address(e->binary.lhs, &x, &at_x) || !eval_address(e->binary.rhs, &y, &at_y) || x != y) {
+                    *why = "the distance between these addresses is not known at compile time";
+                    return false;
+                }
+                size_t size = pointed_type(e->binary.lhs->type)->size;
+                *out = (ConstVal){ .i = (at_x - at_y) / (long long)(size ? size : 1) };
+                return true;
+            }
             ConstVal a, b;
             if (!eval_const(e->binary.lhs, &a, why) || !eval_const(e->binary.rhs, &b, why)) return false;
             TokenType op = e->binary.op;
@@ -2903,8 +2951,6 @@ static Symbol *find_in_scope(Scope *s, InternedStr name) {
     return NULL;
 }
 
-static bool eval_address(const HirExpr *e, InternedStr *symbol, long long *addend);
-
 // The address of place `e`, if it is known before the program starts: part of a global
 static bool eval_place(const HirExpr *e, InternedStr *symbol, long long *addend) {
     switch (e->kind) {
@@ -2944,7 +2990,7 @@ static bool eval_address(const HirExpr *e, InternedStr *symbol, long long *adden
                 !eval_address(base, symbol, addend) || !eval_const(e->binary.rhs, &n, &why)) {
                 return false;
             }
-            size_t size = base->type->kind == HIR_TY_ARRAY ? base->type->array.elem->size : base->type->pointee->size;
+            size_t size = pointed_type(base->type)->size;
             long long bytes = (long long)((unsigned long long)n.i * size);
             *addend += e->binary.op == TOKEN_PLUS ? bytes : -bytes;
             return true;
@@ -3051,6 +3097,12 @@ static void report_conflicting_types(TypeChecker *tc, InternedStr name, const Hi
     diag_emit(tc->diag, DIAG_ERROR, span, msg, "redeclared with a different type");
 }
 
+// The same array type, but for a length only one of them gives: `int[]` and `int[4]`
+static bool types_equal_unsized(const HirType *a, const HirType *b) {
+    return a->kind == HIR_TY_ARRAY && b->kind == HIR_TY_ARRAY &&
+           (a->array.length == 0) != (b->array.length == 0) && types_equal(a->array.elem, b->array.elem);
+}
+
 // Type-checks a global variable, folds its initializer, and makes it visible to the
 // declarations after it. `extern int x;` declares one defined elsewhere (or later in
 // this file); a definition can follow it. Two definitions are an error, even
@@ -3058,7 +3110,8 @@ static void report_conflicting_types(TypeChecker *tc, InternedStr name, const Hi
 static void check_global(TypeChecker *tc, const AstDecl *d) {
     // `extern int x = 1;` is a definition
     bool is_extern = d->storage == STORAGE_EXTERN && !d->var.init;
-    bool is_unsized = d->var.init && d->var.type->kind == TYPE_ARRAY && !d->var.type->array.length;
+    // `int x[] = ...` takes its length from the list; `extern int x[];` leaves it unknown
+    bool is_unsized = (d->var.init || is_extern) && d->var.type->kind == TYPE_ARRAY && !d->var.type->array.length;
     HirType *ty = is_unsized ? resolve_unsized_array(tc, d->var.type, d->span)
                              : resolve_ast_type(tc, d->var.type, d->span);
     ty = variable_type(tc, ty, d->var.attrs);
@@ -3094,6 +3147,11 @@ static void check_global(TypeChecker *tc, const AstDecl *d) {
             return;
         }
         if (d->var.init && ty->kind != HIR_TY_ERROR) fold_global_init(tc, d->var.init, is_unsized, &def);
+        if (g && types_equal_unsized(prev->type, ty)) {
+            // One of them gives the length: from here on both have it
+            if (ty->array.length == 0) ty = prev->type;
+            else prev->type = g->type = with_alignment(tc, ty, g->type->align);
+        }
         if (!types_equal(prev->type, ty)) {
             report_conflicting_types(tc, d->name, prev->type, ty, d->span);
             return;

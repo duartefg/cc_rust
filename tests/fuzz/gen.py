@@ -275,6 +275,14 @@ class Gen:
             self.emit(f"    const int *cp = &{v};")
             self.emit(f"    {w} = (*cp + {v}) % 30011;")  # Reading during a shared borrow is fine
             self.emit("}")
+        elif k < 0.785:
+            v = r.choice(ints)
+            self.emit("{")
+            self.emit(f"    int *lo = &arr[{self.int_leaf(ints)} & 7], *hi = arr + ({self.int_leaf(ints)} & 7);")
+            self.emit(f"    {v} = (int)(hi - lo) * 3 + (lo {r.choice(CMP_OPS)} hi);")
+            self.emit(f"    if (lo {r.choice(['<', '<='])} hi) {{ hi -= (hi - lo) / 2; *hi = {v}; }}")
+            self.emit(f"    {v} += (int)((char *)hi - (char *)arr);")
+            self.emit("}")
         elif k < 0.80:
             self.emit(f"c = {self.int_expr(ints, dbls, 2)};")
             self.emit(f"{r.choice(ints)} += c;")

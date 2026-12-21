@@ -1219,7 +1219,10 @@ typedef struct {
     MirLocalId target_local; // If prov == PROV_LOCAL_STACK, which local it borrows
     Nullness null;
     uint32_t null_src;       // Named slot the possibly-null value came from (for temps)
-    uint32_t pad_;           // Keep the struct free of implicit padding: it is compared with memcmp
+    // If prov == PROV_LOCAL_STACK: it points into an array, so pointers computed from it do
+    // too. Other pointers to locals are followed by the borrow checker, as loans. (32 bits, to
+    // keep the struct free of implicit padding: it is compared with memcmp.)
+    uint32_t in_array;
     Span move_span;          // Exact source location where ownership was moved
     Span null_span;          // Where the value may have become null
     const char *null_fn;     // Allocation function that produced it, or NULL
@@ -1263,6 +1266,9 @@ static SlotInfo join_slot(SlotInfo a, SlotInfo b) {
         out.prov = (a.prov == PROV_LOCAL_STACK || b.prov == PROV_LOCAL_STACK)
                        ? PROV_LOCAL_STACK
                        : PROV_UNKNOWN;
+        const SlotInfo *local = (b.prov == PROV_LOCAL_STACK) ? &b : &a;
+        out.target_local = local->target_local;
+        out.in_array = local->in_array;
     }
     if (a.null != b.null) {
         // Keep the origin of whichever side may be null
@@ -1559,6 +1565,37 @@ static void null_transfer(const CheckCtx *cx, const SlotInfo *slots, SlotInfo *f
     }
 }
 
+// Whether `rhs` is a pointer into an array inside a local, such as `buf`, `buf + 1`,
+// `(char *)p`, `&s.buf[2]` or `&p[1]` with `p` one itself. Sets the local's id.
+static bool points_into_local_array(const CheckCtx *cx, const SlotInfo *slots, const MirRvalue *rhs,
+                                    MirLocalId *target) {
+    MirPlace place;
+    bool is_address = true;    // The pointer is the address of `place`, not its value
+    if (rhs->kind == MIR_RV_REF) {
+        place = rhs->ref_place;
+        const HirType *ty = mir_place_type(cx->body, place);
+        if (!place.deref && (!ty || ty->kind != HIR_TY_ARRAY)) return false;
+    } else {
+        MirOperand op;
+        if (rhs->kind == MIR_RV_USE)         op = rhs->use;
+        else if (rhs->kind == MIR_RV_CAST)   op = rhs->cast_from;
+        else if (rhs->kind == MIR_RV_BINARY) op = rhs->binary.lhs;
+        else return false;
+        if (op.kind != MIR_OP_COPY || !op.type) return false;
+        place = op.place;
+        is_address = op.type->kind == HIR_TY_ARRAY;
+        if (!is_address && op.type->kind != HIR_TY_POINTER) return false;
+    }
+    if (is_address && !place.deref) {
+        *target = place.local;
+        return true;
+    }
+    uint32_t s = is_address ? place.local : slot_of_place(cx->t, place);
+    if (s == NO_SLOT || (!is_address && place.deref)) return false;   // Loaded from memory
+    *target = slots[s].target_local;
+    return slots[s].prov == PROV_LOCAL_STACK && slots[s].in_array;
+}
+
 static void transfer_stmt(const CheckCtx *cx, SlotInfo *slots, const MirStmt *stmt) {
     const MirBody *body = cx->body;
     const SlotTable *t = cx->t;
@@ -1634,11 +1671,17 @@ static void transfer_stmt(const CheckCtx *cx, SlotInfo *slots, const MirStmt *st
     if (cx->emit_errors && lhs.deref && body->locals[lhs.local].is_param &&
         rhs.kind == MIR_RV_USE && rhs.use.kind == MIR_OP_COPY) {
         uint32_t s = slot_of_place(t, rhs.use.place);
-        if (s != NO_SLOT && slots[s].prov == PROV_LOCAL_STACK) {
+        MirLocalId target = 0;
+        bool is_local = points_into_local_array(cx, slots, &rhs, &target);
+        if (!is_local && s != NO_SLOT && slots[s].prov == PROV_LOCAL_STACK) {
+            is_local = true;
+            target = slots[s].target_local;
+        }
+        if (is_local) {
             char msg[256];
             snprintf(msg, sizeof(msg),
                      "dangling pointer: cannot store address of stack variable `%s` into outliving pointer `%s`",
-                     body->locals[slots[s].target_local].name, body->locals[lhs.local].name);
+                     body->locals[target].name, body->locals[lhs.local].name);
             diag_emit(cx->diag, DIAG_ERROR, span, msg,
                       "borrowed local does not live long enough");
         }
@@ -1708,11 +1751,8 @@ static void transfer_stmt(const CheckCtx *cx, SlotInfo *slots, const MirStmt *st
 
     SlotInfo fresh = { .state = STATE_INIT };
     if (rhs.kind == MIR_RV_REF && !rhs.ref_place.deref) {
-        MirLocalId borrowed = rhs.ref_place.local;
-        if (!body->locals[borrowed].is_param) {
-            fresh.prov = PROV_LOCAL_STACK;
-            fresh.target_local = borrowed;
-        }
+        fresh.prov = PROV_LOCAL_STACK;
+        fresh.target_local = rhs.ref_place.local;
     } else if (rhs.kind == MIR_RV_USE && rhs.use.kind == MIR_OP_COPY) {
         uint32_t src = slot_of_place(t, rhs.use.place);
         if (src != NO_SLOT) {
@@ -1729,6 +1769,12 @@ static void transfer_stmt(const CheckCtx *cx, SlotInfo *slots, const MirStmt *st
                (strcmp(rhs.call.func_name, "malloc") == 0 ||
                 strcmp(rhs.call.func_name, "calloc") == 0)) {
         fresh.prov = PROV_HEAP;
+    }
+    MirLocalId target;
+    if (type_is_pointer(lhs_ty) && points_into_local_array(cx, slots, &rhs, &target)) {
+        fresh.prov = PROV_LOCAL_STACK;
+        fresh.target_local = target;
+        fresh.in_array = true;
     }
     null_transfer(cx, slots, &fresh, dst, &rhs, span);
     slots[dst] = fresh;

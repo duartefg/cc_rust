@@ -19,9 +19,14 @@ static bool is_int(const HirType *t) {
     return hir_is_integer(t);
 }
 
+// A pointer, or an array, whose value is its address
+static bool is_address(const HirType *t) {
+    return t && (t->kind == HIR_TY_POINTER || t->kind == HIR_TY_ARRAY);
+}
+
 // Compared and divided as unsigned: unsigned integers, and addresses
 static bool is_unsigned_like(const HirType *t) {
-    return t && ((is_int(t) && t->is_unsigned) || t->kind == HIR_TY_POINTER || t->kind == HIR_TY_ARRAY);
+    return t && ((is_int(t) && t->is_unsigned) || is_address(t));
 }
 
 static bool is_ulong(const HirType *t) {
@@ -772,6 +777,19 @@ static void emit_stmt(CodegenCtx *cg, MirStmt stmt) {
             emit_load_operand(cg, rhs.binary.rhs);
             fprintf(cg->out, "    movq %%rax, %%rsi\n"); // rhs in %rsi
             fprintf(cg->out, "    popq %%rax\n");        // lhs in %rax
+
+            if (rhs.binary.op == TOKEN_MINUS && is_address(lt) && is_address(rt)) {
+                // `p - q` counts elements
+                size_t size = lt->kind == HIR_TY_ARRAY ? lt->array.elem->size : lt->pointee->size;
+                fprintf(cg->out, "    subq %%rsi, %%rax\n");
+                if (size > 1) {
+                    fprintf(cg->out, "    movq $%zu, %%rsi\n", size);
+                    fprintf(cg->out, "    cqto\n");
+                    fprintf(cg->out, "    idivq %%rsi\n");
+                }
+                emit_store_place(cg, lhs, lhs_ty);
+                break;
+            }
 
             // Scale integer offset by element size for pointer/array arithmetic (`ptr + int` or `arr + int`)
             if (rhs.binary.lhs.type &&
