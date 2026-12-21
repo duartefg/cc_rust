@@ -5,13 +5,36 @@
 
 // System V AMD64 integer/pointer argument registers
 static const char *ARG_REGS_64[6] = { "%rdi", "%rsi", "%rdx", "%rcx", "%r8", "%r9" };
-static const char *ARG_REGS_32[6] = { "%edi", "%esi", "%edx", "%ecx", "%r8d", "%r9d" };
 #define MAX_SSE_ARG_REGS 8  // %xmm0-%xmm7
 
-// Value convention in %rax: char/int sign-extended to 64 bits, pointers as-is,
-// double as its raw 64-bit pattern, float as its raw 32-bit pattern in %eax.
+// Value convention in %rax: an integer is extended to 64 bits by its signedness (so
+// `unsigned int` 0xFFFFFFFF is 4294967295, `int` -1 is -1), pointers are as-is, double
+// is its raw 64-bit pattern, float its raw 32-bit pattern in %eax.
 static bool is_fp(const HirType *t) {
     return t && (t->kind == HIR_TY_FLOAT || t->kind == HIR_TY_DOUBLE);
+}
+
+static bool is_int(const HirType *t) {
+    return hir_is_integer(t);
+}
+
+// Compared and divided as unsigned: unsigned integers, and addresses
+static bool is_unsigned_like(const HirType *t) {
+    return t && ((is_int(t) && t->is_unsigned) || t->kind == HIR_TY_POINTER || t->kind == HIR_TY_ARRAY);
+}
+
+static bool is_ulong(const HirType *t) {
+    return t && t->kind == HIR_TY_LONG && t->is_unsigned;
+}
+
+// Re-extends the low bytes of %rax to 64 bits as integer type `t` requires
+static void emit_extend(FILE *out, const HirType *t) {
+    switch (t->size) {
+        case 1: fprintf(out, t->is_unsigned ? "    movzbq %%al, %%rax\n" : "    movsbq %%al, %%rax\n"); break;
+        case 2: fprintf(out, t->is_unsigned ? "    movzwq %%ax, %%rax\n" : "    movswq %%ax, %%rax\n"); break;
+        case 4: fprintf(out, t->is_unsigned ? "    movl %%eax, %%eax\n" : "    movslq %%eax, %%rax\n"); break;
+        default: break;
+    }
 }
 
 // Moves the floating value in %rax into `xmm` (e.g. "%xmm0")
@@ -26,31 +49,100 @@ static void emit_xmm_to_rax(FILE *out, const HirType *t, const char *xmm) {
     else                         fprintf(out, "    movq %s, %%rax\n", xmm);
 }
 
-// Converts the value in %rax from type `from` to type `to` (numeric types only)
+// Converts the value in %rax from type `from` to type `to` (numeric types only).
+// Clobbers %rdx, %xmm0 and %xmm1. Uses the local labels 1: and 2:.
 static void emit_convert(FILE *out, const HirType *from, const HirType *to) {
-    if (!from || !to || from->kind == to->kind) return;
+    if (!from || !to) return;
     bool from_fp = is_fp(from), to_fp = is_fp(to);
+    if (!(from_fp || is_int(from)) || !(to_fp || is_int(to))) return;
+    if (from->kind == to->kind && from->is_unsigned == to->is_unsigned) return;
+
     if (!from_fp && to_fp) {
-        // Integers are already sign-extended to 64 bits
-        if (to->kind == HIR_TY_DOUBLE) fprintf(out, "    cvtsi2sdq %%rax, %%xmm0\n");
-        else                           fprintf(out, "    cvtsi2ssq %%rax, %%xmm0\n");
+        const char *sfx = to->kind == HIR_TY_DOUBLE ? "sd" : "ss";
+        if (is_ulong(from)) {
+            // cvtsi2s* reads a signed value: halve values with the top bit set
+            // (keeping the low bit, so rounding is right), convert, and double
+            fprintf(out, "    testq %%rax, %%rax\n");
+            fprintf(out, "    js 1f\n");
+            fprintf(out, "    cvtsi2%sq %%rax, %%xmm0\n", sfx);
+            fprintf(out, "    jmp 2f\n");
+            fprintf(out, "1:\n");
+            fprintf(out, "    movq %%rax, %%rdx\n");
+            fprintf(out, "    shrq %%rdx\n");
+            fprintf(out, "    andl $1, %%eax\n");
+            fprintf(out, "    orq %%rax, %%rdx\n");
+            fprintf(out, "    cvtsi2%sq %%rdx, %%xmm0\n", sfx);
+            fprintf(out, "    add%s %%xmm0, %%xmm0\n", sfx);
+            fprintf(out, "2:\n");
+        } else {
+            // Every other integer is exact as a signed 64-bit value
+            fprintf(out, "    cvtsi2%sq %%rax, %%xmm0\n", sfx);
+        }
         emit_xmm_to_rax(out, to, "%xmm0");
     } else if (from_fp && !to_fp) {
+        bool from_double = from->kind == HIR_TY_DOUBLE;
+        const char *sfx = from_double ? "sd" : "ss";
         emit_rax_to_xmm(out, from, "%xmm0");
-        // C truncates toward zero
-        if (from->kind == HIR_TY_DOUBLE) fprintf(out, "    cvttsd2siq %%xmm0, %%rax\n");
-        else                             fprintf(out, "    cvttss2siq %%xmm0, %%rax\n");
-        if (to->kind == HIR_TY_CHAR)     fprintf(out, "    movsbq %%al, %%rax\n");
-        else if (to->kind == HIR_TY_INT) fprintf(out, "    movslq %%eax, %%rax\n");
+        if (is_ulong(to)) {
+            // Values from 2^63 up do not fit cvtt*2si's signed result: subtract 2^63
+            // first, then set the top bit
+            if (from_double) {
+                fprintf(out, "    movabsq $0x43e0000000000000, %%rdx\n");
+                fprintf(out, "    movq %%rdx, %%xmm1\n");
+            } else {
+                fprintf(out, "    movl $0x5f000000, %%edx\n");
+                fprintf(out, "    movd %%edx, %%xmm1\n");
+            }
+            fprintf(out, "    %s %%xmm1, %%xmm0\n", from_double ? "ucomisd" : "ucomiss");
+            fprintf(out, "    jae 1f\n");
+            fprintf(out, "    cvtt%s2siq %%xmm0, %%rax\n", sfx);
+            fprintf(out, "    jmp 2f\n");
+            fprintf(out, "1:\n");
+            fprintf(out, "    sub%s %%xmm1, %%xmm0\n", sfx);
+            fprintf(out, "    cvtt%s2siq %%xmm0, %%rax\n", sfx);
+            fprintf(out, "    btcq $63, %%rax\n");
+            fprintf(out, "2:\n");
+        } else {
+            // C truncates toward zero; every narrower type's values fit in 64 signed bits
+            fprintf(out, "    cvtt%s2siq %%xmm0, %%rax\n", sfx);
+            emit_extend(out, to);
+        }
     } else if (from_fp && to_fp) {
         emit_rax_to_xmm(out, from, "%xmm0");
         if (to->kind == HIR_TY_DOUBLE) fprintf(out, "    cvtss2sd %%xmm0, %%xmm0\n");
         else                           fprintf(out, "    cvtsd2ss %%xmm0, %%xmm0\n");
         emit_xmm_to_rax(out, to, "%xmm0");
-    } else if (to->kind == HIR_TY_CHAR) {
-        fprintf(out, "    movsbq %%al, %%rax\n");
-    } else if (to->kind == HIR_TY_INT) {
-        fprintf(out, "    movslq %%eax, %%rax\n");
+    } else {
+        // Integer to integer: keep the low bytes, extended by the target's signedness
+        emit_extend(out, to);
+    }
+}
+
+// Loads a value of type `ty` from the address in %rcx into %rax
+static void emit_load_from_rcx(FILE *out, const HirType *ty) {
+    if (ty && is_int(ty)) {
+        switch (ty->size) {
+            case 1: fprintf(out, ty->is_unsigned ? "    movzbq (%%rcx), %%rax\n" : "    movsbq (%%rcx), %%rax\n"); return;
+            case 2: fprintf(out, ty->is_unsigned ? "    movzwq (%%rcx), %%rax\n" : "    movswq (%%rcx), %%rax\n"); return;
+            case 4: fprintf(out, ty->is_unsigned ? "    movl (%%rcx), %%eax\n" : "    movslq (%%rcx), %%rax\n"); return;
+            default: break;
+        }
+    } else if (ty && ty->kind == HIR_TY_FLOAT) {
+        fprintf(out, "    movl (%%rcx), %%eax\n");
+        return;
+    }
+    fprintf(out, "    movq (%%rcx), %%rax\n");
+}
+
+// Stores the low bytes of %rax that make up a scalar of type `ty` to `dst` (an operand
+// such as "(%rcx)" or "-8(%rbp)")
+static void emit_store_rax(FILE *out, const HirType *ty, const char *dst) {
+    size_t size = ty && (is_int(ty) || is_fp(ty)) ? ty->size : 8;
+    switch (size) {
+        case 1:  fprintf(out, "    movb %%al, %s\n", dst); break;
+        case 2:  fprintf(out, "    movw %%ax, %s\n", dst); break;
+        case 4:  fprintf(out, "    movl %%eax, %s\n", dst); break;
+        default: fprintf(out, "    movq %%rax, %s\n", dst); break;
     }
 }
 
@@ -92,35 +184,24 @@ static void emit_place_addr(CodegenCtx *cg, MirPlace place) {
     }
 }
 
-// Loads the value of `place` (sign-extending 32-bit int/char to 64-bit %rax)
+// Loads the value of `place` into %rax, extended to 64 bits by the convention above
 static void emit_load_place(CodegenCtx *cg, MirPlace place, const HirType *ty) {
     emit_place_addr(cg, place);
     if (ty && ty->kind == HIR_TY_ARRAY) {
         // Array-to-pointer decay: value of an array expression is its base address
         fprintf(cg->out, "    movq %%rcx, %%rax\n");
-    } else if (ty && ty->kind == HIR_TY_CHAR) {
-        fprintf(cg->out, "    movsbq (%%rcx), %%rax\n");
-    } else if (ty && ty->kind == HIR_TY_INT) {
-        fprintf(cg->out, "    movslq (%%rcx), %%rax\n");
-    } else if (ty && ty->kind == HIR_TY_FLOAT) {
-        fprintf(cg->out, "    movl (%%rcx), %%eax\n");
     } else {
-        fprintf(cg->out, "    movq (%%rcx), %%rax\n");
+        emit_load_from_rcx(cg->out, ty);
     }
 }
 
 // Stores `%rax` into `place` using the destination's byte width
 static void emit_store_place(CodegenCtx *cg, MirPlace place, const HirType *ty) {
-    // Save value in %rdx while computing destination address in %rcx
+    // Keep the value in %rdx while computing the destination address in %rcx
     fprintf(cg->out, "    movq %%rax, %%rdx\n");
     emit_place_addr(cg, place);
-    if (ty && ty->kind == HIR_TY_CHAR) {
-        fprintf(cg->out, "    movb %%dl, (%%rcx)\n");
-    } else if (ty && (ty->kind == HIR_TY_INT || ty->kind == HIR_TY_FLOAT)) {
-        fprintf(cg->out, "    movl %%edx, (%%rcx)\n");
-    } else {
-        fprintf(cg->out, "    movq %%rdx, (%%rcx)\n");
-    }
+    fprintf(cg->out, "    movq %%rdx, %%rax\n");
+    emit_store_rax(cg->out, ty, "(%rcx)");
 }
 
 static void emit_string_bytes(FILE *out, const char *str) {
@@ -139,7 +220,12 @@ static void emit_string_bytes(FILE *out, const char *str) {
 static void emit_load_operand(CodegenCtx *cg, MirOperand op) {
     switch (op.kind) {
         case MIR_OP_CONST_INT:
-            fprintf(cg->out, "    movq $%lld, %%rax\n", op.int_val);
+            // `movq $imm` takes only a sign-extended 32-bit immediate
+            if (op.int_val >= INT32_MIN && op.int_val <= INT32_MAX) {
+                fprintf(cg->out, "    movq $%lld, %%rax\n", op.int_val);
+            } else {
+                fprintf(cg->out, "    movabsq $%lld, %%rax\n", op.int_val);
+            }
             break;
         case MIR_OP_CONST_FLOAT: {
             // Materialize the IEEE-754 bit pattern of the literal in its own width
@@ -286,11 +372,7 @@ static void emit_stmt(CodegenCtx *cg, MirStmt stmt) {
             fprintf(cg->out, "    leaq 8(%%rcx), %%rdx\n");
             fprintf(cg->out, "    movq %%rdx, 8(%%rsi)\n");
             fprintf(cg->out, ".L_%s_va_load%d:\n", name, lbl);
-            if (lhs_ty && lhs_ty->kind == HIR_TY_INT) {
-                fprintf(cg->out, "    movslq (%%rcx), %%rax\n");
-            } else {
-                fprintf(cg->out, "    movq (%%rcx), %%rax\n");
-            }
+            emit_load_from_rcx(cg->out, lhs_ty);
             emit_store_place(cg, lhs, lhs_ty);
             break;
         }
@@ -410,7 +492,12 @@ static void emit_stmt(CodegenCtx *cg, MirStmt stmt) {
                 break;
             }
 
-            // Evaluate lhs -> push to stack -> evaluate rhs -> pop lhs into %rdi
+            // Typeck gives both operands their common type (a shift: the left operand's
+            // type), extended to 64 bits, so 64-bit operations give the right low bits.
+            // Signedness picks division, right shift and comparison instructions.
+            bool uns = is_unsigned_like(lt);
+
+            // Evaluate lhs -> push to stack -> evaluate rhs -> pop lhs into %rax
             emit_load_operand(cg, rhs.binary.lhs);
             fprintf(cg->out, "    pushq %%rax\n");
             emit_load_operand(cg, rhs.binary.rhs);
@@ -441,13 +528,15 @@ static void emit_stmt(CodegenCtx *cg, MirStmt stmt) {
                     fprintf(cg->out, "    imulq %%rsi, %%rax\n");
                     break;
                 case TOKEN_SLASH:
-                    fprintf(cg->out, "    cqto\n");
-                    fprintf(cg->out, "    idivq %%rsi\n");
-                    break;
                 case TOKEN_PERCENT:
-                    fprintf(cg->out, "    cqto\n");
-                    fprintf(cg->out, "    idivq %%rsi\n");
-                    fprintf(cg->out, "    movq %%rdx, %%rax\n");
+                    if (uns) {
+                        fprintf(cg->out, "    xorl %%edx, %%edx\n");
+                        fprintf(cg->out, "    divq %%rsi\n");
+                    } else {
+                        fprintf(cg->out, "    cqto\n");
+                        fprintf(cg->out, "    idivq %%rsi\n");
+                    }
+                    if (rhs.binary.op == TOKEN_PERCENT) fprintf(cg->out, "    movq %%rdx, %%rax\n");
                     break;
                 case TOKEN_AMPERSAND:
                     fprintf(cg->out, "    andq %%rsi, %%rax\n");
@@ -463,9 +552,10 @@ static void emit_stmt(CodegenCtx *cg, MirStmt stmt) {
                     fprintf(cg->out, "    salq %%cl, %%rax\n");
                     break;
                 case TOKEN_RSHIFT:
-                    // Operands are sign-extended to 64 bits, so `sar` is C's signed `>>`
+                    // The operand is extended to 64 bits by its signedness, so a 64-bit
+                    // `sar` (signed) or `shr` (unsigned) gives C's `>>` for every width
                     fprintf(cg->out, "    movq %%rsi, %%rcx\n");
-                    fprintf(cg->out, "    sarq %%cl, %%rax\n");
+                    fprintf(cg->out, "    %s %%cl, %%rax\n", uns ? "shrq" : "sarq");
                     break;
                 case TOKEN_EQUAL_EQUAL:
                     fprintf(cg->out, "    cmpq %%rsi, %%rax\n");
@@ -479,22 +569,22 @@ static void emit_stmt(CodegenCtx *cg, MirStmt stmt) {
                     break;
                 case TOKEN_LT:
                     fprintf(cg->out, "    cmpq %%rsi, %%rax\n");
-                    fprintf(cg->out, "    setl %%al\n");
+                    fprintf(cg->out, "    %s %%al\n", uns ? "setb" : "setl");
                     fprintf(cg->out, "    movzbq %%al, %%rax\n");
                     break;
                 case TOKEN_LT_EQUAL:
                     fprintf(cg->out, "    cmpq %%rsi, %%rax\n");
-                    fprintf(cg->out, "    setle %%al\n");
+                    fprintf(cg->out, "    %s %%al\n", uns ? "setbe" : "setle");
                     fprintf(cg->out, "    movzbq %%al, %%rax\n");
                     break;
                 case TOKEN_GT:
                     fprintf(cg->out, "    cmpq %%rsi, %%rax\n");
-                    fprintf(cg->out, "    setg %%al\n");
+                    fprintf(cg->out, "    %s %%al\n", uns ? "seta" : "setg");
                     fprintf(cg->out, "    movzbq %%al, %%rax\n");
                     break;
                 case TOKEN_GT_EQUAL:
                     fprintf(cg->out, "    cmpq %%rsi, %%rax\n");
-                    fprintf(cg->out, "    setge %%al\n");
+                    fprintf(cg->out, "    %s %%al\n", uns ? "setae" : "setge");
                     fprintf(cg->out, "    movzbq %%al, %%rax\n");
                     break;
                 case TOKEN_AMP_AMP:
@@ -673,31 +763,19 @@ static void emit_function(CodegenCtx *cg, const MirBody *body) {
     for (int p = 0; p < pc; p++) {
         HirType *pty = ptypes[p];
         int off = cg->local_offsets[p];
+        char dst[32];
+        snprintf(dst, sizeof(dst), "%d(%%rbp)", off);
         if (plocs[p].kind == ARG_GPR) {
-            int r = plocs[p].reg;
-            if (pty && pty->kind == HIR_TY_CHAR) {
-                fprintf(cg->out, "    movl %s, %%eax\n", ARG_REGS_32[r]);
-                fprintf(cg->out, "    movb %%al, %d(%%rbp)\n", off);
-            } else if (pty && pty->kind == HIR_TY_INT) {
-                fprintf(cg->out, "    movl %s, %d(%%rbp)\n", ARG_REGS_32[r], off);
-            } else {
-                fprintf(cg->out, "    movq %s, %d(%%rbp)\n", ARG_REGS_64[r], off);
-            }
+            // Only the low bytes of the register are defined, and only those are stored
+            fprintf(cg->out, "    movq %s, %%rax\n", ARG_REGS_64[plocs[p].reg]);
+            emit_store_rax(cg->out, pty, dst);
         } else if (plocs[p].kind == ARG_SSE) {
             fprintf(cg->out, "    %s %%xmm%d, %d(%%rbp)\n",
                     pty->kind == HIR_TY_FLOAT ? "movss" : "movsd", plocs[p].reg, off);
         } else {
             int src = 16 + 8 * plocs[p].reg;
-            if (pty && pty->kind == HIR_TY_CHAR) {
-                fprintf(cg->out, "    movb %d(%%rbp), %%al\n", src);
-                fprintf(cg->out, "    movb %%al, %d(%%rbp)\n", off);
-            } else if (pty && (pty->kind == HIR_TY_INT || pty->kind == HIR_TY_FLOAT)) {
-                fprintf(cg->out, "    movl %d(%%rbp), %%eax\n", src);
-                fprintf(cg->out, "    movl %%eax, %d(%%rbp)\n", off);
-            } else {
-                fprintf(cg->out, "    movq %d(%%rbp), %%rax\n", src);
-                fprintf(cg->out, "    movq %%rax, %d(%%rbp)\n", off);
-            }
+            fprintf(cg->out, "    movq %d(%%rbp), %%rax\n", src);
+            emit_store_rax(cg->out, pty, dst);
         }
     }
     free(ptypes);
@@ -740,9 +818,12 @@ static void emit_global(FILE *out, const HirGlobal *g) {
             fprintf(out, "    .zero %zu\n", ty->size);
             break;
         case HIR_INIT_INT:
-            if (ty->kind == HIR_TY_CHAR) fprintf(out, "    .byte %lld\n", g->int_val);
-            else if (ty->kind == HIR_TY_INT) fprintf(out, "    .long %lld\n", g->int_val);
-            else fprintf(out, "    .quad %lld\n", g->int_val);
+            switch (is_int(ty) ? ty->size : 8) {
+                case 1:  fprintf(out, "    .byte %lld\n", g->int_val); break;
+                case 2:  fprintf(out, "    .short %lld\n", g->int_val); break;
+                case 4:  fprintf(out, "    .long %lld\n", g->int_val); break;
+                default: fprintf(out, "    .quad %lld\n", g->int_val); break;
+            }
             break;
         case HIR_INIT_FLOAT:
             if (ty->kind == HIR_TY_FLOAT) {

@@ -7,8 +7,9 @@ The same seed always yields the same program. Programs may still contain undefin
 behavior (e.g. signed overflow); tests/fuzz/fuzz.sh screens them with gcc's UBSan and
 skips any that trip it, so only well-defined programs are compared against gcc.
 
-Everything printed is deterministic: ints with %d, doubles with %.17g, and the exit
-status is a checksum of the final state.
+Everything printed is deterministic: ints with %d, doubles with %.17g, the other
+integer types with their own formats, and the exit status is a checksum of the final
+state.
 """
 import random
 import sys
@@ -16,6 +17,24 @@ import sys
 INT_BIN_OPS = ["+", "-", "*", "/", "%", "&", "|", "^", "<<", ">>"]
 CMP_OPS = ["<", "<=", ">", ">=", "==", "!="]
 DBL_BIN_OPS = ["+", "-", "*", "/"]
+
+# The other integer types: (C type, variable name, printf format). Mixing them exercises
+# the integer promotions, the usual arithmetic conversions and unsigned wraparound.
+WIDE_TYPES = [
+    ("unsigned", "wu", "%u"),
+    ("long", "wl", "%ld"),
+    ("unsigned long", "wul", "%lu"),
+    ("short", "ws", "%d"),
+    ("unsigned short", "wus", "%d"),
+    ("unsigned char", "wuc", "%d"),
+    ("long long", "wll", "%lld"),
+]
+INT_TYPE_NAMES = ["int", "char"] + [t for t, _, _ in WIDE_TYPES]
+WIDE_LITERALS = [
+    "0u", "1u", "7u", "4294967295u", "0xFFFFFFFF", "0x80000000", "2147483648", "-1",
+    "3000000000L", "-5000000000L", "18446744073709551615UL", "0x8000000000000000",
+    "255", "65535", "-32768", "40000", "(unsigned char)-1", "(short)40000", "'\\xff'",
+]
 
 
 class Gen:
@@ -99,6 +118,61 @@ class Gen:
             return self.int_expr(ints, dbls, 2)
         return f"({self.dbl_expr(ints, dbls, 2)} {self.r.choice(CMP_OPS)} {self.dbl_expr(ints, dbls, 2)})"
 
+    # ---- other integer types -----------------------------------------------
+    def wide_leaf(self, ints):
+        r = self.r
+        if r.random() < 0.35:
+            return r.choice(WIDE_LITERALS)
+        return r.choice(ints + [n for _, n, _ in WIDE_TYPES])
+
+    def wide_expr(self, ints, dbls, depth):
+        r = self.r
+        if depth <= 0 or r.random() < 0.25:
+            return self.wide_leaf(ints)
+        sub = lambda: self.wide_expr(ints, dbls, depth - 1)
+        k = r.random()
+        if k < 0.45:
+            op = r.choice(["+", "-", "*", "/", "%", "&", "|", "^"])
+            if op in ("/", "%"):
+                return f"({sub()} {op} (({sub()} & 15) + 1))"
+            return f"({sub()} {op} {sub()})"
+        if k < 0.55:
+            # Left shifts of negative values are undefined: shift an unsigned value
+            ty, width = r.choice([("unsigned", 31), ("unsigned long", 63)])
+            return f"(({ty})({sub()}) << ({sub()} & {width}))"
+        if k < 0.62:
+            return f"({sub()} >> ({sub()} & 31))"
+        if k < 0.72:
+            return f"({sub()} {r.choice(CMP_OPS)} {sub()})"
+        if k < 0.80:
+            return f"(({r.choice(INT_TYPE_NAMES)})({sub()}))"
+        if k < 0.88:
+            return f"({r.choice(['-', '~', '!'])}({sub()}))"
+        # Integer to double conversions, compared so the result stays an integer
+        return f"({sub()} {r.choice(CMP_OPS)} {self.dbl_expr(ints, dbls, 1)})"
+
+    def wide_stmt(self, ints, dbls):
+        r = self.r
+        _, w, _ = r.choice(WIDE_TYPES)
+        k = r.random()
+        if k < 0.35:
+            self.emit(f"{w} = {self.wide_expr(ints, dbls, 3)};")
+        elif k < 0.55:
+            op = r.choice(["+=", "-=", "*=", "&=", "|=", "^="])
+            self.emit(f"{w} {op} {self.wide_leaf(ints)};")
+        elif k < 0.62:
+            self.emit(f"{w} {r.choice(['/=', '%='])} ({self.wide_leaf(ints)} & 15) + 1;")
+        elif k < 0.68:
+            self.emit(f"{w} >>= {self.wide_leaf(ints)} & 7;")
+        elif k < 0.74:
+            self.emit(f"{w}{r.choice(['++', '--'])};")
+        elif k < 0.87:
+            v = r.choice(ints)
+            self.emit(f"{v} = (int)(({self.wide_expr(ints, dbls, 2)}) % 30011);")
+        else:
+            d = r.choice(dbls)
+            self.emit(f"{d} = {d} * 0.5 + {w};")
+
     # ---- helper functions --------------------------------------------------
     def gen_helper(self, idx):
         r = self.r
@@ -131,6 +205,9 @@ class Gen:
     # ---- main body statements ----------------------------------------------
     def stmt(self, ints, dbls, depth):
         r = self.r
+        if r.random() < 0.2:
+            self.wide_stmt(ints, dbls)
+            return
         k = r.random()
         if k < 0.25:
             v = r.choice(ints)
@@ -251,6 +328,8 @@ class Gen:
         for d in dbls:
             self.emit(f"double {d} = {r.choice(['0.0', '1.5', '-3.25', '7.0', '0.001'])};")
         self.emit("char c = 'a';")
+        for ty, name, _ in WIDE_TYPES:
+            self.emit(f"{ty} {name} = {r.choice(WIDE_LITERALS)};")
         self.emit("int arr[8];")
         self.emit("for (int i = 0; i < 8; i++) {")
         self.emit("    arr[i] = i * 3;")
@@ -269,6 +348,9 @@ class Gen:
         for d in dbls:
             self.emit(f'show("{d}", {d});')
         self.emit('printf("c=%d arr=%d,%d s=%d,%d,%d\\n", c, arr[0], arr[7], s.n, s.inner.x, s.inner.tag);')
+        fmts = " ".join(f"{n}={f}" for _, n, f in WIDE_TYPES)
+        names = ", ".join(n for _, n, _ in WIDE_TYPES)
+        self.emit(f'printf("{fmts}\\n", {names});')
         self.emit('show("s.d", s.d);')
         self.emit(f"return (v0 ^ v1 ^ v2 ^ v3 ^ v4 ^ arr[3] ^ s.inner.x) & 127;")
         out.append("int main() {")

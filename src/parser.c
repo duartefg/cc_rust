@@ -1,4 +1,6 @@
 #include "ast.h"
+#include <ctype.h>
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -60,6 +62,10 @@ static void synchronize(Parser *p) {
             case TOKEN_TYPEDEF:
             case TOKEN_INT:
             case TOKEN_CHAR_KW:
+            case TOKEN_SHORT:
+            case TOKEN_LONG:
+            case TOKEN_SIGNED:
+            case TOKEN_UNSIGNED:
             case TOKEN_VOID:
             case TOKEN_FLOAT:
             case TOKEN_DOUBLE:
@@ -141,7 +147,11 @@ static bool is_type_start(const Parser *p) {
         case TOKEN_CONST:
         case TOKEN_VOID:
         case TOKEN_CHAR_KW:
+        case TOKEN_SHORT:
         case TOKEN_INT:
+        case TOKEN_LONG:
+        case TOKEN_SIGNED:
+        case TOKEN_UNSIGNED:
         case TOKEN_FLOAT:
         case TOKEN_DOUBLE:
         case TOKEN_STRUCT:
@@ -153,35 +163,104 @@ static bool is_type_start(const Parser *p) {
     }
 }
 
-static AstType *parse_type(Parser *p) {
-    bool is_const = match(p, TOKEN_CONST);
+// The words of one type specifier, which C lets appear in any order
+// (`unsigned long int`, `long unsigned`, `int const`)
+typedef struct {
+    int n_signed, n_unsigned, n_short, n_long, n_int, n_char, n_float, n_double, n_void;
+    int n_other;        // `struct T` or a typedef name, which take no other words
+    Token first;        // For diagnostics
+} TypeSpecWords;
 
-    AstType *type = ARENA_NEW(p->arena, AstType);
-    type->is_const = is_const;
+// Builds the base type that the words in `w` name, or reports why they name none
+static bool type_from_words(Parser *p, const TypeSpecWords *w, AstType *type) {
+    int sign = w->n_signed + w->n_unsigned;
+    int ints = w->n_short + w->n_long + w->n_int + w->n_char;
+    type->is_unsigned = w->n_unsigned > 0;
 
-    if (match(p, TOKEN_VOID)) {
-        type->kind = TYPE_VOID;
-    } else if (match(p, TOKEN_CHAR_KW)) {
-        type->kind = TYPE_CHAR;
-    } else if (match(p, TOKEN_INT)) {
+    const char *bad = NULL;
+    if (w->n_signed > 1 || w->n_unsigned > 1 || w->n_int > 1 || w->n_char > 1 ||
+        w->n_short > 1 || w->n_long > 2 || w->n_float > 1 || w->n_double > 1 || w->n_void > 1) {
+        bad = "duplicate type specifier";
+    } else if (w->n_signed && w->n_unsigned) {
+        bad = "a type cannot be both `signed` and `unsigned`";
+    } else if (w->n_double && w->n_long) {
+        bad = "`long double` is not supported";
+    } else if (w->n_other + w->n_void + w->n_float + w->n_double > 1 ||
+               ((w->n_other || w->n_void || w->n_float || w->n_double) && (sign || ints))) {
+        bad = "these type specifiers cannot be combined";
+    } else if (w->n_char && (w->n_short || w->n_long || w->n_int)) {
+        bad = "`char` cannot be combined with `short`, `long` or `int`";
+    } else if (w->n_short && w->n_long) {
+        bad = "a type cannot be both `short` and `long`";
+    }
+    if (bad) {
+        parser_error_at(p, w->first, bad, "invalid type");
         type->kind = TYPE_INT;
-    } else if (match(p, TOKEN_FLOAT)) {
-        type->kind = TYPE_FLOAT;
-    } else if (match(p, TOKEN_DOUBLE)) {
-        type->kind = TYPE_DOUBLE;
-    } else if (match(p, TOKEN_STRUCT)) {
-        if (!consume(p, TOKEN_IDENTIFIER, "expected struct tag name after `struct`", "expected identifier")) {
-            return type;
+        return false;
+    }
+
+    if (w->n_void)        type->kind = TYPE_VOID;
+    else if (w->n_float)  type->kind = TYPE_FLOAT;
+    else if (w->n_double) type->kind = TYPE_DOUBLE;
+    else if (w->n_char)   type->kind = TYPE_CHAR;
+    else if (w->n_short)  type->kind = TYPE_SHORT;
+    else if (w->n_long)   type->kind = TYPE_LONG;   // `long long` is the same 64-bit type
+    else                  type->kind = TYPE_INT;    // `int`, `signed`, `unsigned`
+    return true;
+}
+
+static AstType *parse_type(Parser *p) {
+    AstType *type = ARENA_NEW(p->arena, AstType);
+    TypeSpecWords w = { .first = p->current };
+    int words = 0;
+
+    for (;;) {
+        if (match(p, TOKEN_CONST)) { type->is_const = true; continue; }
+        TokenType t = p->current.type;
+        int *count = t == TOKEN_SIGNED ? &w.n_signed : t == TOKEN_UNSIGNED ? &w.n_unsigned
+                   : t == TOKEN_SHORT ? &w.n_short   : t == TOKEN_LONG ? &w.n_long
+                   : t == TOKEN_INT ? &w.n_int       : t == TOKEN_CHAR_KW ? &w.n_char
+                   : t == TOKEN_FLOAT ? &w.n_float   : t == TOKEN_DOUBLE ? &w.n_double
+                   : t == TOKEN_VOID ? &w.n_void     : NULL;
+        if (count) {
+            advance(p);
+            (*count)++;
+            words++;
+            continue;
         }
-        type->kind = TYPE_STRUCT;
-        type->struct_name = intern_slice(p->interner, p->previous.start, (size_t)p->previous.length);
-    } else if (is_typedef_name(p, p->current)) {
-        advance(p);
-        type->kind = TYPE_TYPEDEF_NAME;
-        type->typedef_name = intern_slice(p->interner, p->previous.start, (size_t)p->previous.length);
-    } else {
+        if (t == TOKEN_STRUCT) {
+            advance(p);
+            if (!consume(p, TOKEN_IDENTIFIER, "expected struct tag name after `struct`", "expected identifier")) {
+                type->kind = TYPE_INT;
+                return type;
+            }
+            type->kind = TYPE_STRUCT;
+            type->struct_name = intern_slice(p->interner, p->previous.start, (size_t)p->previous.length);
+            w.n_other++;
+            words++;
+            continue;
+        }
+        // A typedef name is a type only where no other specifier came first: in
+        // `unsigned T;`, `T` is the name being declared
+        if (words == 0 && is_typedef_name(p, p->current)) {
+            advance(p);
+            type->kind = TYPE_TYPEDEF_NAME;
+            type->typedef_name = intern_slice(p->interner, p->previous.start, (size_t)p->previous.length);
+            w.n_other++;
+            words++;
+            continue;
+        }
+        break;
+    }
+
+    if (words == 0) {
         parser_error_at(p, p->current, "expected type specifier", "expected a type here");
         type->kind = TYPE_INT;
+        return type;
+    }
+    if (!w.n_other && !type_from_words(p, &w, type)) return type;
+    if (w.n_other > 1 || (w.n_other && words > 1)) {
+        parser_error_at(p, w.first, "these type specifiers cannot be combined", "invalid type");
         return type;
     }
 
@@ -304,16 +383,37 @@ static AstExpr *parse_expression(Parser *p) {
     return parse_expression_prec(p, PREC_ASSIGN);
 }
 
+// The value of a character constant's token, e.g. `'a'`, `'\n'`, `'\xff'` or `'\033'`
 static char decode_char_token(Token tok) {
     if (tok.length >= 4 && tok.start[1] == '\\') {
-        switch (tok.start[2]) {
+        const char *e = tok.start + 2;
+        const char *end = tok.start + tok.length - 1;   // The closing quote
+        switch (*e) {
             case 'n':  return '\n';
             case 't':  return '\t';
             case 'r':  return '\r';
-            case '0':  return '\0';
+            case 'a':  return '\a';
+            case 'b':  return '\b';
+            case 'f':  return '\f';
+            case 'v':  return '\v';
             case '\\': return '\\';
             case '\'': return '\'';
-            default:   return tok.start[2];
+            case '"':  return '"';
+            case '?':  return '?';
+            case 'x': {
+                unsigned v = 0;
+                for (e++; e < end && isxdigit((unsigned char)*e); e++) {
+                    v = v * 16 + (unsigned)(isdigit((unsigned char)*e) ? *e - '0' : (*e | 0x20) - 'a' + 10);
+                }
+                return (char)(unsigned char)v;
+            }
+            default:
+                if (*e >= '0' && *e <= '7') {
+                    unsigned v = 0;
+                    for (int n = 0; n < 3 && e < end && *e >= '0' && *e <= '7'; n++, e++) v = v * 8 + (unsigned)(*e - '0');
+                    return (char)(unsigned char)v;
+                }
+                return *e;
         }
     }
     return tok.length >= 3 ? tok.start[1] : '\0';
@@ -345,7 +445,20 @@ static AstExpr *parse_prefix(Parser *p) {
             expr->float_val = strtod(buf, NULL);
         } else {
             expr->kind = EXPR_INT_LIT;
-            expr->int_val = strtoll(buf, NULL, 0);
+            char *end = NULL;
+            errno = 0;
+            expr->int_val = (long long)strtoull(buf, &end, 0);
+            if (errno == ERANGE) {
+                parser_error_at(p, tok, "integer literal is too large",
+                                "does not fit in `unsigned long`");
+            }
+            if (buf[0] == '0' && buf[1] != '\0') expr->int_lit_flags |= INT_LIT_NOT_DEC;
+            int longs = 0;
+            for (; end && *end; end++) {
+                if (*end == 'u' || *end == 'U') expr->int_lit_flags |= INT_LIT_UNSIGNED;
+                else if (*end == 'l' || *end == 'L') longs++;
+            }
+            if (longs > 0) expr->int_lit_flags |= INT_LIT_LONG;
         }
         return expr;
     }
@@ -764,10 +877,12 @@ static AstStmt *parse_statement_node(Parser *p) {
                     int len = p->previous.length < 31 ? p->previous.length : 31;
                     memcpy(buf, p->previous.start, (size_t)len);
                     buf[len] = '\0';
-                    val = strtoll(buf, NULL, 0);
-                    if (neg) val = -val;
+                    // The bits of the value; the type checker converts it to the
+                    // promoted type of the `switch` condition
+                    val = (long long)strtoull(buf, NULL, 0);
+                    if (neg) val = (long long)(0ULL - (unsigned long long)val);
                 } else if (match(p, TOKEN_CHAR)) {
-                    val = (unsigned char)decode_char_token(p->previous);
+                    val = (signed char)decode_char_token(p->previous);
                 } else {
                     parser_error_at(p, p->current, "expected integer or character constant after `case`", "expected constant");
                 }
@@ -1015,8 +1130,10 @@ static void print_type(const AstType *t) {
     if (t->is_const) printf("const ");
     switch (t->kind) {
         case TYPE_VOID:         printf("void"); break;
-        case TYPE_CHAR:         printf("char"); break;
-        case TYPE_INT:          printf("int"); break;
+        case TYPE_CHAR:         printf("%schar", t->is_unsigned ? "unsigned " : ""); break;
+        case TYPE_SHORT:        printf("%sshort", t->is_unsigned ? "unsigned " : ""); break;
+        case TYPE_INT:          printf("%sint", t->is_unsigned ? "unsigned " : ""); break;
+        case TYPE_LONG:         printf("%slong", t->is_unsigned ? "unsigned " : ""); break;
         case TYPE_FLOAT:        printf("float"); break;
         case TYPE_DOUBLE:       printf("double"); break;
         case TYPE_STRUCT:       printf("struct %s", t->struct_name); break;

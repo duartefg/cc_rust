@@ -8,13 +8,15 @@
 #include <stdbool.h>
 
 // ============================================================================
-// 1. C TYPES (int, char, void, struct T, pointers T*, arrays T[N], typedefs)
+// 1. C TYPES (integers, floats, void, struct T, pointers T*, arrays T[N], typedefs)
 // ============================================================================
 
 typedef enum {
     TYPE_VOID,
-    TYPE_CHAR,
+    TYPE_CHAR,         // `char` and `signed char` (signed on x86_64); `unsigned char` sets is_unsigned
+    TYPE_SHORT,
     TYPE_INT,
+    TYPE_LONG,         // `long` and `long long`: both 64 bits on x86_64
     TYPE_FLOAT,
     TYPE_DOUBLE,
     TYPE_STRUCT,
@@ -26,6 +28,7 @@ typedef enum {
 typedef struct AstType {
     AstTypeKind kind;
     bool is_const;
+    bool is_unsigned;              // Integer kinds only
     union {
         InternedStr struct_name;   // TYPE_STRUCT
         InternedStr typedef_name;  // TYPE_TYPEDEF_NAME
@@ -59,12 +62,18 @@ typedef enum {
     EXPR_SIZEOF       // sizeof(T) or sizeof expr
 } AstExprKind;
 
+// Suffix and base of an integer literal, which pick its type (C11 6.4.4.1)
+#define INT_LIT_UNSIGNED 1   // `u` / `U` suffix
+#define INT_LIT_LONG     2   // `l`, `L`, `ll` or `LL` suffix
+#define INT_LIT_NOT_DEC  4   // Hex, octal or binary: may also take an unsigned type
+
 typedef struct AstExpr {
     AstExprKind kind;
     Span span;
     int depth;         // Height of this expression tree (1 for a leaf), bounded by the parser
+    int int_lit_flags; // EXPR_INT_LIT: INT_LIT_* bits
     union {
-        long long int_val;
+        long long int_val;   // EXPR_INT_LIT: the value's bits (values above LLONG_MAX wrap)
         double float_val;
         char char_val;
         InternedStr str_val;

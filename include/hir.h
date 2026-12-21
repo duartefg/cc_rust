@@ -14,8 +14,10 @@
 typedef enum {
     HIR_TY_ERROR,   // Poison type to prevent cascading errors
     HIR_TY_VOID,
-    HIR_TY_CHAR,
+    HIR_TY_CHAR,    // Integer kinds, by rank; `is_unsigned` gives their signedness
+    HIR_TY_SHORT,
     HIR_TY_INT,
+    HIR_TY_LONG,
     HIR_TY_FLOAT,
     HIR_TY_DOUBLE,
     HIR_TY_POINTER,
@@ -45,6 +47,7 @@ typedef struct {
 struct HirType {
     HirTypeKind kind;
     bool is_const;
+    bool is_unsigned;   // Integer kinds only
     size_t size;
     size_t align;
     union {
@@ -56,6 +59,23 @@ struct HirType {
         } array;                   // HIR_TY_ARRAY
     };
 };
+
+static inline bool hir_is_integer(const HirType *t) {
+    return t && (t->kind == HIR_TY_CHAR || t->kind == HIR_TY_SHORT ||
+                 t->kind == HIR_TY_INT || t->kind == HIR_TY_LONG);
+}
+
+// Truncates `v` to the width of integer type `t`, then sign- or zero-extends it back
+// to 64 bits. Every integer constant is kept in this form, the same one the code
+// generator keeps values in `%rax`; `unsigned long` values above LLONG_MAX are negative.
+static inline long long hir_int_normalize(const HirType *t, unsigned long long v) {
+    int bits = (int)t->size * 8;
+    if (bits <= 0 || bits >= 64) return (long long)v;
+    unsigned long long mask = (1ULL << bits) - 1;
+    v &= mask;
+    if (!t->is_unsigned && (v >> (bits - 1))) v |= ~mask;
+    return (long long)v;
+}
 
 // ============================================================================
 // 2. TYPE-ANNOTATED HIR EXPRESSIONS & STATEMENTS
@@ -86,7 +106,7 @@ typedef struct HirExpr {
     Span span;
     bool is_lvalue;
     union {
-        long long int_val;
+        long long int_val;    // Bits of the value, normalized to its type (see hir_int_normalize)
         double float_val;
         InternedStr str_val;
         struct {

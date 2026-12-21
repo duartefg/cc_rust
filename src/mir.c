@@ -432,9 +432,13 @@ static MirOperand lower_expr_to_operand(MirBuilder *b, const HirExpr *expr) {
 
                 MirOperand cur_val = { .kind = MIR_OP_COPY, .type = expr->type, .place = target };
                 HirType *op_ty = rhs_op.type;
-                bool widen = expr->type && op_ty && expr->type->kind != op_ty->kind &&
-                             (op_ty->kind == HIR_TY_INT || op_ty->kind == HIR_TY_FLOAT ||
-                              op_ty->kind == HIR_TY_DOUBLE) &&
+                // The type checker gave the value the type to compute in; when the target's
+                // type differs (in kind or signedness), convert there and back
+                bool numeric_op = op_ty && (hir_is_integer(op_ty) || op_ty->kind == HIR_TY_FLOAT ||
+                                            op_ty->kind == HIR_TY_DOUBLE);
+                bool widen = expr->type && numeric_op &&
+                             (expr->type->kind != op_ty->kind ||
+                              expr->type->is_unsigned != op_ty->is_unsigned) &&
                              expr->type->kind != HIR_TY_POINTER && expr->type->kind != HIR_TY_ARRAY;
                 if (widen) {
                     // e.g. `int i; i += 0.5;` computes `(double)i + 0.5`, then converts to `int`

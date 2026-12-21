@@ -44,7 +44,13 @@ typedef struct {
     HirType *ty_error;
     HirType *ty_void;
     HirType *ty_char;
+    HirType *ty_uchar;
+    HirType *ty_short;
+    HirType *ty_ushort;
     HirType *ty_int;
+    HirType *ty_uint;
+    HirType *ty_long;
+    HirType *ty_ulong;
     HirType *ty_float;
     HirType *ty_double;
     HirStructDef *va_tag;    // Built-in `struct __va_list_tag` (System V AMD64 layout)
@@ -80,6 +86,12 @@ static HirType *make_primitive_type(Arena *arena, HirTypeKind kind, size_t size,
     return t;
 }
 
+static HirType *make_int_type(Arena *arena, HirTypeKind kind, size_t size, bool is_unsigned) {
+    HirType *t = make_primitive_type(arena, kind, size, size);
+    t->is_unsigned = is_unsigned;
+    return t;
+}
+
 static HirType *make_pointer_type(Arena *arena, HirType *pointee, bool is_const) {
     HirType *t = ARENA_NEW(arena, HirType);
     t->kind = HIR_TY_POINTER;
@@ -104,6 +116,7 @@ static bool types_equal(const HirType *a, const HirType *b) {
     if (!a || !b) return false;
     if (a->kind == HIR_TY_ERROR || b->kind == HIR_TY_ERROR) return true;
     if (a->kind != b->kind) return false;
+    if (hir_is_integer(a)) return a->is_unsigned == b->is_unsigned;
     if (a->kind == HIR_TY_POINTER) return types_equal(a->pointee, b->pointee);
     if (a->kind == HIR_TY_STRUCT) return a->struct_def == b->struct_def;
     if (a->kind == HIR_TY_ARRAY) {
@@ -112,38 +125,79 @@ static bool types_equal(const HirType *a, const HirType *b) {
     return true;
 }
 
-static bool is_numeric_type(const HirType *t) {
-    return t->kind == HIR_TY_CHAR || t->kind == HIR_TY_INT ||
-           t->kind == HIR_TY_FLOAT || t->kind == HIR_TY_DOUBLE;
-}
-
 static bool is_integer_type(const HirType *t) {
-    return t->kind == HIR_TY_CHAR || t->kind == HIR_TY_INT;
+    return hir_is_integer(t);
 }
 
 static bool is_float_type(const HirType *t) {
     return t->kind == HIR_TY_FLOAT || t->kind == HIR_TY_DOUBLE;
 }
 
-// C's usual arithmetic conversions: double > float > int (char promotes to int)
+static bool is_numeric_type(const HirType *t) {
+    return is_integer_type(t) || is_float_type(t);
+}
+
+// Same arithmetic type, ignoring qualifiers: no conversion is needed between them
+static bool same_arith_type(const HirType *a, const HirType *b) {
+    return a->kind == b->kind && (!hir_is_integer(a) || a->is_unsigned == b->is_unsigned);
+}
+
+// The integer type of `kind` and signedness
+static HirType *int_type_of(TypeChecker *tc, HirTypeKind kind, bool is_unsigned) {
+    switch (kind) {
+        case HIR_TY_CHAR:  return is_unsigned ? tc->ty_uchar : tc->ty_char;
+        case HIR_TY_SHORT: return is_unsigned ? tc->ty_ushort : tc->ty_short;
+        case HIR_TY_INT:   return is_unsigned ? tc->ty_uint : tc->ty_int;
+        default:           return is_unsigned ? tc->ty_ulong : tc->ty_long;
+    }
+}
+
+// C's integer promotions: types narrower than `int` become `int`, which holds all their
+// values (even `unsigned short`'s). Other types are returned unqualified.
+static HirType *promote(TypeChecker *tc, const HirType *t) {
+    if (!is_integer_type(t)) {
+        if (t->kind == HIR_TY_FLOAT) return tc->ty_float;
+        if (t->kind == HIR_TY_DOUBLE) return tc->ty_double;
+        return (HirType *)t;
+    }
+    if (t->kind == HIR_TY_CHAR || t->kind == HIR_TY_SHORT) return tc->ty_int;
+    return int_type_of(tc, t->kind, t->is_unsigned);
+}
+
+// C's usual arithmetic conversions (C11 6.3.1.8): double > float, then the promoted
+// integer types. Of two integers, the higher rank wins; on equal rank, unsigned wins.
+// Every `unsigned int` fits in `long`, so `long` with `unsigned int` is `long`.
 static HirType *arith_common_type(TypeChecker *tc, const HirType *a, const HirType *b) {
     if (a->kind == HIR_TY_DOUBLE || b->kind == HIR_TY_DOUBLE) return tc->ty_double;
     if (a->kind == HIR_TY_FLOAT || b->kind == HIR_TY_FLOAT) return tc->ty_float;
-    return tc->ty_int;
+    HirType *pa = promote(tc, a), *pb = promote(tc, b);
+    if (pa->kind == pb->kind) return int_type_of(tc, pa->kind, pa->is_unsigned || pb->is_unsigned);
+    return pa->kind > pb->kind ? pa : pb;
 }
 
-// Wraps `e` in an implicit numeric conversion to `target` when their kinds differ.
-// Int literals converted to a float type are folded into float literals.
+// Wraps `e` in an implicit numeric conversion to `target` when their types differ.
+// Literals are converted at compile time instead.
 static HirExpr *coerce_numeric(TypeChecker *tc, HirExpr *e, HirType *target) {
     if (!e || !target || !is_numeric_type(e->type) || !is_numeric_type(target)) return e;
-    if (e->type->kind == target->kind) return e;
+    if (same_arith_type(e->type, target)) return e;
 
     if (is_float_type(target) && (e->kind == HIR_EXPR_INT_LIT || e->kind == HIR_EXPR_FLOAT_LIT)) {
         HirExpr *lit = ARENA_NEW(tc->arena, HirExpr);
         lit->kind = HIR_EXPR_FLOAT_LIT;
         lit->span = e->span;
         lit->type = target;
-        lit->float_val = (e->kind == HIR_EXPR_INT_LIT) ? (double)e->int_val : e->float_val;
+        if (e->kind == HIR_EXPR_FLOAT_LIT)  lit->float_val = e->float_val;
+        else if (e->type->is_unsigned)      lit->float_val = (double)(unsigned long long)e->int_val;
+        else                                lit->float_val = (double)e->int_val;
+        if (target->kind == HIR_TY_FLOAT) lit->float_val = (float)lit->float_val;
+        return lit;
+    }
+    if (is_integer_type(target) && e->kind == HIR_EXPR_INT_LIT) {
+        HirExpr *lit = ARENA_NEW(tc->arena, HirExpr);
+        lit->kind = HIR_EXPR_INT_LIT;
+        lit->span = e->span;
+        lit->type = target;
+        lit->int_val = hir_int_normalize(target, (unsigned long long)e->int_val);
         return lit;
     }
 
@@ -244,8 +298,10 @@ static void format_type_name_unqual(const HirType *t, char *buf, size_t cap) {
     switch (t->kind) {
         case HIR_TY_ERROR:  snprintf(buf, cap, "<error>"); break;
         case HIR_TY_VOID:   snprintf(buf, cap, "void"); break;
-        case HIR_TY_CHAR:   snprintf(buf, cap, "char"); break;
-        case HIR_TY_INT:    snprintf(buf, cap, "int"); break;
+        case HIR_TY_CHAR:   snprintf(buf, cap, "%schar", t->is_unsigned ? "unsigned " : ""); break;
+        case HIR_TY_SHORT:  snprintf(buf, cap, "%sshort", t->is_unsigned ? "unsigned " : ""); break;
+        case HIR_TY_INT:    snprintf(buf, cap, "%sint", t->is_unsigned ? "unsigned " : ""); break;
+        case HIR_TY_LONG:   snprintf(buf, cap, "%slong", t->is_unsigned ? "unsigned " : ""); break;
         case HIR_TY_FLOAT:  snprintf(buf, cap, "float"); break;
         case HIR_TY_DOUBLE: snprintf(buf, cap, "double"); break;
         case HIR_TY_STRUCT: snprintf(buf, cap, "struct %s", t->struct_def->name); break;
@@ -348,8 +404,10 @@ static HirType *resolve_ast_type(TypeChecker *tc, const AstType *ast_ty, Span sp
     HirType *base = tc->ty_error;
     switch (ast_ty->kind) {
         case TYPE_VOID:   base = tc->ty_void; break;
-        case TYPE_CHAR:   base = tc->ty_char; break;
-        case TYPE_INT:    base = tc->ty_int; break;
+        case TYPE_CHAR:   base = int_type_of(tc, HIR_TY_CHAR, ast_ty->is_unsigned); break;
+        case TYPE_SHORT:  base = int_type_of(tc, HIR_TY_SHORT, ast_ty->is_unsigned); break;
+        case TYPE_INT:    base = int_type_of(tc, HIR_TY_INT, ast_ty->is_unsigned); break;
+        case TYPE_LONG:   base = int_type_of(tc, HIR_TY_LONG, ast_ty->is_unsigned); break;
         case TYPE_FLOAT:  base = tc->ty_float; break;
         case TYPE_DOUBLE: base = tc->ty_double; break;
 
@@ -512,6 +570,23 @@ static HirExpr *check_va_builtin(TypeChecker *tc, const AstExpr *expr, HirExpr *
     return out;
 }
 
+// The type of an integer literal (C11 6.4.4.1): the first of these its value fits in.
+// Unsuffixed decimal: int, long. Hex/octal: int, unsigned int, long, unsigned long.
+// `u` allows only the unsigned ones, `l` starts at long. A decimal too large for `long`
+// becomes `unsigned long`, as in gcc.
+static HirType *int_literal_type(TypeChecker *tc, const AstExpr *expr) {
+    unsigned long long v = (unsigned long long)expr->int_val;
+    int flags = expr->int_lit_flags;
+    bool is_u = flags & INT_LIT_UNSIGNED, is_l = flags & INT_LIT_LONG;
+    bool any_sign = (flags & INT_LIT_NOT_DEC) != 0;
+    if (!is_l) {
+        if (!is_u && v <= INT32_MAX) return tc->ty_int;
+        if ((is_u || any_sign) && v <= UINT32_MAX) return tc->ty_uint;
+    }
+    if (!is_u && v <= INT64_MAX) return tc->ty_long;
+    return tc->ty_ulong;
+}
+
 static HirExpr *check_expr(TypeChecker *tc, const AstExpr *expr) {
     HirExpr *out = ARENA_NEW(tc->arena, HirExpr);
     out->span = expr->span;
@@ -520,14 +595,15 @@ static HirExpr *check_expr(TypeChecker *tc, const AstExpr *expr) {
     switch (expr->kind) {
         case EXPR_INT_LIT:
             out->kind = HIR_EXPR_INT_LIT;
-            out->type = tc->ty_int;
+            out->type = int_literal_type(tc, expr);
             out->int_val = expr->int_val;
             return out;
 
         case EXPR_CHAR_LIT:
+            // A character constant is an `int` holding the (signed) `char` value
             out->kind = HIR_EXPR_INT_LIT;
-            out->type = tc->ty_char;
-            out->int_val = (unsigned char)expr->char_val;
+            out->type = tc->ty_int;
+            out->int_val = (signed char)expr->char_val;
             return out;
 
         case EXPR_FLOAT_LIT:
@@ -609,9 +685,9 @@ static HirExpr *check_expr(TypeChecker *tc, const AstExpr *expr) {
                     return out;
                 }
                 out->kind = HIR_EXPR_UNARY;
-                out->type = tc->ty_int;
+                out->type = promote(tc, operand->type);
                 out->unary.op = TOKEN_TILDE;
-                out->unary.operand = operand;
+                out->unary.operand = coerce_numeric(tc, operand, out->type);
                 return out;
             }
 
@@ -625,9 +701,16 @@ static HirExpr *check_expr(TypeChecker *tc, const AstExpr *expr) {
             }
 
             out->kind = HIR_EXPR_UNARY;
-            out->type = (expr->unary.op == TOKEN_BANG) ? tc->ty_int : operand->type;
             out->unary.op = expr->unary.op;
-            out->unary.operand = operand;
+            if (expr->unary.op == TOKEN_BANG) {
+                // Tested against zero in the operand's own type
+                out->type = tc->ty_int;
+                out->unary.operand = operand;
+            } else {
+                // `-c` on a `char` is an `int`, as is `-us` on an `unsigned short`
+                out->type = promote(tc, operand->type);
+                out->unary.operand = coerce_numeric(tc, operand, out->type);
+            }
             return out;
         }
 
@@ -740,6 +823,11 @@ static HirExpr *check_expr(TypeChecker *tc, const AstExpr *expr) {
             if (op == TOKEN_AMP_AMP || op == TOKEN_PIPE_PIPE) {
                 // Each side is tested against zero in its own type
                 out->type = tc->ty_int;
+            } else if (op == TOKEN_LSHIFT || op == TOKEN_RSHIFT) {
+                // Each operand is promoted on its own; the result has the left one's type
+                out->type = promote(tc, lhs->type);
+                lhs = coerce_numeric(tc, lhs, out->type);
+                rhs = coerce_numeric(tc, rhs, promote(tc, rhs->type));
             } else {
                 HirType *common = arith_common_type(tc, lhs->type, rhs->type);
                 lhs = coerce_numeric(tc, lhs, common);
@@ -792,8 +880,12 @@ static HirExpr *check_expr(TypeChecker *tc, const AstExpr *expr) {
                     diag_emit(tc->diag, DIAG_ERROR, expr->span, msg, "invalid operand types");
                     return out;
                 }
-                // `t op= v` computes `t op v` in the common type; MIR converts back to `t`'s type
-                if (is_numeric_type(target->type) && is_numeric_type(val->type)) {
+                // `t op= v` computes `t op v` in the common type; MIR converts back to `t`'s type.
+                // A shift is computed in `t`'s promoted type, and only the count's value
+                // matters, so the count is converted to that type.
+                if (bin == TOKEN_LSHIFT || bin == TOKEN_RSHIFT) {
+                    val = coerce_numeric(tc, val, promote(tc, target->type));
+                } else if (is_numeric_type(target->type) && is_numeric_type(val->type)) {
                     val = coerce_numeric(tc, val, arith_common_type(tc, target->type, val->type));
                 }
             } else if (!is_assignable(target->type, expr->assign.value, val->type)) {
@@ -913,7 +1005,8 @@ static HirExpr *check_expr(TypeChecker *tc, const AstExpr *expr) {
                 for (int i = 0; i < expr->call.arg_count; i++) {
                     args[i] = check_expr(tc, expr->call.args[i]);
                     if (i >= fn->param_count) {
-                        // Default argument promotions for `...`: float -> double, char -> int
+                        // Default argument promotions for `...`: float -> double, and the
+                        // integer promotions (`char`, `short` -> `int`)
                         HirType *aty = args[i]->type;
                         if (aty->kind == HIR_TY_STRUCT || aty->kind == HIR_TY_VOID) {
                             char tbuf[128], msg[256];
@@ -924,8 +1017,8 @@ static HirExpr *check_expr(TypeChecker *tc, const AstExpr *expr) {
                                       "variadic arguments must be scalars or pointers");
                         } else if (aty->kind == HIR_TY_FLOAT) {
                             args[i] = coerce_numeric(tc, args[i], tc->ty_double);
-                        } else if (aty->kind == HIR_TY_CHAR) {
-                            args[i] = coerce_numeric(tc, args[i], tc->ty_int);
+                        } else if (is_integer_type(aty)) {
+                            args[i] = coerce_numeric(tc, args[i], promote(tc, aty));
                         }
                         continue;
                     }
@@ -961,22 +1054,22 @@ static HirExpr *check_expr(TypeChecker *tc, const AstExpr *expr) {
                           "first operand of `va_arg` must be a `va_list`", "expected `va_list`");
                 return out;
             }
-            if (ty->kind == HIR_TY_CHAR || ty->kind == HIR_TY_FLOAT) {
-                char msg[256];
+            if (ty->kind == HIR_TY_CHAR || ty->kind == HIR_TY_SHORT || ty->kind == HIR_TY_FLOAT) {
+                char tbuf[128], msg[256];
+                format_type_name(ty, tbuf, sizeof(tbuf));
+                const char *promoted = ty->kind == HIR_TY_FLOAT ? "double" : "int";
                 snprintf(msg, sizeof(msg),
                          "`%s` is promoted to `%s` when passed through `...`; use `va_arg(ap, %s)`",
-                         ty->kind == HIR_TY_CHAR ? "char" : "float",
-                         ty->kind == HIR_TY_CHAR ? "int" : "double",
-                         ty->kind == HIR_TY_CHAR ? "int" : "double");
+                         tbuf, promoted, promoted);
                 diag_emit(tc->diag, DIAG_ERROR, expr->span, msg, "invalid `va_arg` type");
                 return out;
             }
-            if (ty->kind != HIR_TY_INT && ty->kind != HIR_TY_DOUBLE && ty->kind != HIR_TY_POINTER) {
+            if (!is_integer_type(ty) && ty->kind != HIR_TY_DOUBLE && ty->kind != HIR_TY_POINTER) {
                 char tbuf[128], msg[256];
                 format_type_name(ty, tbuf, sizeof(tbuf));
                 snprintf(msg, sizeof(msg), "`va_arg` of type `%s` is not supported", tbuf);
                 diag_emit(tc->diag, DIAG_ERROR, expr->span, msg,
-                          "expected `int`, `double`, or a pointer type");
+                          "expected an integer type, `double`, or a pointer type");
                 return out;
             }
             out->kind = HIR_EXPR_VA_ARG;
@@ -1049,7 +1142,7 @@ static HirExpr *check_expr(TypeChecker *tc, const AstExpr *expr) {
             if (is_integer_type(target) && (from->kind == HIR_TY_POINTER || from->kind == HIR_TY_ARRAY)) {
                 snprintf(msg, sizeof(msg), "cannot cast `%s` to `%s`", fbuf, tbuf);
                 diag_emit(tc->diag, DIAG_ERROR, expr->span, msg,
-                          "a pointer does not fit in an integer type (there is no 64-bit integer type yet)");
+                          "pointers cannot be converted to integers");
                 return out;
             }
 
@@ -1068,7 +1161,7 @@ static HirExpr *check_expr(TypeChecker *tc, const AstExpr *expr) {
             } else if (operand->kind == EXPR_STRING_LIT) {
                 // A string literal is a `char` array here, including its terminating NUL
                 out->kind = HIR_EXPR_INT_LIT;
-                out->type = tc->ty_int;
+                out->type = tc->ty_ulong;   // `size_t`
                 out->int_val = (long long)strlen(operand->str_val) + 1;
                 return out;
             } else {
@@ -1084,7 +1177,7 @@ static HirExpr *check_expr(TypeChecker *tc, const AstExpr *expr) {
                 return out;
             }
             out->kind = HIR_EXPR_INT_LIT;
-            out->type = tc->ty_int;
+            out->type = tc->ty_ulong;   // `size_t`
             out->int_val = (long long)ty->size;
             return out;
         }
@@ -1299,11 +1392,14 @@ static HirStmt *check_stmt(TypeChecker *tc, const AstStmt *stmt) {
 
         case STMT_SWITCH: {
             HirExpr *cond = check_expr(tc, stmt->switch_stmt.cond);
-            if (!is_integer_type(cond->type) && cond->type->kind != HIR_TY_ERROR) {
+            bool int_cond = is_integer_type(cond->type);
+            if (!int_cond && cond->type->kind != HIR_TY_ERROR) {
                 diag_emit(tc->diag, DIAG_ERROR, stmt->switch_stmt.cond->span,
                           "`switch` condition must have an integer or `char` type",
                           "expected integer expression");
             }
+            // The condition is promoted, and each `case` value converted to its type
+            if (int_cond) cond = coerce_numeric(tc, cond, promote(tc, cond->type));
 
             push_scope(tc);
             tc->switch_depth++;
@@ -1315,7 +1411,8 @@ static HirStmt *check_stmt(TypeChecker *tc, const AstStmt *stmt) {
                 for (int c = 0; c < ccount; c++) {
                     AstSwitchCase ac = stmt->switch_stmt.cases[c];
                     cases[c].is_default = ac.is_default;
-                    cases[c].case_val = ac.case_val;
+                    cases[c].case_val = int_cond ? hir_int_normalize(cond->type, (unsigned long long)ac.case_val)
+                                                 : ac.case_val;
                     cases[c].span = ac.span;
                     cases[c].stmt_count = ac.stmt_count;
                     if (ac.stmt_count > 0) {
@@ -1411,19 +1508,26 @@ typedef struct {
     double f;
 } ConstVal;
 
-// Wrap an integer result to the width of `ty` (`int` is 32 bits, `char` 8), as the
-// generated code would. Done with unsigned conversions: no undefined behavior here.
+// Wrap an integer result to the width and signedness of `ty`, as the generated code
+// would. Done with unsigned arithmetic: no undefined behavior here.
 static long long const_wrap(const HirType *ty, unsigned long long v) {
-    if (ty->kind == HIR_TY_CHAR) return (long long)(signed char)(unsigned char)v;
-    if (ty->kind == HIR_TY_INT) {
-        uint32_t w = (uint32_t)v;
-        return w > INT32_MAX ? (long long)w - 4294967296LL : (long long)w;
-    }
-    return (long long)v;
+    return hir_is_integer(ty) ? hir_int_normalize(ty, v) : (long long)v;
 }
 
-static double const_as_float(ConstVal v) {
-    return v.is_float ? v.f : (double)v.i;
+// `ty` is the type the integer `v.i` has, which says how to read its bits
+static double const_as_float(ConstVal v, const HirType *ty) {
+    if (v.is_float) return v.f;
+    if (ty && ty->kind == HIR_TY_LONG && ty->is_unsigned) return (double)(unsigned long long)v.i;
+    return (double)v.i;
+}
+
+// Whether the floating value `f` converts to integer type `ty` without overflow
+static bool float_fits_int(double f, const HirType *ty) {
+    if (f != f) return false;   // NaN
+    int bits = (int)ty->size * 8;
+    double hi = (double)(1ULL << (bits - 1)) * (ty->is_unsigned ? 2.0 : 1.0);
+    double lo = ty->is_unsigned ? -1.0 : -hi - 1.0;
+    return f > lo && f < hi;
 }
 
 // Evaluates a constant expression: literals, arithmetic and numeric casts. Returns
@@ -1441,15 +1545,17 @@ static bool eval_const(const HirExpr *e, ConstVal *out, const char **why) {
             ConstVal v;
             if (!eval_const(e->unary.operand, &v, why)) return false;
             if (is_float_type(e->type)) {
-                double f = const_as_float(v);
+                double f = const_as_float(v, e->unary.operand->type);
                 *out = (ConstVal){ .is_float = true, .f = e->type->kind == HIR_TY_FLOAT ? (double)(float)f : f };
             } else if (is_integer_type(e->type)) {
                 if (v.is_float) {
-                    if (!(v.f > -2147483649.0 && v.f < 2147483648.0)) {
+                    if (!float_fits_int(v.f, e->type)) {
                         *why = "the value does not fit in the integer type";
                         return false;
                     }
-                    *out = (ConstVal){ .i = const_wrap(e->type, (unsigned long long)(long long)v.f) };
+                    unsigned long long bits = v.f >= 9223372036854775808.0 ? (unsigned long long)v.f
+                                                                           : (unsigned long long)(long long)v.f;
+                    *out = (ConstVal){ .i = const_wrap(e->type, bits) };
                 } else {
                     *out = (ConstVal){ .i = const_wrap(e->type, (unsigned long long)v.i) };
                 }
@@ -1488,8 +1594,9 @@ static bool eval_const(const HirExpr *e, ConstVal *out, const char **why) {
                 *out = (ConstVal){ .i = op == TOKEN_AMP_AMP ? (x && y) : (x || y) };
                 return true;
             }
+            const HirType *lt = e->binary.lhs->type;
             if (a.is_float || b.is_float) {
-                double x = const_as_float(a), y = const_as_float(b), r;
+                double x = const_as_float(a, lt), y = const_as_float(b, e->binary.rhs->type), r;
                 switch (op) {
                     case TOKEN_PLUS:  r = x + y; break;
                     case TOKEN_MINUS: r = x - y; break;
@@ -1506,7 +1613,9 @@ static bool eval_const(const HirExpr *e, ConstVal *out, const char **why) {
                 *out = (ConstVal){ .is_float = true, .f = e->type->kind == HIR_TY_FLOAT ? (double)(float)r : r };
                 return true;
             }
+            // Typeck gives both operands the common type (a shift: the left one's type)
             unsigned long long x = (unsigned long long)a.i, y = (unsigned long long)b.i;
+            bool uns = lt->is_unsigned;
             long long r;
             switch (op) {
                 case TOKEN_PLUS:  r = const_wrap(e->type, x + y); break;
@@ -1515,23 +1624,38 @@ static bool eval_const(const HirExpr *e, ConstVal *out, const char **why) {
                 case TOKEN_SLASH:
                 case TOKEN_PERCENT:
                     if (b.i == 0) { *why = "division by zero"; return false; }
-                    if (a.i == INT32_MIN && b.i == -1) { *why = "the result overflows `int`"; return false; }
+                    if (uns) {
+                        r = const_wrap(e->type, op == TOKEN_SLASH ? x / y : x % y);
+                        break;
+                    }
+                    if (b.i == -1 && a.i == hir_int_normalize(lt, 1ULL << (lt->size * 8 - 1))) {
+                        *why = lt->kind == HIR_TY_LONG ? "the result overflows `long`"
+                                                       : "the result overflows `int`";
+                        return false;
+                    }
                     r = op == TOKEN_SLASH ? a.i / b.i : a.i % b.i;
                     break;
                 case TOKEN_AMPERSAND: r = const_wrap(e->type, x & y); break;
                 case TOKEN_PIPE:      r = const_wrap(e->type, x | y); break;
                 case TOKEN_CARET:     r = const_wrap(e->type, x ^ y); break;
                 case TOKEN_LSHIFT:
-                case TOKEN_RSHIFT:
-                    if (b.i < 0 || b.i > 31) { *why = "shift count out of range"; return false; }
-                    r = op == TOKEN_LSHIFT ? const_wrap(e->type, x << y) : a.i >> b.i;
+                case TOKEN_RSHIFT: {
+                    bool count_uns = e->binary.rhs->type->is_unsigned;
+                    if ((!count_uns && b.i < 0) || y >= lt->size * 8) {
+                        *why = "shift count out of range";
+                        return false;
+                    }
+                    if (op == TOKEN_LSHIFT) r = const_wrap(e->type, x << y);
+                    else if (uns)           r = const_wrap(e->type, x >> y);
+                    else                    r = a.i >> b.i;
                     break;
+                }
                 case TOKEN_EQUAL_EQUAL: r = a.i == b.i; break;
                 case TOKEN_BANG_EQUAL:  r = a.i != b.i; break;
-                case TOKEN_LT:          r = a.i < b.i;  break;
-                case TOKEN_LT_EQUAL:    r = a.i <= b.i; break;
-                case TOKEN_GT:          r = a.i > b.i;  break;
-                case TOKEN_GT_EQUAL:    r = a.i >= b.i; break;
+                case TOKEN_LT:          r = uns ? x < y : a.i < b.i;  break;
+                case TOKEN_LT_EQUAL:    r = uns ? x <= y : a.i <= b.i; break;
+                case TOKEN_GT:          r = uns ? x > y : a.i > b.i;  break;
+                case TOKEN_GT_EQUAL:    r = uns ? x >= y : a.i >= b.i; break;
                 default: *why = "unsupported operator in a constant"; return false;
             }
             *out = (ConstVal){ .i = r };
@@ -1600,7 +1724,7 @@ static void fold_global_init(TypeChecker *tc, const AstDecl *d, HirGlobal *g) {
     }
     if (is_float_type(ty)) {
         g->init_kind = HIR_INIT_FLOAT;
-        g->float_val = const_as_float(v);
+        g->float_val = const_as_float(v, init->type);
     } else {
         g->int_val = v.is_float ? (long long)v.f : v.i;
         g->init_kind = g->int_val == 0 ? HIR_INIT_ZERO : HIR_INIT_INT;
@@ -1653,8 +1777,14 @@ HirModule *typeck_lower_ast(const AstTranslationUnit *tu, Arena *hir_arena,
 
     tc.ty_error  = make_primitive_type(hir_arena, HIR_TY_ERROR,  0, 1);
     tc.ty_void   = make_primitive_type(hir_arena, HIR_TY_VOID,   0, 1);
-    tc.ty_char   = make_primitive_type(hir_arena, HIR_TY_CHAR,   1, 1);
-    tc.ty_int    = make_primitive_type(hir_arena, HIR_TY_INT,    4, 4);
+    tc.ty_char   = make_int_type(hir_arena, HIR_TY_CHAR,  1, false);
+    tc.ty_uchar  = make_int_type(hir_arena, HIR_TY_CHAR,  1, true);
+    tc.ty_short  = make_int_type(hir_arena, HIR_TY_SHORT, 2, false);
+    tc.ty_ushort = make_int_type(hir_arena, HIR_TY_SHORT, 2, true);
+    tc.ty_int    = make_int_type(hir_arena, HIR_TY_INT,   4, false);
+    tc.ty_uint   = make_int_type(hir_arena, HIR_TY_INT,   4, true);
+    tc.ty_long   = make_int_type(hir_arena, HIR_TY_LONG,  8, false);
+    tc.ty_ulong  = make_int_type(hir_arena, HIR_TY_LONG,  8, true);
     tc.ty_float  = make_primitive_type(hir_arena, HIR_TY_FLOAT,  4, 4);
     tc.ty_double = make_primitive_type(hir_arena, HIR_TY_DOUBLE, 8, 8);
 
