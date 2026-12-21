@@ -3970,9 +3970,17 @@ static void own_move_operand(DropCtx *dc, OwnershipState *own, MirOperand op) {
 }
 
 static void drop_transfer_stmt(DropCtx *dc, OwnershipState *own, MirStmt stmt) {
+    const SlotTable *t = dc->t;
+    if (stmt.kind == MIR_STMT_STORAGE_DEAD && stmt.dead_local < t->n_locals) {
+        // Dropped already: the next time its scope is entered, it owns nothing
+        MirLocalId dead = stmt.dead_local;
+        dc->span = stmt.span;
+        for (uint32_t i = 0; i <= t->count[dead]; i++) {
+            own_set(dc, own, i == 0 ? dead : t->first[dead] + i - 1, OWN_NONE);
+        }
+    }
     if (stmt.kind != MIR_STMT_ASSIGN) return;
 
-    const SlotTable *t = dc->t;
     MirPlace lhs = stmt.assign.lhs;
     MirRvalue rhs = stmt.assign.rhs;
     dc->span = stmt.span;
@@ -4244,6 +4252,9 @@ static void elaborate_drops_body(MirBody *body, Arena *arena, StringInterner *in
                         emit_slot_drop(&builder, t, drop_flags, cur, dead, t->first[dead] + i, int_ty, st.span);
                     }
                     emit_slot_drop(&builder, t, drop_flags, cur, dead, dead, int_ty, st.span);
+                    dc.b = &builder;
+                    drop_transfer_stmt(&dc, cur, st);
+                    dc.b = NULL;
                 }
                 mir_push_stmt(&builder, st);
             }
