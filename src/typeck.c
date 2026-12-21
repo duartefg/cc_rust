@@ -1541,8 +1541,7 @@ static HirExpr *check_expr_kind(TypeChecker *tc, const AstExpr *expr) {
             HirType *struct_ty = obj->type;
 
             if (expr->member.is_arrow) {
-                if (obj->type->kind != HIR_TY_POINTER ||
-                    obj->type->pointee->kind != HIR_TY_STRUCT) {
+                if (!is_address_type(obj->type) || pointed_type(obj->type)->kind != HIR_TY_STRUCT) {
                     char tbuf[128], msg[256];
                     format_type_name(obj->type, tbuf, sizeof(tbuf));
                     snprintf(msg, sizeof(msg),
@@ -1553,7 +1552,7 @@ static HirExpr *check_expr_kind(TypeChecker *tc, const AstExpr *expr) {
                 HirExpr *deref = ARENA_NEW(tc->arena, HirExpr);
                 deref->kind = HIR_EXPR_DEREF;
                 deref->span = expr->member.object->span;
-                deref->type = obj->type->pointee;
+                deref->type = obj->type->kind == HIR_TY_ARRAY ? obj->type->array.elem : obj->type->pointee;
                 deref->is_lvalue = true;
                 deref->unary.op = TOKEN_STAR;
                 deref->unary.operand = obj;
@@ -1788,15 +1787,9 @@ static HirExpr *check_expr_kind(TypeChecker *tc, const AstExpr *expr) {
                     }
                 }
                 if (from->kind == HIR_TY_POINTER || from->kind == HIR_TY_ARRAY) {
-                    const HirType *pointee = from->kind == HIR_TY_ARRAY ? from->array.elem : from->pointee;
-                    if (pointee->is_const && !is_ptr_to_const(target)) {
-                        snprintf(msg, sizeof(msg), "cannot cast `%s` to `%s`: this discards `const`", fbuf, tbuf);
-                        diag_emit(tc->diag, DIAG_ERROR, expr->span, msg,
-                                  "a shared (`const`) borrow cannot become a mutable one");
-                        return out;
-                    }
-                    // Lowered to MIR as a copy (ownership moves with it), or as a shared
-                    // borrow when it only adds `const`
+                    // Lowered to MIR as a copy (ownership moves with it), or as a shared borrow
+                    // when it only adds `const`. A cast that drops `const` is trusted, but the
+                    // result still borrows what the `const` pointer did.
                     out->kind = HIR_EXPR_CAST;
                     out->type = target;
                     out->unary.operand = operand;

@@ -139,9 +139,17 @@ static void lower_cond(MirBuilder *b, const HirExpr *cond, MirBlockId then_bb,
 // Lowers a pointer that is about to be dereferenced or called to a local that holds it
 static MirLocalId lower_pointer_to_local(MirBuilder *b, const HirExpr *ptr) {
     MirOperand op = lower_expr_to_operand(b, ptr);
-    if (op.kind == MIR_OP_COPY && !op.place.deref && !op.place.field) return op.place.local;
+    HirType *ty = ptr->type;
+    if (ty->kind == HIR_TY_ARRAY) {   // `*arr`, `arr->x`: copying an array gives its address
+        ty = ARENA_NEW(b->arena, HirType);
+        ty->kind = HIR_TY_POINTER;
+        ty->size = ty->align = 8;
+        ty->pointee = ptr->type->array.elem;
+    } else if (op.kind == MIR_OP_COPY && !op.place.deref && !op.place.field) {
+        return op.place.local;
+    }
     // `*s.p` / `**pp`: copy the pointer into a borrow temp, which reads it without moving it
-    MirLocalId tmp = mir_new_temp(b, ptr->type, ptr->span);
+    MirLocalId tmp = mir_new_temp(b, ty, ptr->span);
     b->body->locals[tmp].is_borrow = true;
     mir_push_stmt(b, (MirStmt){
         .kind = MIR_STMT_ASSIGN,
@@ -1081,6 +1089,7 @@ static void lower_stmt(MirBuilder *b, const HirStmt *stmt) {
 
 static void infer_borrowed_args(MirModule *mir, Arena *arena);
 static bool is_malloc_call(MirRvalue rhs);
+static bool is_free_call(MirRvalue rhs);
 
 MirModule *mir_lower_hir(const HirModule *hir, Arena *mir_arena,
                          StringInterner *interner, DiagEngine *diag) {
@@ -1346,6 +1355,7 @@ typedef struct {
     const HirGlobal *globals;
     int global_count;
     bool *reported;          // Per slot: report each slot's first error only
+    const bool *never_null;  // Per global: a pointer that is never null, see find_never_null
     bool emit_errors;
 } CheckCtx;
 
@@ -1382,6 +1392,11 @@ static SlotInfo join_slot(SlotInfo a, SlotInfo b) {
             out.prov = order[i];
             out.target_local = from->target_local;
             out.in_array = from->in_array;
+        }
+        // Null on one path and owning memory on the other: it owns whatever there is
+        if ((a.prov == PROV_HEAP && b.prov == PROV_UNKNOWN && b.null == NULL_IS && b.state == STATE_INIT) ||
+            (b.prov == PROV_HEAP && a.prov == PROV_UNKNOWN && a.null == NULL_IS && a.state == STATE_INIT)) {
+            out.prov = PROV_HEAP;
         }
     }
     if (a.null != b.null) {
@@ -1659,6 +1674,7 @@ static bool null_from_global(const CheckCtx *cx, SlotInfo *fresh, MirOperand op,
     if (!type_is_pointer(op.type)) return false;
     const HirGlobal *global = find_global(cx, cx->body->locals[op.place.local].global);
     if (!global || is_constant_pointer(global, op)) return false;
+    if (cx->never_null[global - cx->globals]) return false;
     fresh->null = NULL_MAYBE;
     fresh->null_span = span;
     fresh->null_fn = NULL;
@@ -2879,6 +2895,31 @@ static bool loan_holders(const BorrowCk *bc, uint32_t b, int i, const uint64_t *
     return any;
 }
 
+// `free((char *)view)`, where the owner of the memory still has it and would free it again.
+// Memory that only a temporary owned, as in `const char *s = malloc(n);`, is not freed twice.
+static void check_borrowed_free(BorrowCk *bc, const MirStmt *st, const SlotInfo *slots) {
+    if (st->kind != MIR_STMT_ASSIGN || st->assign.rhs.kind != MIR_RV_CALL) return;
+    if (!is_free_call(st->assign.rhs) || st->assign.rhs.call.arg_count < 1) return;
+    MirOperand arg = st->assign.rhs.call.args[0];
+    if (arg.kind != MIR_OP_COPY || arg.place.deref) return;
+    uint32_t s = slot_of_place(bc->t, arg.place);
+    if (s == NO_SLOT || slots[s].state != STATE_INIT || slots[s].prov == PROV_HEAP_BORROW) return;
+    const uint64_t *held = holds(bc, bc->cur, s);
+    for (uint32_t l = 0; l < bc->n_loans; l++) {
+        const Loan *loan = &bc->loans[l];
+        uint32_t owner = loan->place.key;
+        if (!bit_get(held, l) || !loan->place.deref || owner == s || bc->loan_reported[l]) continue;
+        if (slots[owner].prov != PROV_HEAP || slots[owner].state != STATE_INIT) continue;
+        if (owner < bc->t->n_locals && bc->body->locals[owner].is_temp) continue;
+        char msg[320];
+        snprintf(msg, sizeof(msg), "cannot free `%s`: it borrows from `%s`, which owns the memory",
+                 slot_name(bc->body, bc->t, s), slot_name(bc->body, bc->t, owner));
+        diag_emit(bc->diag, DIAG_ERROR, st->span, msg, "free the owner instead");
+        bc->loan_reported[l] = true;
+        return;
+    }
+}
+
 // Check statement `i` of block `b` against every loan that is still alive after it,
 // then advance the held-loan state past it.
 static void borrow_check_stmt(BorrowCk *bc, uint32_t b, int i, const SlotInfo *slots) {
@@ -2945,12 +2986,17 @@ static void borrow_check_stmt(BorrowCk *bc, uint32_t b, int i, const SlotInfo *s
                 if ((int32_t)l == created || bc->loan_reported[l]) continue;
                 const Loan *loan = &bc->loans[l];
                 if (!places_overlap(acc->place, loan->place) || !access_conflicts(acc->kind, loan->mut)) continue;
+                // A temporary is set again on each pass of a loop. That frees nothing, so what
+                // the last pass borrowed through it is still there.
+                if (acc->kind == ACC_WRITE && acc->place.deref && loan->place.deref &&
+                    acc->place.key < bc->body->local_count && bc->body->locals[acc->place.key].is_temp) continue;
                 if (!loan_holders(bc, b, i, defs, l, holders)) continue;
                 report_conflict(bc, acc, l, st->span, b, i, holders);
                 reported = true;
             }
         }
         free(list.items);
+        check_borrowed_free(bc, st, slots);
     }
 
     holds_transfer(bc, bc->cur, st, created);
@@ -3055,6 +3101,10 @@ static void apply_null_tests(SlotInfo *slots, const NullTest *tests, int n, bool
         SlotInfo *si = &slots[tests[k].slot];
         if (si->state == STATE_BOTTOM) continue;
         if (tests[k].nonnull_if_true == then_edge) {
+            if (si->null == NULL_IS) {   // Never taken, as far as is known: `p = 0; if (p)`
+                *si = (SlotInfo){ .state = STATE_BOTTOM };
+                continue;
+            }
             si->null = NULL_NONNULL;
             si->null_span = (Span){0};
             si->null_fn = NULL;
@@ -3728,7 +3778,89 @@ static void infer_borrowed_args(MirModule *mir, Arena *arena) {
     mir->flows = flows;
 }
 
-static void mir_check_body(const MirModule *mir, const MirBody *body, DiagEngine *diag) {
+// ----------------------------------------------------------------------------
+// Global pointers that are never null
+// ----------------------------------------------------------------------------
+//
+// `static void *(*allocate)(size_t) = malloc;` starts out set, and only this file can change
+// it. If nothing here takes its address or stores a value in it that may be null, it needs
+// no check before it is used.
+
+// Whether temp `op` is the address of a global itself, rather than what is stored there
+static void forget_global_operand(const CheckCtx *cx, bool *never_null, MirOperand op) {
+    if (op.kind != MIR_OP_COPY || op.place.deref) return;
+    const HirGlobal *g = find_global(cx, cx->body->locals[op.place.local].global);
+    if (g) never_null[g - cx->globals] = false;
+}
+
+// Drops the globals whose address `st` passes on: they may be set from anywhere
+static void forget_global_addresses(const CheckCtx *cx, bool *never_null, const MirStmt *st) {
+    if (st->kind != MIR_STMT_ASSIGN) return;
+    const MirRvalue *rhs = &st->assign.rhs;
+    switch (rhs->kind) {
+        case MIR_RV_USE:   forget_global_operand(cx, never_null, rhs->use); break;
+        case MIR_RV_CAST:  forget_global_operand(cx, never_null, rhs->cast_from); break;
+        case MIR_RV_UNARY: forget_global_operand(cx, never_null, rhs->unary.operand); break;
+        case MIR_RV_REF:
+            forget_global_operand(cx, never_null, (MirOperand){
+                .kind = MIR_OP_COPY, .place = { .local = rhs->ref_place.local }
+            });
+            break;
+        case MIR_RV_BINARY:
+            forget_global_operand(cx, never_null, rhs->binary.lhs);
+            forget_global_operand(cx, never_null, rhs->binary.rhs);
+            break;
+        case MIR_RV_VA_START:
+        case MIR_RV_VA_ARG: forget_global_operand(cx, never_null, rhs->va_ap); break;
+        case MIR_RV_CALL:
+            for (int a = 0; a < rhs->call.arg_count; a++) forget_global_operand(cx, never_null, rhs->call.args[a]);
+            break;
+        case MIR_RV_GLOBAL_ADDR:
+        case MIR_RV_FUNC_ADDR:
+        case MIR_RV_ZERO:
+            break;
+    }
+}
+
+// The global in `never_null` that `st` stores to, or NULL
+static const HirGlobal *never_null_store(const CheckCtx *cx, const bool *never_null, const MirStmt *st) {
+    if (st->kind != MIR_STMT_ASSIGN || !st->assign.lhs.deref) return NULL;
+    const HirGlobal *g = find_global(cx, cx->body->locals[st->assign.lhs.local].global);
+    return g && never_null[g - cx->globals] ? g : NULL;
+}
+
+// Drops the global that `st` stores to if the value may be null
+static void forget_global_store(const CheckCtx *cx, bool *never_null, const SlotInfo *slots, const MirStmt *st) {
+    const HirGlobal *g = never_null_store(cx, never_null, st);
+    if (!g || slots[0].state == STATE_BOTTOM) return;
+    const MirRvalue *rhs = &st->assign.rhs;
+    SlotInfo value = {0};
+    if (rhs->kind == MIR_RV_USE && rhs->use.kind == MIR_OP_COPY && !rhs->use.place.deref) {
+        uint32_t s = slot_of_place(cx->t, rhs->use.place);
+        if (s != NO_SLOT) value = slots[s];
+    }
+    // `lhs.local` is a pointer temp, as the destination of the store would be
+    null_transfer(cx, slots, &value, st->assign.lhs.local, rhs, st->span);
+    if (value.null != NULL_NONNULL) never_null[g - cx->globals] = false;
+}
+
+// The same for each store in `bb`, which starts with the slots in state `in`
+static void forget_block_stores(const CheckCtx *cx, bool *never_null, const SlotInfo *in, const MirBasicBlock *bb) {
+    uint32_t n = cx->t->n_slots;
+    SlotInfo *cur = malloc(n * sizeof(SlotInfo));
+    memcpy(cur, in, n * sizeof(SlotInfo));
+    for (int s = 0; s < bb->stmt_count; s++) {
+        forget_global_store(cx, never_null, cur, &bb->stmts[s]);
+        transfer_stmt(cx, cur, &bb->stmts[s]);
+        if (stmt_is_noreturn(&bb->stmts[s])) memset(cur, 0, n * sizeof(SlotInfo));
+    }
+    free(cur);
+}
+
+// Checks `body`. With `never_null_out`, reports nothing, and only clears the entries of the
+// globals that `body` may set to null.
+static void mir_check_body(const MirModule *mir, const MirBody *body, DiagEngine *diag, const bool *never_null,
+                           bool *never_null_out) {
     uint32_t n_blocks = body->block_count;
     if (n_blocks == 0 || body->local_count == 0) return;
 
@@ -3745,6 +3877,7 @@ static void mir_check_body(const MirModule *mir, const MirBody *body, DiagEngine
         .globals = mir->globals,
         .global_count = mir->global_count,
         .reported = calloc(n_slots, sizeof(bool)),
+        .never_null = never_null,
         .emit_errors = false
     };
 
@@ -3808,6 +3941,15 @@ static void mir_check_body(const MirModule *mir, const MirBody *body, DiagEngine
         }
     }
 
+    if (never_null_out) {
+        for (uint32_t b = 0; b < n_blocks; b++) forget_block_stores(&cx, never_null_out, in_state[b], &body->blocks[b]);
+        free(in_state);
+        free(out_state);
+        free(cx.reported);
+        slot_table_free(&table);
+        return;
+    }
+
     // Final diagnostic pass using converged fixed-point states
     cx.emit_errors = true;
     BorrowCk *bc = borrow_ck_new(body, &table, mir->flows, diag);
@@ -3833,10 +3975,61 @@ static void mir_check_body(const MirModule *mir, const MirBody *body, DiagEngine
     slot_table_free(&table);
 }
 
-void mir_check_safety(const MirModule *mir, DiagEngine *diag) {
-    for (int i = 0; i < mir->body_count; i++) {
-        mir_check_body(mir, mir->bodies[i], diag);
+// Finds the global pointers that are never null: one entry per global, which the caller frees
+static bool *find_never_null(const MirModule *mir, DiagEngine *diag) {
+    int n = mir->global_count;
+    bool *never_null = calloc((size_t)n + 1, sizeof(bool));
+    bool any = false;
+    for (int i = 0; i < n; i++) {
+        const HirGlobal *g = &mir->globals[i];
+        never_null[i] = g->is_static && !g->is_extern && type_is_pointer(g->type) && g->init_count > 0;
+        any = any || never_null[i];
     }
+    if (!any) return never_null;
+
+    // `T **where = &pointer;`
+    for (int i = 0; i < n; i++) {
+        const HirGlobal *g = &mir->globals[i];
+        for (int k = 0; k < g->init_count; k++) {
+            if (g->inits[k].kind != HIR_INIT_ADDR) continue;
+            for (int j = 0; j < n; j++) {
+                if (mir->globals[j].link_name == g->inits[k].str_val) never_null[j] = false;
+            }
+        }
+    }
+    bool *stores = calloc((size_t)mir->body_count + 1, sizeof(bool));
+    for (int i = 0; i < mir->body_count; i++) {
+        const MirBody *body = mir->bodies[i];
+        CheckCtx cx = { .body = body, .globals = mir->globals, .global_count = n };
+        for (uint32_t b = 0; b < body->block_count; b++) {
+            for (int s = 0; s < body->blocks[b].stmt_count; s++) {
+                const MirStmt *st = &body->blocks[b].stmts[s];
+                forget_global_addresses(&cx, never_null, st);
+                stores[i] = stores[i] || never_null_store(&cx, never_null, st);
+            }
+        }
+    }
+
+    // One such pointer may be set from another, so go on until none is dropped
+    for (bool changed = true; changed;) {
+        bool *before = malloc((size_t)n);
+        memcpy(before, never_null, (size_t)n);
+        for (int i = 0; i < mir->body_count; i++) {
+            if (stores[i]) mir_check_body(mir, mir->bodies[i], diag, before, never_null);
+        }
+        changed = memcmp(before, never_null, (size_t)n) != 0;
+        free(before);
+    }
+    free(stores);
+    return never_null;
+}
+
+void mir_check_safety(const MirModule *mir, DiagEngine *diag) {
+    bool *never_null = find_never_null(mir, diag);
+    for (int i = 0; i < mir->body_count; i++) {
+        mir_check_body(mir, mir->bodies[i], diag, never_null, NULL);
+    }
+    free(never_null);
 }
 
 // ============================================================================
