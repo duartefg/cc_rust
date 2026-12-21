@@ -8,7 +8,7 @@
 #include <stdbool.h>
 
 // ============================================================================
-// 1. C TYPES (integers, floats, void, struct T, pointers T*, arrays T[N], typedefs)
+// 1. C TYPES (integers, floats, void, struct/union T, pointers, arrays, functions, typedefs)
 // ============================================================================
 
 typedef enum {
@@ -19,24 +19,36 @@ typedef enum {
     TYPE_LONG,         // `long` and `long long`: both 64 bits on x86_64
     TYPE_FLOAT,
     TYPE_DOUBLE,
-    TYPE_STRUCT,
+    TYPE_STRUCT,       // `struct T` or `union T`
     TYPE_POINTER,
     TYPE_ARRAY,
+    TYPE_FUNCTION,     // `int (int, char *)`: only behind a pointer, or naming a function
     TYPE_TYPEDEF_NAME
 } AstTypeKind;
+
+struct AstExpr;
+struct AstField;
 
 typedef struct AstType {
     AstTypeKind kind;
     bool is_const;
     bool is_unsigned;              // Integer kinds only
+    bool is_union;                 // TYPE_STRUCT: `union T`
     union {
-        InternedStr struct_name;   // TYPE_STRUCT
+        InternedStr struct_name;   // TYPE_STRUCT: the tag (made up for an anonymous one)
         InternedStr typedef_name;  // TYPE_TYPEDEF_NAME
         struct AstType *pointee;   // TYPE_POINTER
         struct {
             struct AstType *elem;
-            int length;            // Fixed array length (e.g. 10 in `int arr[10]`)
+            struct AstExpr *length; // Constant expression (e.g. `10` in `int arr[10]`)
+            long long cached_length; // Set by the type checker on first use; 0 before
         } array;
+        struct {
+            struct AstType *ret;
+            struct AstField *params;  // Names may be NULL outside a definition
+            int param_count;
+            bool is_variadic;
+        } func;
     };
 } AstType;
 
@@ -167,6 +179,7 @@ typedef struct AstStmt {
         struct {
             struct AstStmt **stmts;
             int stmt_count;
+            bool is_decl_group;   // `int a, b;`: declarations that share the enclosing scope
         } block;
 
         struct {
@@ -213,35 +226,44 @@ typedef struct AstStmt {
 // 4. TOP-LEVEL DECLARATIONS (Functions, Structs & Typedefs)
 // ============================================================================
 
-typedef struct {
+// A struct or union member, or a function parameter
+typedef struct AstField {
     AstType *type;
-    InternedStr name;
+    InternedStr name;      // NULL for an unnamed parameter or bit-field
     Span span;
+    AstExpr *bit_width;    // Members only: the width of a bit-field, else NULL
 } AstField;
 
 typedef enum {
     DECL_FUNCTION,
-    DECL_STRUCT,
+    DECL_STRUCT,      // A struct or union definition
     DECL_TYPEDEF,
     DECL_VAR          // Global variable
 } AstDeclKind;
+
+typedef enum {
+    STORAGE_NONE,
+    STORAGE_EXTERN,
+    STORAGE_STATIC
+} AstStorage;
 
 typedef struct AstDecl {
     AstDeclKind kind;
     InternedStr name;
     Span span;
+    AstStorage storage;    // DECL_FUNCTION, DECL_VAR
+    InternedStr asm_name;  // DECL_FUNCTION: symbol from `__asm__("name")`, else NULL
     union {
         struct {
-            AstType *return_type;
-            AstField *params;
-            int param_count;
-            bool is_variadic;  // Declared with a trailing `...`
-            AstStmt *body;
+            AstType *type;     // TYPE_FUNCTION
+            AstStmt *body;     // NULL for a declaration
         } func;
 
         struct {
             AstField *fields;
             int field_count;
+            bool is_union;
+            bool is_anonymous; // `struct { ... }`: `name` is made up
         } struct_decl;
 
         AstType *typedef_target;
@@ -282,6 +304,11 @@ typedef struct {
     bool too_deep;                   // PARSER_MAX_NESTING was exceeded: parsing has stopped
 
     ArenaVec typedefs;   // InternedStr names declared with `typedef`
+    ArenaVec pending;    // AstDecl *: struct definitions met inside a declaration
+    int anon_count;      // Anonymous structs and unions so far, to name them
+
+    Token next;          // One token of lookahead past `current`, when has_next
+    bool has_next;
 } Parser;
 
 void parser_init(Parser *p, Preprocessor *pp, Arena *arena,

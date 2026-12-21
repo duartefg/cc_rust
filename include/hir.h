@@ -22,24 +22,30 @@ typedef enum {
     HIR_TY_DOUBLE,
     HIR_TY_POINTER,
     HIR_TY_ARRAY,
-    HIR_TY_STRUCT
+    HIR_TY_STRUCT,  // A struct or a union
+    HIR_TY_FUNC     // A function type; values only point to one (`int (*)(int)`)
 } HirTypeKind;
 
 typedef struct HirType HirType;
 
 typedef struct {
-    InternedStr name;
+    InternedStr name;   // NULL for an unnamed bit-field
     HirType *type;
-    size_t offset;      // Byte offset inside the struct
+    size_t offset;      // Byte offset inside the struct (a bit-field's storage unit)
+    int bit_width;      // Bit-fields: their width, else 0
+    int bit_offset;     // Bit-fields: the first bit inside the unit at `offset`
     Span span;
 } HirField;
 
 typedef struct {
-    InternedStr name;
+    InternedStr name;   // The tag; made up for an anonymous struct
     HirField *fields;
     int field_count;
     size_t size;        // Total byte size including alignment padding
     size_t align;       // Required alignment in bytes
+    bool is_union;      // All fields at offset 0
+    bool is_anonymous;
+    bool is_defined;    // A definition `struct T { ... }` was seen
     bool is_complete;   // True once body has been resolved
     Span span;
 } HirStructDef;
@@ -57,6 +63,12 @@ struct HirType {
             HirType *elem;
             int length;
         } array;                   // HIR_TY_ARRAY
+        struct {
+            HirType *ret;
+            HirType **params;      // Adjusted: arrays and functions become pointers
+            int param_count;
+            bool is_variadic;
+        } func;                    // HIR_TY_FUNC
     };
 };
 
@@ -134,6 +146,7 @@ typedef struct HirExpr {
 
         struct {
             InternedStr func_name;
+            InternedStr link_name; // The symbol to call: `func_name` unless `__asm__` renamed it
             struct HirExpr **args;
             int arg_count;
             int fixed_arg_count;   // Args past this index were passed through `...`
@@ -174,6 +187,7 @@ typedef struct HirStmt {
         struct {
             struct HirStmt **stmts;
             int stmt_count;
+            bool is_decl_group;   // `int a, b;`: no scope of its own
         } block;
 
         struct {
@@ -219,6 +233,8 @@ typedef struct {
 
 typedef struct {
     InternedStr name;
+    InternedStr link_name; // Its symbol: `name` unless `__asm__("...")` renamed it
+    bool is_static;        // Internal linkage: no `.globl`
     HirType *return_type;
     HirParam *params;
     int param_count;
@@ -238,6 +254,8 @@ typedef enum {
 typedef struct {
     InternedStr name;
     HirType *type;
+    bool is_extern;       // Declared only (`extern int x;`): defined elsewhere
+    bool is_static;       // Internal linkage: no `.globl`
     HirInitKind init_kind;
     long long int_val;
     double float_val;

@@ -645,7 +645,8 @@ static void emit_stmt(CodegenCtx *cg, MirStmt stmt) {
 
             // %al = number of vector registers used, as variadic callees like printf() expect
             fprintf(cg->out, "    movl $%d, %%eax\n", sse_used);
-            fprintf(cg->out, "    call %s@PLT\n", rhs.call.func_name);
+            fprintf(cg->out, "    call %s@PLT\n",
+                    rhs.call.link_name ? rhs.call.link_name : rhs.call.func_name);
 
             int cleanup = 8 * stack_argc + (needs_pad ? 8 : 0);
             if (cleanup > 0) {
@@ -726,9 +727,10 @@ static void emit_function(CodegenCtx *cg, const MirBody *body) {
     }
     cg->frame_size = (int)align_up_16((size_t)current_offset);
 
-    fprintf(cg->out, "    .globl %s\n", body->name);
-    fprintf(cg->out, "    .type %s, @function\n", body->name);
-    fprintf(cg->out, "%s:\n", body->name);
+    const char *sym = body->link_name;
+    if (!body->is_static) fprintf(cg->out, "    .globl %s\n", sym);
+    fprintf(cg->out, "    .type %s, @function\n", sym);
+    fprintf(cg->out, "%s:\n", sym);
     fprintf(cg->out, "    pushq %%rbp\n");
     fprintf(cg->out, "    movq %%rsp, %%rbp\n");
     if (cg->frame_size > 0) {
@@ -794,20 +796,22 @@ static void emit_function(CodegenCtx *cg, const MirBody *body) {
     fprintf(cg->out, ".L_%s_epilogue:\n", body->name);
     fprintf(cg->out, "    leave\n");
     fprintf(cg->out, "    ret\n");
-    fprintf(cg->out, "    .size %s, .-%s\n\n", body->name, body->name);
+    fprintf(cg->out, "    .size %s, .-%s\n\n", sym, sym);
 
     free(cg->local_offsets);
 }
 
 // A global variable: zero-filled ones go in `.bss`, the rest in `.data`
+// `extern` declarations take no space here: the linker finds them elsewhere.
 static void emit_global(FILE *out, const HirGlobal *g) {
     const HirType *ty = g->type;
+    if (g->is_extern) return;
     if (g->init_kind == HIR_INIT_ZERO) {
         fprintf(out, "    .bss\n");
     } else {
         fprintf(out, "    .data\n");
     }
-    fprintf(out, "    .globl %s\n", g->name);
+    if (!g->is_static) fprintf(out, "    .globl %s\n", g->name);
     fprintf(out, "    .align %zu\n", ty->align > 0 ? ty->align : 1);
     fprintf(out, "    .type %s, @object\n", g->name);
     fprintf(out, "    .size %s, %zu\n", g->name, ty->size);

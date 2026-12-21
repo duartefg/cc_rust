@@ -16,7 +16,8 @@ typedef struct {
     SymbolKind kind;
     HirType *type;
     uint32_t local_id;
-    HirFunction *func_def; // For SYM_FUNC
+    HirFunction *func_def; // For SYM_FUNC: its first declaration, which calls use
+    bool is_defined;       // SYM_FUNC: a definition (with a body) was seen
     bool is_global;        // SYM_VAR declared at file scope
     Span span;
 } Symbol;
@@ -73,6 +74,10 @@ typedef struct {
     int switch_depth;
 } TypeChecker;
 
+typedef struct ConstVal ConstVal;
+static bool eval_const(const HirExpr *e, ConstVal *out, const char **why);
+static HirExpr *check_expr(TypeChecker *tc, const AstExpr *expr);
+
 static size_t align_up_sz(size_t val, size_t align) {
     if (align == 0) return val;
     return (val + (align - 1)) & ~(align - 1);
@@ -121,6 +126,15 @@ static bool types_equal(const HirType *a, const HirType *b) {
     if (a->kind == HIR_TY_STRUCT) return a->struct_def == b->struct_def;
     if (a->kind == HIR_TY_ARRAY) {
         return a->array.length == b->array.length && types_equal(a->array.elem, b->array.elem);
+    }
+    if (a->kind == HIR_TY_FUNC) {
+        if (a->func.param_count != b->func.param_count || a->func.is_variadic != b->func.is_variadic ||
+            !types_equal(a->func.ret, b->func.ret)) {
+            return false;
+        }
+        for (int i = 0; i < a->func.param_count; i++) {
+            if (!types_equal(a->func.params[i], b->func.params[i])) return false;
+        }
     }
     return true;
 }
@@ -304,11 +318,35 @@ static void format_type_name_unqual(const HirType *t, char *buf, size_t cap) {
         case HIR_TY_LONG:   snprintf(buf, cap, "%slong", t->is_unsigned ? "unsigned " : ""); break;
         case HIR_TY_FLOAT:  snprintf(buf, cap, "float"); break;
         case HIR_TY_DOUBLE: snprintf(buf, cap, "double"); break;
-        case HIR_TY_STRUCT: snprintf(buf, cap, "struct %s", t->struct_def->name); break;
+        case HIR_TY_STRUCT:
+            if (t->struct_def->is_anonymous) snprintf(buf, cap, "%s", t->struct_def->name);
+            else snprintf(buf, cap, "%s %s", t->struct_def->is_union ? "union" : "struct", t->struct_def->name);
+            break;
+        case HIR_TY_FUNC:
         case HIR_TY_POINTER: {
-            char inner[128];
-            format_type_name(t->pointee, inner, sizeof(inner));
-            snprintf(buf, cap, "%s*", inner);
+            // A function type prints as C writes it: `int (*)(char*, int)` for a pointer
+            const HirType *fn = t->kind == HIR_TY_FUNC ? t
+                              : t->pointee && t->pointee->kind == HIR_TY_FUNC ? t->pointee : NULL;
+            if (!fn) {
+                char inner[128];
+                format_type_name(t->pointee, inner, sizeof(inner));
+                snprintf(buf, cap, "%s*", inner);
+                break;
+            }
+            char ret[128], params[256] = "";
+            size_t len = 0;
+            format_type_name(fn->func.ret, ret, sizeof(ret));
+            for (int i = 0; i < fn->func.param_count && len < sizeof(params); i++) {
+                char one[128];
+                format_type_name(fn->func.params[i], one, sizeof(one));
+                len += (size_t)snprintf(params + len, sizeof(params) - len, "%s%s", i ? ", " : "", one);
+            }
+            if (fn->func.is_variadic && len < sizeof(params)) {
+                snprintf(params + len, sizeof(params) - len, "%s...", fn->func.param_count ? ", " : "");
+            } else if (fn->func.param_count == 0) {
+                snprintf(params, sizeof(params), "void");
+            }
+            snprintf(buf, cap, "%s %s(%s)", ret, t == fn ? "" : "(*)", params);
             break;
         }
         case HIR_TY_ARRAY: {
@@ -377,7 +415,42 @@ static HirStructDef *find_struct(TypeChecker *tc, InternedStr name) {
     return NULL;
 }
 
+// A struct tag, incomplete until its definition is laid out. `struct T *p` may name a
+// tag that is defined later or never, as in C.
+static HirStructDef *declare_struct(TypeChecker *tc, InternedStr name, bool is_union, Span span) {
+    HirStructDef *sdef = ARENA_NEW(tc->arena, HirStructDef);
+    sdef->name = name;
+    sdef->is_union = is_union;
+    sdef->span = span;
+    ARENA_VEC_PUSH(tc->arena, tc->structs, HirStructDef *) = sdef;
+    return sdef;
+}
+
 static HirType *resolve_ast_type(TypeChecker *tc, const AstType *ast_ty, Span span);
+static long long array_length(TypeChecker *tc, const AstType *ast_ty, Span span);
+
+// Types whose values have no size: a struct that is not (yet) defined, or a function
+static bool is_incomplete(const HirType *t) {
+    return (t->kind == HIR_TY_STRUCT && !t->struct_def->is_complete) || t->kind == HIR_TY_FUNC;
+}
+
+static void report_incomplete(TypeChecker *tc, const HirType *t, Span span, const char *label) {
+    char tbuf[160], msg[256];
+    format_type_name(t, tbuf, sizeof(tbuf));
+    if (t->kind == HIR_TY_FUNC) {
+        snprintf(msg, sizeof(msg), "`%s` is a function type, which has no values", tbuf);
+    } else {
+        snprintf(msg, sizeof(msg), "`%s` is an incomplete type", tbuf);
+    }
+    diag_emit(tc->diag, DIAG_ERROR, span, msg, label);
+}
+
+// C adjusts a parameter declared as an array or a function to a pointer
+static HirType *adjust_param_type(TypeChecker *tc, HirType *t) {
+    if (t->kind == HIR_TY_ARRAY) return make_pointer_type(tc->arena, t->array.elem, false);
+    if (t->kind == HIR_TY_FUNC) return make_pointer_type(tc->arena, t, false);
+    return t;
+}
 
 // Typedefs are declared before struct layouts are computed, so a type resolved at the
 // `typedef` would keep a struct's size as 0. Resolving again on each use sees the
@@ -418,12 +491,42 @@ static HirType *resolve_ast_type(TypeChecker *tc, const AstType *ast_ty, Span sp
 
         case TYPE_ARRAY: {
             HirType *elem = resolve_ast_type(tc, ast_ty->array.elem, span);
-            if (ast_ty->array.length <= 0) {
-                diag_emit(tc->diag, DIAG_ERROR, span,
-                          "array size must be greater than zero", "invalid array length");
+            if (elem->kind == HIR_TY_ERROR) return elem;
+            if (elem->kind == HIR_TY_VOID || is_incomplete(elem)) {
+                report_incomplete(tc, elem, span, "array elements need a complete type");
                 return tc->ty_error;
             }
-            return make_array_type(tc->arena, elem, ast_ty->array.length);
+            long long length = array_length(tc, ast_ty, span);
+            if (length <= 0) return tc->ty_error;
+            return make_array_type(tc->arena, elem, (int)length);
+        }
+
+        case TYPE_FUNCTION: {
+            HirType *fn = ARENA_NEW(tc->arena, HirType);
+            fn->kind = HIR_TY_FUNC;
+            fn->align = 1;
+            fn->func.ret = resolve_ast_type(tc, ast_ty->func.ret, span);
+            if (fn->func.ret->kind == HIR_TY_ARRAY || fn->func.ret->kind == HIR_TY_FUNC) {
+                diag_emit(tc->diag, DIAG_ERROR, span,
+                          fn->func.ret->kind == HIR_TY_ARRAY ? "a function cannot return an array"
+                                                             : "a function cannot return a function",
+                          "return a pointer instead");
+                fn->func.ret = tc->ty_error;
+            }
+            fn->func.param_count = ast_ty->func.param_count;
+            fn->func.is_variadic = ast_ty->func.is_variadic;
+            fn->func.params = ARENA_ARRAY(tc->arena, HirType *, (size_t)(fn->func.param_count + 1));
+            for (int i = 0; i < fn->func.param_count; i++) {
+                const AstField *param = &ast_ty->func.params[i];
+                HirType *pty = adjust_param_type(tc, resolve_ast_type(tc, param->type, param->span));
+                if (pty->kind == HIR_TY_VOID) {
+                    diag_emit(tc->diag, DIAG_ERROR, param->span, "a parameter cannot have type `void`",
+                              "invalid parameter type");
+                    pty = tc->ty_error;
+                }
+                fn->func.params[i] = pty;
+            }
+            return fn;
         }
 
         case TYPE_TYPEDEF_NAME: {
@@ -441,9 +544,12 @@ static HirType *resolve_ast_type(TypeChecker *tc, const AstType *ast_ty, Span sp
         case TYPE_STRUCT: {
             HirStructDef *sdef = find_struct(tc, ast_ty->struct_name);
             if (!sdef) {
-                char msg[128];
-                snprintf(msg, sizeof(msg), "use of undeclared struct `struct %s`", ast_ty->struct_name);
-                diag_emit(tc->diag, DIAG_ERROR, span, msg, "unknown struct type");
+                sdef = declare_struct(tc, ast_ty->struct_name, ast_ty->is_union, span);
+            } else if (sdef->is_union != ast_ty->is_union) {
+                char msg[160];
+                snprintf(msg, sizeof(msg), "`%s` is declared as a %s, not a %s", ast_ty->struct_name,
+                         sdef->is_union ? "union" : "struct", ast_ty->is_union ? "union" : "struct");
+                diag_emit(tc->diag, DIAG_ERROR, span, msg, "wrong tag kind");
                 return tc->ty_error;
             }
             HirType *st = ARENA_NEW(tc->arena, HirType);
@@ -630,6 +736,13 @@ static HirExpr *check_expr(TypeChecker *tc, const AstExpr *expr) {
                 diag_emit(tc->diag, DIAG_ERROR, expr->span, msg, "not found in this scope");
                 return out;
             }
+            if (sym->kind == SYM_FUNC) {
+                char msg[160];
+                snprintf(msg, sizeof(msg), "function `%s` can only be called: function pointers are not supported yet",
+                         expr->ident);
+                diag_emit(tc->diag, DIAG_ERROR, expr->span, msg, "not called");
+                return out;
+            }
             out->kind = HIR_EXPR_VAR;
             out->type = sym->type;
             out->is_lvalue = (sym->kind == SYM_VAR && sym->type->kind != HIR_TY_ARRAY);
@@ -663,6 +776,10 @@ static HirExpr *check_expr(TypeChecker *tc, const AstExpr *expr) {
                     format_type_name(operand->type, ty_buf, sizeof(ty_buf));
                     snprintf(msg, sizeof(msg), "type `%s` cannot be dereferenced", ty_buf);
                     diag_emit(tc->diag, DIAG_ERROR, expr->span, msg, "cannot dereference non-pointer");
+                    return out;
+                }
+                if (operand->type->kind == HIR_TY_POINTER && is_incomplete(operand->type->pointee)) {
+                    report_incomplete(tc, operand->type->pointee, expr->span, "cannot dereference this pointer");
                     return out;
                 }
                 HirType *pointee = (operand->type->kind == HIR_TY_ARRAY)
@@ -779,6 +896,10 @@ static HirExpr *check_expr(TypeChecker *tc, const AstExpr *expr) {
                 HirType *ptr_ty = (lhs->type->kind == HIR_TY_ARRAY)
                                       ? make_pointer_type(tc->arena, lhs->type->array.elem, false)
                                       : lhs->type;
+                if (is_incomplete(ptr_ty->pointee)) {
+                    report_incomplete(tc, ptr_ty->pointee, expr->span, "pointer arithmetic needs the size");
+                    return out;
+                }
                 out->kind = HIR_EXPR_BINARY;
                 out->type = ptr_ty;
                 out->binary.op = op;
@@ -943,6 +1064,10 @@ static HirExpr *check_expr(TypeChecker *tc, const AstExpr *expr) {
             }
 
             HirStructDef *sdef = struct_ty->struct_def;
+            if (!sdef->is_complete) {
+                report_incomplete(tc, struct_ty, expr->member.object->span, "its members are not known here");
+                return out;
+            }
             HirField *matched_field = NULL;
             for (int i = 0; i < sdef->field_count; i++) {
                 if (sdef->fields[i].name == expr->member.field) {
@@ -956,6 +1081,13 @@ static HirExpr *check_expr(TypeChecker *tc, const AstExpr *expr) {
                 snprintf(msg, sizeof(msg), "no field `%s` on type `struct %s`",
                          expr->member.field, sdef->name);
                 diag_emit(tc->diag, DIAG_ERROR, expr->span, msg, "unknown field");
+                return out;
+            }
+
+            if (matched_field->bit_width) {
+                char msg[160];
+                snprintf(msg, sizeof(msg), "bit-field `%s` cannot be read or written yet", matched_field->name);
+                diag_emit(tc->diag, DIAG_ERROR, expr->span, msg, "bit-field access is not supported");
                 return out;
             }
 
@@ -1038,6 +1170,7 @@ static HirExpr *check_expr(TypeChecker *tc, const AstExpr *expr) {
             out->kind = HIR_EXPR_CALL;
             out->type = fn->return_type;
             out->call.func_name = fn_name;
+            out->call.link_name = fn->link_name;
             out->call.args = args;
             out->call.arg_count = expr->call.arg_count;
             out->call.fixed_arg_count = fn->param_count;
@@ -1200,6 +1333,10 @@ static HirExpr *check_expr(TypeChecker *tc, const AstExpr *expr) {
             HirType *ptr_ty = (arr->type->kind == HIR_TY_ARRAY)
                                   ? make_pointer_type(tc->arena, arr->type->array.elem, false)
                                   : arr->type;
+            if (is_incomplete(ptr_ty->pointee)) {
+                report_incomplete(tc, ptr_ty->pointee, expr->span, "cannot index this pointer");
+                return out;
+            }
 
             HirExpr *add = ARENA_NEW(tc->arena, HirExpr);
             add->kind = HIR_EXPR_BINARY;
@@ -1230,8 +1367,10 @@ static HirStmt *check_stmt(TypeChecker *tc, const AstStmt *stmt) {
 
     switch (stmt->kind) {
         case STMT_BLOCK: {
-            push_scope(tc);
+            bool scoped = !stmt->block.is_decl_group;
+            if (scoped) push_scope(tc);
             out->kind = HIR_STMT_BLOCK;
+            out->block.is_decl_group = !scoped;
             out->block.stmt_count = stmt->block.stmt_count;
             if (stmt->block.stmt_count > 0) {
                 out->block.stmts = ARENA_ARRAY(tc->arena, HirStmt *, (size_t)stmt->block.stmt_count);
@@ -1239,7 +1378,7 @@ static HirStmt *check_stmt(TypeChecker *tc, const AstStmt *stmt) {
                     out->block.stmts[i] = check_stmt(tc, stmt->block.stmts[i]);
                 }
             }
-            pop_scope(tc);
+            if (scoped) pop_scope(tc);
             return out;
         }
 
@@ -1248,6 +1387,14 @@ static HirStmt *check_stmt(TypeChecker *tc, const AstStmt *stmt) {
             if (var_ty->kind == HIR_TY_VOID) {
                 diag_emit(tc->diag, DIAG_ERROR, stmt->span,
                           "variable declared with incomplete type `void`", "cannot have type `void`");
+                var_ty = tc->ty_error;
+            } else if (var_ty->kind == HIR_TY_FUNC) {
+                diag_emit(tc->diag, DIAG_ERROR, stmt->span,
+                          "function declarations inside functions are not supported yet",
+                          "declare it at file scope");
+                var_ty = tc->ty_error;
+            } else if (is_incomplete(var_ty)) {
+                report_incomplete(tc, var_ty, stmt->span, "a variable needs a complete type");
                 var_ty = tc->ty_error;
             }
 
@@ -1502,7 +1649,7 @@ static HirStmt *check_stmt(TypeChecker *tc, const AstStmt *stmt) {
 // Global variables: constant initializers folded at compile time
 // ----------------------------------------------------------------------------
 
-typedef struct {
+typedef struct ConstVal {
     bool is_float;
     long long i;
     double f;
@@ -1669,6 +1816,138 @@ static bool eval_const(const HirExpr *e, ConstVal *out, const char **why) {
     return false;
 }
 
+// Evaluates the integer constant expression `e` for `what` ("array size", ...)
+static bool eval_int_constant(TypeChecker *tc, const AstExpr *e, const char *what, long long *out) {
+    HirExpr *h = check_expr(tc, e);
+    if (h->type->kind == HIR_TY_ERROR) return false;
+    char msg[128];
+    if (!is_integer_type(h->type)) {
+        snprintf(msg, sizeof(msg), "the %s must be an integer", what);
+        diag_emit(tc->diag, DIAG_ERROR, e->span, msg, "not an integer");
+        return false;
+    }
+    ConstVal v;
+    const char *why = NULL;
+    if (!eval_const(h, &v, &why)) {
+        snprintf(msg, sizeof(msg), "the %s must be a constant", what);
+        diag_emit(tc->diag, DIAG_ERROR, e->span, msg, why);
+        return false;
+    }
+    // An unsigned value above LLONG_MAX is negative here, and too large anyway
+    *out = v.i;
+    return true;
+}
+
+// The length of array type `ast_ty`, a constant expression. Computed on first use and
+// kept in the AST, since a typedef is resolved again at each use; -1 after an error.
+static long long array_length(TypeChecker *tc, const AstType *ast_ty, Span span) {
+    if (ast_ty->array.cached_length) return ast_ty->array.cached_length;
+    long long n = -1;
+    if (!ast_ty->array.length) {
+        diag_emit(tc->diag, DIAG_ERROR, span, "an array needs a size here", "missing array size");
+    } else if (eval_int_constant(tc, ast_ty->array.length, "array size", &n)) {
+        if (n <= 0) {
+            diag_emit(tc->diag, DIAG_ERROR, ast_ty->array.length->span,
+                      "array size must be greater than zero", "invalid array length");
+            n = -1;
+        } else if (n > 0x7fffffff) {
+            diag_emit(tc->diag, DIAG_ERROR, ast_ty->array.length->span, "array is too large",
+                      "the limit is 2147483647 elements");
+            n = -1;
+        }
+    }
+    ((AstType *)ast_ty)->array.cached_length = n;
+    return n;
+}
+
+// The width of bit-field `af` of type `fty`, or -1 after an error
+static int bit_field_width(TypeChecker *tc, const AstField *af, const HirType *fty) {
+    char msg[192];
+    if (!is_integer_type(fty)) {
+        char tbuf[128];
+        format_type_name(fty, tbuf, sizeof(tbuf));
+        snprintf(msg, sizeof(msg), "a bit-field must have an integer type, not `%s`", tbuf);
+        diag_emit(tc->diag, DIAG_ERROR, af->span, msg, "invalid bit-field type");
+        return -1;
+    }
+    long long w;
+    if (!eval_int_constant(tc, af->bit_width, "bit-field width", &w)) return -1;
+    if (w < 0 || w > (long long)fty->size * 8) {
+        snprintf(msg, sizeof(msg), "a bit-field of this type must be 0 to %d bits wide", (int)fty->size * 8);
+        diag_emit(tc->diag, DIAG_ERROR, af->bit_width->span, msg, "invalid width");
+        return -1;
+    }
+    if (w == 0 && af->name) {
+        diag_emit(tc->diag, DIAG_ERROR, af->bit_width->span, "a named bit-field cannot have zero width",
+                  "invalid width");
+        return -1;
+    }
+    return (int)w;
+}
+
+// Lays out struct or union `sdef` from its definition `d`, as gcc does on x86-64: each
+// member at the next multiple of its alignment, and each bit-field in the next bits
+// that do not cross a boundary of its type's size. Unnamed bit-fields are padding:
+// they leave no field behind and do not raise the alignment.
+static void layout_struct(TypeChecker *tc, const AstDecl *d, HirStructDef *sdef) {
+    int fcount = d->struct_decl.field_count;
+    sdef->fields = ARENA_ARRAY(tc->arena, HirField, (size_t)(fcount > 0 ? fcount : 1));
+    int n = 0;
+    size_t bits = 0;       // Structs: the next free bit
+    size_t largest = 0;    // Unions: the largest member
+    size_t max_align = 1;
+
+    for (int f = 0; f < fcount; f++) {
+        const AstField *af = &d->struct_decl.fields[f];
+        HirType *fty = resolve_ast_type(tc, af->type, af->span);
+        if (fty->kind == HIR_TY_ERROR) continue;
+        if (fty->kind == HIR_TY_VOID || is_incomplete(fty)) {
+            char tbuf[160], msg[256];
+            format_type_name(fty, tbuf, sizeof(tbuf));
+            snprintf(msg, sizeof(msg), "field `%s` has incomplete type `%s`%s", af->name ? af->name : "",
+                     tbuf, fty->kind == HIR_TY_STRUCT && fty->struct_def == sdef ? " (infinite size)" : "");
+            diag_emit(tc->diag, DIAG_ERROR, af->span, msg, "incomplete type");
+            continue;
+        }
+        for (int g = 0; g < n && af->name; g++) {
+            if (sdef->fields[g].name != af->name) continue;
+            char msg[160];
+            snprintf(msg, sizeof(msg), "duplicate member `%s`", af->name);
+            diag_emit(tc->diag, DIAG_ERROR, af->span, msg, "already declared in this struct");
+            break;
+        }
+
+        HirField hf = { .name = af->name, .type = fty, .span = af->span };
+        if (af->bit_width) {
+            int w = bit_field_width(tc, af, fty);
+            if (w < 0) continue;
+            size_t unit = fty->size * 8;
+            if (sdef->is_union) {
+                if ((size_t)(w + 7) / 8 > largest) largest = (size_t)(w + 7) / 8;
+            } else {
+                if (w == 0 || bits / unit != (bits + (size_t)w - 1) / unit) bits = align_up_sz(bits, unit);
+                hf.offset = bits / unit * fty->size;
+                hf.bit_offset = (int)(bits % unit);
+                bits += (size_t)w;
+            }
+            hf.bit_width = w;
+            if (!af->name) continue;
+        } else if (sdef->is_union) {
+            if (fty->size > largest) largest = fty->size;
+        } else {
+            hf.offset = align_up_sz((bits + 7) / 8, fty->align);
+            bits = (hf.offset + fty->size) * 8;
+        }
+        if (fty->align > max_align) max_align = fty->align;
+        sdef->fields[n++] = hf;
+    }
+
+    sdef->field_count = n;
+    sdef->align = max_align;
+    sdef->size = align_up_sz(sdef->is_union ? largest : (bits + 7) / 8, max_align);
+    sdef->is_complete = true;
+}
+
 static Symbol *find_in_scope(Scope *s, InternedStr name) {
     for (int i = 0; i < s->count; i++) {
         if (s->symbols[i].name == name) return &s->symbols[i];
@@ -1731,28 +2010,75 @@ static void fold_global_init(TypeChecker *tc, const AstDecl *d, HirGlobal *g) {
     }
 }
 
-// Type-checks a global variable, folds its initializer, and makes it visible to the
-// declarations after it
-static void check_global(TypeChecker *tc, const AstDecl *d) {
-    Symbol *prev = find_in_scope(tc->current_scope, d->name);
-    if (prev) {
-        char msg[256];
-        snprintf(msg, sizeof(msg), "`%s` is already defined as a %s", d->name,
-                 prev->kind == SYM_FUNC ? "function" : "global variable");
-        diag_emit(tc->diag, DIAG_ERROR, d->span, msg, "redefined here");
-        return;
+static HirGlobal *find_global(TypeChecker *tc, InternedStr name) {
+    HirGlobal *globals = tc->globals.data;
+    for (size_t i = 0; i < tc->globals.len; i++) {
+        if (globals[i].name == name) return &globals[i];
     }
+    return NULL;
+}
 
+static void report_conflicting_types(TypeChecker *tc, InternedStr name, const HirType *was,
+                                     const HirType *now, Span span) {
+    char wbuf[160], nbuf[160], msg[420];
+    format_type_name(was, wbuf, sizeof(wbuf));
+    format_type_name(now, nbuf, sizeof(nbuf));
+    snprintf(msg, sizeof(msg), "conflicting types for `%s`: declared as `%s`, now `%s`", name, wbuf, nbuf);
+    diag_emit(tc->diag, DIAG_ERROR, span, msg, "redeclared with a different type");
+}
+
+// Type-checks a global variable, folds its initializer, and makes it visible to the
+// declarations after it. `extern int x;` declares one defined elsewhere (or later in
+// this file); a definition can follow it. Two definitions are an error, even
+// `int x; int x;`, which C would merge.
+static void check_global(TypeChecker *tc, const AstDecl *d) {
+    // `extern int x = 1;` is a definition
+    bool is_extern = d->storage == STORAGE_EXTERN && !d->var.init;
     HirType *ty = resolve_ast_type(tc, d->var.type, d->span);
-    if (ty->kind != HIR_TY_ERROR && (ty->kind == HIR_TY_VOID || ty->size == 0)) {
+    if (ty->kind == HIR_TY_FUNC) {
         diag_emit(tc->diag, DIAG_ERROR, d->span,
-                  ty->kind == HIR_TY_VOID ? "a variable cannot have type `void`"
-                                          : "a global variable needs a complete type",
-                  "invalid type");
+                  "declaring a function with a typedef of a function type is not supported yet",
+                  "write out the parameter list");
+        ty = tc->ty_error;
+    } else if (ty->kind != HIR_TY_ERROR && (ty->kind == HIR_TY_VOID || (!is_extern && is_incomplete(ty)))) {
+        if (ty->kind == HIR_TY_VOID) {
+            diag_emit(tc->diag, DIAG_ERROR, d->span, "a variable cannot have type `void`", "invalid type");
+        } else {
+            report_incomplete(tc, ty, d->span, "a global variable needs a complete type");
+        }
         ty = tc->ty_error;
     }
 
-    HirGlobal g = { .name = d->name, .type = ty, .init_kind = HIR_INIT_ZERO, .span = d->span };
+    Symbol *prev = find_in_scope(tc->current_scope, d->name);
+    if (prev) {
+        HirGlobal *g = find_global(tc, d->name);
+        if (prev->kind == SYM_FUNC || !prev->is_global || (g && !g->is_extern && !is_extern)) {
+            char msg[256];
+            snprintf(msg, sizeof(msg), "`%s` is already defined as a %s", d->name,
+                     prev->kind == SYM_FUNC ? "function" : "global variable");
+            diag_emit(tc->diag, DIAG_ERROR, d->span, msg, "redefined here");
+            return;
+        }
+        if (!types_equal(prev->type, ty)) {
+            report_conflicting_types(tc, d->name, prev->type, ty, d->span);
+            return;
+        }
+        if (!g) return;   // Its first declaration was invalid
+        if (d->storage == STORAGE_STATIC) g->is_static = true;
+        if (is_extern) return;
+        // The definition of an earlier `extern` declaration
+        g->is_extern = false;
+        g->type = ty;
+        g->span = d->span;
+        prev->type = ty;
+        if (d->var.init) fold_global_init(tc, d, g);
+        return;
+    }
+
+    HirGlobal g = {
+        .name = d->name, .type = ty, .init_kind = HIR_INIT_ZERO, .span = d->span,
+        .is_extern = is_extern, .is_static = d->storage == STORAGE_STATIC
+    };
     if (d->var.init && ty->kind != HIR_TY_ERROR) fold_global_init(tc, d, &g);
 
     // Declared even when invalid, so its uses do not report it as missing
@@ -1765,6 +2091,81 @@ static void check_global(TypeChecker *tc, const AstDecl *d) {
     });
     if (ty->kind == HIR_TY_ERROR) return;
     ARENA_VEC_PUSH(tc->arena, tc->globals, HirGlobal) = g;
+}
+
+// Registers function declaration `d`. A function may be declared any number of times
+// with the same type, and defined once; calls use the first declaration.
+static HirFunction *declare_function(TypeChecker *tc, const AstDecl *d) {
+    HirType *fty = resolve_ast_type(tc, d->func.type, d->span);
+    HirFunction *fn = ARENA_NEW(tc->arena, HirFunction);
+    fn->name = d->name;
+    fn->link_name = d->asm_name ? d->asm_name : d->name;
+    fn->is_static = d->storage == STORAGE_STATIC;
+    fn->span = d->span;
+    fn->return_type = tc->ty_error;
+    if (fty->kind == HIR_TY_FUNC) {
+        fn->return_type = fty->func.ret;
+        fn->param_count = fty->func.param_count;
+        fn->is_variadic = fty->func.is_variadic;
+        fn->params = ARENA_ARRAY(tc->arena, HirParam, (size_t)(fn->param_count + 1));
+        for (int p = 0; p < fn->param_count; p++) {
+            fn->params[p].name = d->func.type->func.params[p].name;
+            fn->params[p].type = fty->func.params[p];
+            fn->params[p].local_id = (uint32_t)p;
+        }
+    }
+
+    Symbol *prev = lookup_in_current_scope(tc, d->name);
+    if (!prev) {
+        insert_symbol(tc, (Symbol){
+            .name = fn->name,
+            .kind = SYM_FUNC,
+            .type = fty,
+            .func_def = fn,
+            .is_defined = d->func.body != NULL,
+            .span = fn->span
+        });
+        return fn;
+    }
+
+    HirFunction *first = prev->func_def;
+    if (!types_equal(prev->type, fty)) {
+        report_conflicting_types(tc, d->name, prev->type, fty, d->span);
+    } else if (prev->is_defined && d->func.body) {
+        char msg[160];
+        snprintf(msg, sizeof(msg), "redefinition of function `%s`", d->name);
+        diag_emit(tc->diag, DIAG_ERROR, d->span, msg, "already defined");
+    } else if (d->asm_name && first->link_name != first->name && first->link_name != d->asm_name) {
+        diag_emit(tc->diag, DIAG_ERROR, d->span, "this `__asm__` label differs from an earlier one",
+                  "conflicting symbol name");
+    }
+    // One symbol and linkage for every declaration
+    if (d->asm_name) first->link_name = d->asm_name;
+    first->is_static = first->is_static || fn->is_static;
+    fn->link_name = first->link_name;
+    fn->is_static = first->is_static;
+    prev->is_defined = prev->is_defined || d->func.body != NULL;
+    return fn;
+}
+
+// A definition's parameters are its locals: each needs a name and a complete type
+static void check_definition_signature(TypeChecker *tc, const AstDecl *d, HirFunction *fn) {
+    for (int p = 0; p < fn->param_count; p++) {
+        const AstField *param = &d->func.type->func.params[p];
+        if (!param->name) {
+            char msg[128];
+            snprintf(msg, sizeof(msg), "parameter %d of `%s` needs a name", p + 1, d->name);
+            diag_emit(tc->diag, DIAG_ERROR, param->span, msg, "unnamed parameter");
+            fn->params[p].name = intern_cstr(tc->interner, "<unnamed>");
+        }
+        if (is_incomplete(fn->params[p].type)) {
+            report_incomplete(tc, fn->params[p].type, param->span, "a parameter needs a complete type");
+        }
+    }
+    const HirType *ret = fn->return_type;
+    if (ret->kind != HIR_TY_VOID && ret->kind != HIR_TY_ERROR && is_incomplete(ret)) {
+        report_incomplete(tc, ret, d->span, "the return type needs to be complete");
+    }
 }
 
 HirModule *typeck_lower_ast(const AstTranslationUnit *tu, Arena *hir_arena,
@@ -1810,9 +2211,15 @@ HirModule *typeck_lower_ast(const AstTranslationUnit *tu, Arena *hir_arena,
         tag_ty->size = 24;
         tag_ty->align = 8;
         tag_ty->struct_def = tag;
+        HirType *va_list_ty = make_array_type(hir_arena, tag_ty, 1);
         ARENA_VEC_PUSH(hir_arena, tc.typedefs, TypedefEntry) = (TypedefEntry){
             .alias = intern_cstr(interner, "va_list"),
-            .target = make_array_type(hir_arena, tag_ty, 1)
+            .target = va_list_ty
+        };
+        // gcc's name for it, which <stdarg.h> and <stdio.h> use
+        ARENA_VEC_PUSH(hir_arena, tc.typedefs, TypedefEntry) = (TypedefEntry){
+            .alias = intern_cstr(interner, "__builtin_va_list"),
+            .target = va_list_ty
         };
     }
 
@@ -1823,18 +2230,32 @@ HirModule *typeck_lower_ast(const AstTranslationUnit *tu, Arena *hir_arena,
     for (int i = 0; i < tu->decl_count; i++) {
         const AstDecl *d = tu->decls[i];
         if (d->kind == DECL_STRUCT) {
-            if (find_struct(&tc, d->name)) {
-                char msg[128];
-                snprintf(msg, sizeof(msg), "redefinition of `struct %s`", d->name);
+            const char *kw = d->struct_decl.is_union ? "union" : "struct";
+            HirStructDef *sdef = find_struct(&tc, d->name);
+            if (sdef && (sdef->is_defined || sdef->is_union != d->struct_decl.is_union)) {
+                char msg[160];
+                if (sdef->is_defined) snprintf(msg, sizeof(msg), "redefinition of `%s %s`", kw, d->name);
+                else snprintf(msg, sizeof(msg), "`%s` is declared as a %s, not a %s", d->name,
+                              sdef->is_union ? "union" : "struct", kw);
                 diag_emit(diag, DIAG_ERROR, d->span, msg, "redefined here");
                 continue;
             }
-            HirStructDef *sdef = ARENA_NEW(hir_arena, HirStructDef);
-            sdef->name = d->name;
+            if (!sdef) sdef = declare_struct(&tc, d->name, d->struct_decl.is_union, d->span);
+            sdef->is_defined = true;
+            sdef->is_anonymous = d->struct_decl.is_anonymous;
             sdef->span = d->span;
-            ARENA_VEC_PUSH(hir_arena, tc.structs, HirStructDef *) = sdef;
         } else if (d->kind == DECL_TYPEDEF) {
             HirType *target = resolve_ast_type(&tc, d->typedef_target, d->span);
+            // C11 allows repeating a typedef with the same type, which headers do
+            HirType *earlier = find_typedef(&tc, d->name);
+            if (earlier) {
+                if (!types_equal(earlier, target)) {
+                    char msg[160];
+                    snprintf(msg, sizeof(msg), "typedef `%s` is redefined with a different type", d->name);
+                    diag_emit(diag, DIAG_ERROR, d->span, msg, "conflicts with an earlier typedef");
+                }
+                continue;
+            }
             ARENA_VEC_PUSH(hir_arena, tc.typedefs, TypedefEntry) = (TypedefEntry){
                 d->name, target, d->typedef_target, d->span
             };
@@ -1845,46 +2266,8 @@ HirModule *typeck_lower_ast(const AstTranslationUnit *tu, Arena *hir_arena,
     for (int i = 0; i < tu->decl_count; i++) {
         const AstDecl *d = tu->decls[i];
         if (d->kind != DECL_STRUCT) continue;
-
         HirStructDef *sdef = find_struct(&tc, d->name);
-        if (!sdef || sdef->is_complete) continue;
-
-        int fcount = d->struct_decl.field_count;
-        sdef->field_count = fcount;
-        if (fcount > 0) {
-            sdef->fields = ARENA_ARRAY(hir_arena, HirField, (size_t)fcount);
-        }
-
-        size_t offset = 0;
-        size_t max_align = 1;
-
-        for (int f = 0; f < fcount; f++) {
-            AstField af = d->struct_decl.fields[f];
-            HirType *fty = resolve_ast_type(&tc, af.type, af.span);
-
-            if (fty->kind == HIR_TY_STRUCT && !fty->struct_def->is_complete) {
-                char msg[160];
-                snprintf(msg, sizeof(msg),
-                         "field `%s` has incomplete type `struct %s` (infinite size)",
-                         af.name, fty->struct_def->name);
-                diag_emit(diag, DIAG_ERROR, af.span, msg, "incomplete type");
-                fty = tc.ty_error;
-            }
-
-            offset = align_up_sz(offset, fty->align);
-            sdef->fields[f] = (HirField){
-                .name = af.name,
-                .type = fty,
-                .offset = offset,
-                .span = af.span
-            };
-            offset += fty->size;
-            if (fty->align > max_align) max_align = fty->align;
-        }
-
-        sdef->align = max_align;
-        sdef->size = align_up_sz(offset, max_align);
-        sdef->is_complete = true;
+        if (sdef && !sdef->is_complete) layout_struct(&tc, d, sdef);
     }
 
     // Pass 3: Register all function signatures in global scope
@@ -1894,37 +2277,7 @@ HirModule *typeck_lower_ast(const AstTranslationUnit *tu, Arena *hir_arena,
     for (int i = 0; i < tu->decl_count; i++) {
         const AstDecl *d = tu->decls[i];
         if (d->kind != DECL_FUNCTION) continue;
-
-        HirFunction *fn = ARENA_NEW(hir_arena, HirFunction);
-        fn->name = d->name;
-        fn->span = d->span;
-        fn->return_type = resolve_ast_type(&tc, d->func.return_type, d->span);
-        fn->param_count = d->func.param_count;
-        fn->is_variadic = d->func.is_variadic;
-
-        if (fn->param_count > 0) {
-            fn->params = ARENA_ARRAY(hir_arena, HirParam, (size_t)fn->param_count);
-            for (int p = 0; p < fn->param_count; p++) {
-                fn->params[p].name = d->func.params[p].name;
-                HirType *pty = resolve_ast_type(&tc, d->func.params[p].type, d->func.params[p].span);
-                // C adjusts array parameters (including `va_list`) to pointers
-                if (pty->kind == HIR_TY_ARRAY) {
-                    pty = make_pointer_type(hir_arena, pty->array.elem, false);
-                }
-                fn->params[p].type = pty;
-                fn->params[p].local_id = (uint32_t)p;
-            }
-        }
-
-        insert_symbol(&tc, (Symbol){
-            .name = fn->name,
-            .kind = SYM_FUNC,
-            .type = fn->return_type,
-            .func_def = fn,
-            .span = fn->span
-        });
-
-        funcs[fn_count++] = fn;
+        funcs[fn_count++] = declare_function(&tc, d);
     }
 
     // Pass 4: In declaration order, define global variables (each visible only to what
@@ -1940,6 +2293,7 @@ HirModule *typeck_lower_ast(const AstTranslationUnit *tu, Arena *hir_arena,
 
         HirFunction *fn = funcs[fn_idx++];
         if (!d->func.body) continue;
+        check_definition_signature(&tc, d, fn);
 
         tc.current_func = fn;
         tc.next_local_id = (uint32_t)fn->param_count;
@@ -1951,7 +2305,7 @@ HirModule *typeck_lower_ast(const AstTranslationUnit *tu, Arena *hir_arena,
                 .kind = SYM_VAR,
                 .type = fn->params[p].type,
                 .local_id = fn->params[p].local_id,
-                .span = d->func.params[p].span
+                .span = d->func.type->func.params[p].span
             });
         }
 
@@ -2092,23 +2446,34 @@ static void hir_print_stmt(const HirStmt *s, int depth) {
 void hir_print(const HirModule *mod) {
     for (int i = 0; i < mod->struct_count; i++) {
         const HirStructDef *s = mod->structs[i];
-        printf("HirStruct `struct %s` (size = %zu bytes, align = %zu bytes) {\n",
-               s->name, s->size, s->align);
+        const char *kw = s->is_union ? "union" : "struct";
+        if (!s->is_complete) {
+            printf("HirStruct `%s %s` (incomplete)\n\n", kw, s->name);
+            continue;
+        }
+        printf("HirStruct `%s %s` (size = %zu bytes, align = %zu bytes) {\n",
+               kw, s->name, s->size, s->align);
         for (int f = 0; f < s->field_count; f++) {
-            char ty_buf[128];
-            format_type_name(s->fields[f].type, ty_buf, sizeof(ty_buf));
-            printf("  +%02zu: %s %s (size %zu)\n",
-                   s->fields[f].offset, ty_buf, s->fields[f].name, s->fields[f].type->size);
+            const HirField *fd = &s->fields[f];
+            char ty_buf[160];
+            format_type_name(fd->type, ty_buf, sizeof(ty_buf));
+            if (fd->bit_width) {
+                printf("  +%02zu: %s %s : %d (bits %d..%d)\n", fd->offset, ty_buf, fd->name,
+                       fd->bit_width, fd->bit_offset, fd->bit_offset + fd->bit_width - 1);
+            } else {
+                printf("  +%02zu: %s %s (size %zu)\n", fd->offset, ty_buf, fd->name, fd->type->size);
+            }
         }
         printf("}\n\n");
     }
     for (int i = 0; i < mod->global_count; i++) {
         const HirGlobal *g = &mod->globals[i];
-        char ty_buf[128];
+        char ty_buf[160];
         format_type_name(g->type, ty_buf, sizeof(ty_buf));
-        printf("HirGlobal `%s`: %s (size = %zu bytes) = ", g->name, ty_buf, g->type->size);
+        printf("HirGlobal `%s`: %s%s%s (size = %zu bytes) = ", g->name, g->is_static ? "static " : "",
+               g->is_extern ? "extern " : "", ty_buf, g->type->size);
         switch (g->init_kind) {
-            case HIR_INIT_ZERO:   printf("zero\n"); break;
+            case HIR_INIT_ZERO:   printf(g->is_extern ? "(defined elsewhere)\n" : "zero\n"); break;
             case HIR_INIT_INT:    printf("%lld\n", g->int_val); break;
             case HIR_INIT_FLOAT:  printf("%g\n", g->float_val); break;
             case HIR_INIT_STRING: printf("\"%s\"\n", g->str_val); break;
@@ -2118,9 +2483,11 @@ void hir_print(const HirModule *mod) {
 
     for (int i = 0; i < mod->function_count; i++) {
         const HirFunction *fn = mod->functions[i];
-        char rbuf[128];
+        char rbuf[160];
         format_type_name(fn->return_type, rbuf, sizeof(rbuf));
-        printf("HirFunc `%s` (locals = %u) -> %s\n", fn->name, fn->local_count, rbuf);
+        printf("HirFunc `%s`", fn->name);
+        if (fn->link_name != fn->name) printf(" (symbol `%s`)", fn->link_name);
+        printf("%s (locals = %u) -> %s\n", fn->is_static ? " static" : "", fn->local_count, rbuf);
         if (fn->body) hir_print_stmt(fn->body, 1);
         printf("\n");
     }

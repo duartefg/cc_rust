@@ -133,6 +133,8 @@ test: $(TARGET) | $(OBJ_DIR)
 difftest: $(TARGET)
 	@echo "=== Running Differential Tests vs gcc ==="
 	@$(TEST_DIR)/difftest.sh $(TEST_DIR)/diff/*.c $(TEST_DIR)/float_test.c $(TEST_DIR)/variadic_test.c
+	@# System headers, preprocessed by gcc until our preprocessor can read them
+	@$(TEST_DIR)/headers.sh $(TEST_DIR)/headers/*.c
 	@$(TEST_DIR)/fuzz/fuzz.sh 1 $(FUZZ_CI_SEEDS)
 
 fuzz: $(TARGET)

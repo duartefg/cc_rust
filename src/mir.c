@@ -516,6 +516,7 @@ static MirOperand lower_expr_to_operand(MirBuilder *b, const HirExpr *expr) {
                         .kind = MIR_RV_CALL,
                         .call = {
                             .func_name = expr->call.func_name,
+                            .link_name = expr->call.link_name,
                             .args = args,
                             .arg_count = expr->call.arg_count,
                             .fixed_arg_count = expr->call.fixed_arg_count,
@@ -568,6 +569,7 @@ static void lower_stmt(MirBuilder *b, const HirStmt *stmt) {
             for (int i = 0; i < stmt->block.stmt_count; i++) {
                 lower_stmt(b, stmt->block.stmts[i]);
             }
+            if (stmt->block.is_decl_group) break;   // Its locals belong to the enclosing block
             // Emit StorageDead in reverse declaration order (LIFO) when leaving block
             for (int i = b->active_local_count - 1; i >= saved_active; i--) {
                 mir_push_stmt(b, (MirStmt){
@@ -862,6 +864,8 @@ MirModule *mir_lower_hir(const HirModule *hir, Arena *mir_arena,
         const HirFunction *fn = hir->functions[i];
         MirBody *body = ARENA_NEW(mir_arena, MirBody);
         body->name = fn->name;
+        body->link_name = fn->link_name ? fn->link_name : fn->name;
+        body->is_static = fn->is_static;
         body->return_type = fn->return_type;
         body->param_count = fn->param_count;
         body->is_variadic = fn->is_variadic;
@@ -934,8 +938,10 @@ typedef struct {
     uint32_t *count;      // Per local: how many field slots it has
 } SlotTable;
 
+// Union members share their memory, so a pointer in one is not tracked: like a
+// pointer stored through another pointer, it belongs to code the checker cannot see.
 static void slot_table_add_fields(SlotTable *t, const HirType *ty, size_t base, const char *prefix) {
-    if (!ty || ty->kind != HIR_TY_STRUCT || !ty->struct_def) return;
+    if (!ty || ty->kind != HIR_TY_STRUCT || !ty->struct_def || ty->struct_def->is_union) return;
     const HirStructDef *def = ty->struct_def;
     for (int i = 0; i < def->field_count; i++) {
         const HirField *f = &def->fields[i];

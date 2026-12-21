@@ -69,6 +69,7 @@ typedef struct {
         } binary;
         struct {
             InternedStr func_name;
+            InternedStr link_name; // The symbol to call; NULL means `func_name`
             MirOperand *args;
             int arg_count;
             int fixed_arg_count;   // With has_varargs, args from here on went through `...`
@@ -140,6 +141,8 @@ typedef struct {
 
 typedef struct {
     InternedStr name;
+    InternedStr link_name;   // Its symbol: `name` unless `__asm__` renamed it
+    bool is_static;          // Internal linkage: no `.globl`
     HirType *return_type;
     int param_count;
     bool is_variadic;

@@ -9,20 +9,38 @@
 // 1. TOKEN HELPERS & ERROR REPORTING
 // ============================================================================
 
-static void advance(Parser *p) {
-    p->tokens_consumed++;
-    p->previous = p->current;
+// The next token from the preprocessor, reporting (once) any lexical error on the way
+static Token next_token(Parser *p) {
     for (;;) {
-        p->current = pp_next_token(p->pp);
-        if (p->current.type != TOKEN_ERROR) break;
+        Token tok = pp_next_token(p->pp);
+        if (tok.type != TOKEN_ERROR) return tok;
 
         if (!p->panic_mode) {
             p->panic_mode = true;
             p->had_error = true;
-            diag_emit(p->diag, DIAG_ERROR, p->current.span,
-                      p->current.start, "lexical error");
+            diag_emit(p->diag, DIAG_ERROR, tok.span, tok.start, "lexical error");
         }
     }
+}
+
+static void advance(Parser *p) {
+    p->tokens_consumed++;
+    p->previous = p->current;
+    if (p->has_next) {
+        p->current = p->next;
+        p->has_next = false;
+    } else {
+        p->current = next_token(p);
+    }
+}
+
+// The token after p->current
+static const Token *peek(Parser *p) {
+    if (!p->has_next) {
+        p->next = next_token(p);
+        p->has_next = true;
+    }
+    return &p->next;
 }
 
 static bool check(const Parser *p, TokenType type) {
@@ -59,7 +77,10 @@ static void synchronize(Parser *p) {
         if (p->previous.type == TOKEN_SEMICOLON) return;
         switch (p->current.type) {
             case TOKEN_STRUCT:
+            case TOKEN_UNION:
             case TOKEN_TYPEDEF:
+            case TOKEN_EXTERN:
+            case TOKEN_STATIC:
             case TOKEN_INT:
             case TOKEN_CHAR_KW:
             case TOKEN_SHORT:
@@ -125,11 +146,12 @@ void parser_init(Parser *p, Preprocessor *pp, Arena *arena,
     p->diag = diag;
     // `va_list` is built in (see typeck), so `#include <stdarg.h>` is not required
     ARENA_VEC_PUSH(arena, p->typedefs, InternedStr) = intern_slice(interner, "va_list", 7);
+    ARENA_VEC_PUSH(arena, p->typedefs, InternedStr) = intern_cstr(interner, "__builtin_va_list");
     advance(p);
 }
 
 // ============================================================================
-// 2. TYPE SPECIFIER & ARRAY DECLARATOR PARSING
+// 2. DECLARATION SPECIFIERS & DECLARATORS
 // ============================================================================
 
 static bool is_typedef_name(const Parser *p, Token tok) {
@@ -142,9 +164,91 @@ static bool is_typedef_name(const Parser *p, Token tok) {
     return false;
 }
 
+static bool token_is(Token tok, const char *word) {
+    size_t len = strlen(word);
+    return tok.type == TOKEN_IDENTIFIER && (size_t)tok.length == len &&
+           memcmp(tok.start, word, len) == 0;
+}
+
+// GNU and C99 words that change nothing this compiler models: `restrict` (no aliasing
+// optimizations), `inline` (every function is emitted out of line), `__extension__`
+// (no pedantic warnings). `volatile` is honored for free: every access goes to memory.
+static bool is_ignored_word(Token tok) {
+    if (tok.type == TOKEN_VOLATILE) return true;
+    static const char *const words[] = {
+        "restrict", "__restrict", "__restrict__", "__volatile__", "__extension__",
+        "inline", "__inline", "__inline__", "_Noreturn"
+    };
+    for (size_t i = 0; i < sizeof(words) / sizeof(words[0]); i++) {
+        if (token_is(tok, words[i])) return true;
+    }
+    return false;
+}
+
+static bool is_attribute_start(Token tok) {
+    return token_is(tok, "__attribute__") || token_is(tok, "__attribute");
+}
+
+// Skips `__attribute__((...))`. Attributes only give hints to gcc (`nonnull`, `format`,
+// `nothrow`, ...), except those that change a type's layout, which are refused rather
+// than silently ignored.
+static bool skip_attribute(Parser *p) {
+    if (!is_attribute_start(p->current)) return false;
+    advance(p);
+    if (!consume(p, TOKEN_LPAREN, "expected `((` after `__attribute__`", "expected `(`")) return true;
+    static const char *const layout[] = {
+        "packed", "__packed__", "aligned", "__aligned__", "vector_size", "__vector_size__",
+        "mode", "__mode__"
+    };
+    int depth = 1;
+    while (depth > 0 && !check(p, TOKEN_EOF)) {
+        if (check(p, TOKEN_LPAREN)) depth++;
+        if (check(p, TOKEN_RPAREN)) depth--;
+        for (size_t i = 0; i < sizeof(layout) / sizeof(layout[0]); i++) {
+            if (!token_is(p->current, layout[i])) continue;
+            char msg[96];
+            snprintf(msg, sizeof(msg), "`__attribute__((%.*s))` is not supported",
+                     p->current.length, p->current.start);
+            parser_error_at(p, p->current, msg, "it changes the layout of a type");
+        }
+        advance(p);
+    }
+    return true;
+}
+
+static void skip_attributes(Parser *p) {
+    while (skip_attribute(p)) {}
+}
+
+// `__asm__("name")` after a declarator: the symbol to use instead of the C name. glibc
+// uses it to pick the C23 versions of the `scanf` family, for example.
+static InternedStr parse_asm_label(Parser *p) {
+    if (!token_is(p->current, "__asm__") && !token_is(p->current, "__asm") &&
+        !token_is(p->current, "asm")) {
+        return NULL;
+    }
+    advance(p);
+    consume(p, TOKEN_LPAREN, "expected `(` after `__asm__`", "expected `(`");
+    char buf[256];
+    size_t len = 0;
+    if (!check(p, TOKEN_STRING)) {
+        parser_error_at(p, p->current, "expected a string literal in `__asm__(...)`", "expected a symbol name");
+    }
+    while (check(p, TOKEN_STRING)) {   // Adjacent literals are concatenated, as in C
+        for (int i = 1; i + 1 < p->current.length && len + 1 < sizeof(buf); i++) {
+            buf[len++] = p->current.start[i];
+        }
+        advance(p);
+    }
+    buf[len] = '\0';
+    consume(p, TOKEN_RPAREN, "expected `)` after the `__asm__` label", "expected `)`");
+    return len > 0 ? intern_slice(p->interner, buf, len) : NULL;
+}
+
 static bool is_type_start(const Parser *p) {
     switch (p->current.type) {
         case TOKEN_CONST:
+        case TOKEN_VOLATILE:
         case TOKEN_VOID:
         case TOKEN_CHAR_KW:
         case TOKEN_SHORT:
@@ -155,11 +259,27 @@ static bool is_type_start(const Parser *p) {
         case TOKEN_FLOAT:
         case TOKEN_DOUBLE:
         case TOKEN_STRUCT:
+        case TOKEN_UNION:
             return true;
         case TOKEN_IDENTIFIER:
-            return is_typedef_name(p, p->current);
+            return is_typedef_name(p, p->current) || is_ignored_word(p->current) ||
+                   is_attribute_start(p->current);
         default:
             return false;
+    }
+}
+
+// The start of a declaration: a type, or a storage class
+static bool is_decl_start(const Parser *p) {
+    switch (p->current.type) {
+        case TOKEN_TYPEDEF:
+        case TOKEN_EXTERN:
+        case TOKEN_STATIC:
+        case TOKEN_AUTO:
+        case TOKEN_REGISTER:
+            return true;
+        default:
+            return is_type_start(p);
     }
 }
 
@@ -209,33 +329,167 @@ static bool type_from_words(Parser *p, const TypeSpecWords *w, AstType *type) {
     return true;
 }
 
-static AstType *parse_type(Parser *p) {
+// What a declaration says before its declarators: `static const unsigned long`
+typedef struct {
+    AstType *type;
+    AstStorage storage;
+    bool is_typedef;
+    Token storage_tok;  // The storage class or `typedef`, for diagnostics
+} DeclSpecs;
+
+typedef enum {
+    DECLARATOR_NAMED,     // Declares a name: `*p`, `a[3]`, `(*fp)(int)`
+    DECLARATOR_ABSTRACT,  // A type name, as in casts and `sizeof`: `*`, `[3]`, `(*)(int)`
+    DECLARATOR_EITHER     // Parameters: the name is optional
+} DeclaratorMode;
+
+typedef struct {
+    InternedStr name;   // NULL when the declarator has none
+    Span span;
+} DeclName;
+
+static AstType *parse_declarator(Parser *p, AstType *base, DeclName *out, DeclaratorMode mode);
+static void parse_decl_specs(Parser *p, DeclSpecs *specs);
+static AstExpr *parse_constant_operand(Parser *p);
+
+// Anonymous structs get a made-up tag that no source tag can equal
+static bool is_anonymous_tag(InternedStr tag) {
+    return tag && tag[0] == '(';
+}
+
+// `struct T`, `union T`, or a definition `struct T { ... }` / `struct { ... }`, which
+// goes into p->pending as its own declaration
+static void parse_struct_or_union(Parser *p, AstType *type) {
+    bool is_union = check(p, TOKEN_UNION);
+    const char *kw = is_union ? "union" : "struct";
+    Span span = p->current.span;
+    advance(p);
+    skip_attributes(p);
+
+    InternedStr tag = NULL;
+    if (match(p, TOKEN_IDENTIFIER)) {
+        tag = intern_slice(p->interner, p->previous.start, (size_t)p->previous.length);
+        span = p->previous.span;
+    }
+    type->kind = TYPE_STRUCT;
+    type->is_union = is_union;
+
+    if (!match(p, TOKEN_LBRACE)) {
+        if (!tag) {
+            char msg[96];
+            snprintf(msg, sizeof(msg), "expected a tag name or `{` after `%s`", kw);
+            parser_error_at(p, p->current, msg, "expected identifier or `{`");
+            type->kind = TYPE_INT;
+        }
+        type->struct_name = tag;
+        return;
+    }
+
+    bool anonymous = tag == NULL;
+    if (anonymous) {
+        char name[64];
+        snprintf(name, sizeof(name), "(anonymous %s #%d)", kw, ++p->anon_count);
+        tag = intern_cstr(p->interner, name);
+    }
+    type->struct_name = tag;
+
+    ArenaVec fields = {0};
+    while (!check(p, TOKEN_RBRACE) && !check(p, TOKEN_EOF)) {
+        unsigned long before = p->tokens_consumed;
+        Token start = p->current;
+        DeclSpecs fs;
+        parse_decl_specs(p, &fs);
+        if (fs.storage != STORAGE_NONE || fs.is_typedef) {
+            parser_error_at(p, fs.storage_tok, "a struct member cannot have a storage class",
+                            "not allowed here");
+        }
+        if (match(p, TOKEN_SEMICOLON)) {
+            // `struct { union { ... }; };`: a C11 anonymous member
+            if (fs.type->kind == TYPE_STRUCT && is_anonymous_tag(fs.type->struct_name)) {
+                parser_error_at(p, start, "anonymous struct and union members are not supported yet",
+                                "give this member a name");
+            } else {
+                parser_error_at(p, p->previous, "expected a member name", "expected identifier");
+            }
+            ensure_progress(p, before);
+            continue;
+        }
+        do {
+            DeclName name = { .span = p->current.span };
+            AstType *ftype = fs.type;
+            if (!check(p, TOKEN_COLON)) {   // `int : 3;` is an unnamed bit-field
+                ftype = parse_declarator(p, fs.type, &name, DECLARATOR_NAMED);
+            }
+            AstExpr *width = NULL;
+            if (match(p, TOKEN_COLON)) width = parse_constant_operand(p);
+            skip_attributes(p);
+            ARENA_VEC_PUSH(p->arena, fields, AstField) = (AstField){ ftype, name.name, name.span, width };
+        } while (match(p, TOKEN_COMMA));
+        consume(p, TOKEN_SEMICOLON, "expected `;` after struct field", "expected `;`");
+        ensure_progress(p, before);
+    }
+    consume(p, TOKEN_RBRACE, is_union ? "expected `}` after union members" : "expected `}` after struct fields",
+            "expected `}`");
+    skip_attributes(p);
+
+    AstDecl *decl = ARENA_NEW(p->arena, AstDecl);
+    decl->kind = DECL_STRUCT;
+    decl->name = tag;
+    decl->span = span;
+    decl->struct_decl.fields = fields.data;
+    decl->struct_decl.field_count = (int)fields.len;
+    decl->struct_decl.is_union = is_union;
+    decl->struct_decl.is_anonymous = anonymous;
+    ARENA_VEC_PUSH(p->arena, p->pending, AstDecl *) = decl;
+}
+
+// Storage class, qualifiers and type specifier, in any order: `static const char`,
+// `unsigned long extern`. Storage classes are accepted here and checked by the caller.
+static void parse_decl_specs(Parser *p, DeclSpecs *specs) {
     AstType *type = ARENA_NEW(p->arena, AstType);
+    *specs = (DeclSpecs){ .type = type, .storage = STORAGE_NONE };
     TypeSpecWords w = { .first = p->current };
     int words = 0;
+    bool is_const = false;
 
     for (;;) {
-        if (match(p, TOKEN_CONST)) { type->is_const = true; continue; }
+        if (match(p, TOKEN_CONST)) { is_const = true; continue; }
+        if (is_ignored_word(p->current)) { advance(p); continue; }
+        if (skip_attribute(p)) continue;
+
         TokenType t = p->current.type;
+        if (t == TOKEN_TYPEDEF || t == TOKEN_EXTERN || t == TOKEN_STATIC ||
+            t == TOKEN_AUTO || t == TOKEN_REGISTER) {
+            // `auto` and `register` say nothing this compiler uses
+            if (t != TOKEN_AUTO && t != TOKEN_REGISTER) {
+                if (specs->is_typedef || specs->storage != STORAGE_NONE) {
+                    parser_error_at(p, p->current, "a declaration can have only one storage class",
+                                    "second storage class");
+                }
+                specs->is_typedef = t == TOKEN_TYPEDEF;
+                specs->storage = t == TOKEN_EXTERN ? STORAGE_EXTERN
+                               : t == TOKEN_STATIC ? STORAGE_STATIC : STORAGE_NONE;
+                specs->storage_tok = p->current;
+            }
+            advance(p);
+            continue;
+        }
+
         int *count = t == TOKEN_SIGNED ? &w.n_signed : t == TOKEN_UNSIGNED ? &w.n_unsigned
                    : t == TOKEN_SHORT ? &w.n_short   : t == TOKEN_LONG ? &w.n_long
                    : t == TOKEN_INT ? &w.n_int       : t == TOKEN_CHAR_KW ? &w.n_char
                    : t == TOKEN_FLOAT ? &w.n_float   : t == TOKEN_DOUBLE ? &w.n_double
                    : t == TOKEN_VOID ? &w.n_void     : NULL;
         if (count) {
+            if (words == 0) w.first = p->current;
             advance(p);
             (*count)++;
             words++;
             continue;
         }
-        if (t == TOKEN_STRUCT) {
-            advance(p);
-            if (!consume(p, TOKEN_IDENTIFIER, "expected struct tag name after `struct`", "expected identifier")) {
-                type->kind = TYPE_INT;
-                return type;
-            }
-            type->kind = TYPE_STRUCT;
-            type->struct_name = intern_slice(p->interner, p->previous.start, (size_t)p->previous.length);
+        if (t == TOKEN_STRUCT || t == TOKEN_UNION) {
+            if (words == 0) w.first = p->current;
+            parse_struct_or_union(p, type);
             w.n_other++;
             words++;
             continue;
@@ -243,6 +497,7 @@ static AstType *parse_type(Parser *p) {
         // A typedef name is a type only where no other specifier came first: in
         // `unsigned T;`, `T` is the name being declared
         if (words == 0 && is_typedef_name(p, p->current)) {
+            w.first = p->current;
             advance(p);
             type->kind = TYPE_TYPEDEF_NAME;
             type->typedef_name = intern_slice(p->interner, p->previous.start, (size_t)p->previous.length);
@@ -256,14 +511,96 @@ static AstType *parse_type(Parser *p) {
     if (words == 0) {
         parser_error_at(p, p->current, "expected type specifier", "expected a type here");
         type->kind = TYPE_INT;
-        return type;
-    }
-    if (!w.n_other && !type_from_words(p, &w, type)) return type;
-    if (w.n_other > 1 || (w.n_other && words > 1)) {
+    } else if (w.n_other > 1 || (w.n_other && words > 1)) {
         parser_error_at(p, w.first, "these type specifiers cannot be combined", "invalid type");
+    } else if (!w.n_other) {
+        type_from_words(p, &w, type);
+    }
+    type->is_const = is_const;
+}
+
+static void parse_param_list(Parser *p, ArenaVec *params, bool *out_variadic) {
+    *out_variadic = false;
+    if (check(p, TOKEN_RPAREN)) return;   // `f()`: taken to mean no parameters
+    do {
+        if (match(p, TOKEN_ELLIPSIS)) {
+            if (params->len == 0) {
+                parser_error_at(p, p->previous,
+                                "a variadic function needs at least one named parameter before `...`",
+                                "`...` cannot be the first parameter");
+            }
+            *out_variadic = true;
+            break;
+        }
+        Span start = p->current.span;
+        DeclSpecs ps;
+        parse_decl_specs(p, &ps);
+        if (ps.storage != STORAGE_NONE || ps.is_typedef) {
+            parser_error_at(p, ps.storage_tok, "a parameter cannot have a storage class", "not allowed here");
+        }
+        DeclName name = { .span = start };
+        AstType *ptype = parse_declarator(p, ps.type, &name, DECLARATOR_EITHER);
+        skip_attributes(p);
+        // `f(void)`: no parameters
+        if (params->len == 0 && ptype->kind == TYPE_VOID && !name.name && check(p, TOKEN_RPAREN)) break;
+        ARENA_VEC_PUSH(p->arena, *params, AstField) = (AstField){ ptype, name.name, name.span, NULL };
+    } while (match(p, TOKEN_COMMA));
+}
+
+// The `[N]` and `(params)` after a declarator's name, which apply to `type` from the
+// left: `a[2][3]` is an array of 2 arrays of 3
+static AstType *parse_declarator_suffixes(Parser *p, AstType *type) {
+    if (!check(p, TOKEN_LBRACKET) && !check(p, TOKEN_LPAREN)) return type;
+    if (!enter_nesting(p)) {
+        leave_nesting(p);
         return type;
     }
 
+    AstType *t = ARENA_NEW(p->arena, AstType);
+    if (match(p, TOKEN_LBRACKET)) {
+        // `[static 10]` and `[restrict]` in parameters say nothing this compiler uses
+        while (match(p, TOKEN_STATIC) || match(p, TOKEN_CONST) || is_ignored_word(p->current)) {
+            if (is_ignored_word(p->current)) advance(p);
+        }
+        t->kind = TYPE_ARRAY;
+        t->array.length = check(p, TOKEN_RBRACKET) ? NULL : parse_constant_operand(p);
+        consume(p, TOKEN_RBRACKET, "expected `]` after array size", "expected `]`");
+        t->array.elem = parse_declarator_suffixes(p, type);
+    } else {
+        advance(p);   // `(`
+        ArenaVec params = {0};
+        bool variadic = false;
+        parse_param_list(p, &params, &variadic);
+        consume(p, TOKEN_RPAREN, "expected `)` after function parameters", "expected `)`");
+        t->kind = TYPE_FUNCTION;
+        t->func.params = params.data;
+        t->func.param_count = (int)params.len;
+        t->func.is_variadic = variadic;
+        t->func.ret = parse_declarator_suffixes(p, type);
+    }
+    leave_nesting(p);
+    return t;
+}
+
+// Whether the `(` at p->current opens a nested declarator, `(*fp)`, rather than a
+// parameter list
+static bool paren_starts_declarator(Parser *p, DeclaratorMode mode) {
+    if (mode == DECLARATOR_NAMED) return true;   // Parameters cannot come before the name
+    const Token *next = peek(p);
+    if (next->type == TOKEN_STAR || next->type == TOKEN_LPAREN || next->type == TOKEN_LBRACKET) return true;
+    return mode == DECLARATOR_EITHER && next->type == TOKEN_IDENTIFIER && !is_typedef_name(p, *next) &&
+           !is_ignored_word(*next) && !is_attribute_start(*next);
+}
+
+// A declarator applied to `base`: pointers, then a name (or a parenthesized declarator),
+// then array and function suffixes. `int *(*fp)(char)` reads inside out: the suffixes
+// bind tighter than the `*`s, so the parenthesized part is filled in last.
+static AstType *parse_declarator(Parser *p, AstType *base, DeclName *out, DeclaratorMode mode) {
+    if (!enter_nesting(p)) {
+        leave_nesting(p);
+        return base;
+    }
+    AstType *type = base;
     int levels = 0;
     while (match(p, TOKEN_STAR)) {
         if (++levels > PARSER_MAX_NESTING) {   // The type checker recurses once per level
@@ -272,34 +609,60 @@ static AstType *parse_type(Parser *p) {
         }
         AstType *ptr = ARENA_NEW(p->arena, AstType);
         ptr->kind = TYPE_POINTER;
-        ptr->is_const = match(p, TOKEN_CONST);
         ptr->pointee = type;
+        for (;;) {
+            if (match(p, TOKEN_CONST)) ptr->is_const = true;
+            else if (is_ignored_word(p->current)) advance(p);
+            else if (!skip_attribute(p)) break;
+        }
         type = ptr;
     }
 
+    AstType *hole = NULL;    // Stands for `type` plus its suffixes inside `( ... )`
+    AstType *inner = NULL;   // The parenthesized declarator, built on `hole`
+    if (check(p, TOKEN_LPAREN) && paren_starts_declarator(p, mode)) {
+        advance(p);
+        skip_attributes(p);
+        hole = ARENA_NEW(p->arena, AstType);
+        inner = parse_declarator(p, hole, out, mode);
+        consume(p, TOKEN_RPAREN, "expected `)` to close the declarator", "expected `)`");
+    } else if (check(p, TOKEN_IDENTIFIER) && mode != DECLARATOR_ABSTRACT) {
+        if (out) {
+            out->name = intern_slice(p->interner, p->current.start, (size_t)p->current.length);
+            out->span = p->current.span;
+        }
+        advance(p);
+    } else if (mode == DECLARATOR_NAMED) {
+        parser_error_at(p, p->current, "expected a name in this declaration", "expected identifier");
+    }
+
+    type = parse_declarator_suffixes(p, type);
+    if (hole) {
+        // Put `type` where `hole` is in the chain of pointers, arrays and functions
+        // `inner` built (all new nodes); `(x)` built none, so `inner` is `hole` itself
+        AstType **slot = &inner;
+        while (*slot != hole) {
+            AstType *t = *slot;
+            if (t->kind == TYPE_POINTER)       slot = &t->pointee;
+            else if (t->kind == TYPE_ARRAY)    slot = &t->array.elem;
+            else if (t->kind == TYPE_FUNCTION) slot = &t->func.ret;
+            else break;
+        }
+        *slot = type;
+        type = inner;
+    }
+    leave_nesting(p);
     return type;
 }
 
-static AstType *parse_array_suffixes(Parser *p, AstType *base) {
-    if (!match(p, TOKEN_LBRACKET)) return base;
-    consume(p, TOKEN_NUMBER, "expected constant array size inside `[...]`", "expected integer size");
-    char buf[32];
-    int len = p->previous.length < 31 ? p->previous.length : 31;
-    memcpy(buf, p->previous.start, (size_t)len);
-    buf[len] = '\0';
-    int count = (int)strtol(buf, NULL, 0);
-    consume(p, TOKEN_RBRACKET, "expected `]` after array size", "expected `]`");
-
-    AstType *arr = ARENA_NEW(p->arena, AstType);
-    arr->kind = TYPE_ARRAY;
-    arr->array.length = count;
-    if (enter_nesting(p)) {
-        arr->array.elem = parse_array_suffixes(p, base);
-    } else {
-        arr->array.elem = base;
+// A type name, as in a cast, `sizeof(T)` or `va_arg(ap, T)`: `const char *`, `int (*)(void)`
+static AstType *parse_type(Parser *p) {
+    DeclSpecs specs;
+    parse_decl_specs(p, &specs);
+    if (specs.storage != STORAGE_NONE || specs.is_typedef) {
+        parser_error_at(p, specs.storage_tok, "a type name cannot have a storage class", "not allowed here");
     }
-    leave_nesting(p);
-    return arr;
+    return parse_declarator(p, specs.type, NULL, DECLARATOR_ABSTRACT);
 }
 
 // ============================================================================
@@ -547,7 +910,6 @@ static AstExpr *parse_prefix(Parser *p) {
         if (match(p, TOKEN_LPAREN)) {
             if (is_type_start(p)) {
                 expr->size_of.type = parse_type(p);
-                expr->size_of.type = parse_array_suffixes(p, expr->size_of.type);
             } else {
                 expr->size_of.operand = parse_expression(p);
             }
@@ -710,6 +1072,11 @@ static AstExpr *parse_expression_prec(Parser *p, Precedence min_prec) {
     return lhs;
 }
 
+// An operand that cannot contain an assignment: an array size, a bit-field width
+static AstExpr *parse_constant_operand(Parser *p) {
+    return parse_expression_prec(p, PREC_ASSIGN + 1);
+}
+
 // ============================================================================
 // 4. STATEMENTS & BLOCKS
 // ============================================================================
@@ -752,32 +1119,52 @@ static AstStmt *parse_statement(Parser *p) {
     return st;
 }
 
+// A declaration inside a function: one STMT_VAR_DECL per name (`int a = 1, *b;`),
+// grouped without opening a scope
+static AstStmt *parse_local_declaration(Parser *p) {
+    Span start_span = p->current.span;
+    DeclSpecs specs;
+    parse_decl_specs(p, &specs);
+    if (specs.is_typedef || specs.storage != STORAGE_NONE) {
+        char msg[128];
+        snprintf(msg, sizeof(msg), "`%.*s` declarations inside functions are not supported yet",
+                 specs.storage_tok.length, specs.storage_tok.start);
+        parser_error_at(p, specs.storage_tok, msg, "move this declaration to file scope");
+    }
+
+    ArenaVec decls = {0};
+    if (!check(p, TOKEN_SEMICOLON)) {   // `struct P { ... };` declares only the struct
+        do {
+            DeclName name = { .span = p->current.span };
+            AstType *type = parse_declarator(p, specs.type, &name, DECLARATOR_NAMED);
+            skip_attributes(p);
+            AstStmt *stmt = ARENA_NEW(p->arena, AstStmt);
+            stmt->kind = STMT_VAR_DECL;
+            stmt->span = decls.len == 0 ? start_span : name.span;
+            stmt->var_decl.type = type;
+            stmt->var_decl.name = name.name;
+            stmt->var_decl.init = match(p, TOKEN_EQUAL) ? parse_expression(p) : NULL;
+            if (name.name) ARENA_VEC_PUSH(p->arena, decls, AstStmt *) = stmt;
+        } while (match(p, TOKEN_COMMA));
+    }
+    consume(p, TOKEN_SEMICOLON, "expected `;` after variable declaration", "expected `;`");
+
+    if (decls.len == 1) return ((AstStmt **)decls.data)[0];
+    AstStmt *group = ARENA_NEW(p->arena, AstStmt);
+    group->kind = STMT_BLOCK;
+    group->span = start_span;
+    group->block.is_decl_group = true;
+    group->block.stmt_count = (int)decls.len;
+    group->block.stmts = decls.data;
+    return group;
+}
+
 static AstStmt *parse_statement_node(Parser *p) {
     if (match(p, TOKEN_LBRACE)) {
         return parse_block(p);
     }
 
-    if (is_type_start(p)) {
-        Span start_span = p->current.span;
-        AstType *type = parse_type(p);
-        consume(p, TOKEN_IDENTIFIER, "expected variable name in declaration", "expected identifier");
-        InternedStr name = intern_slice(p->interner, p->previous.start, (size_t)p->previous.length);
-        type = parse_array_suffixes(p, type);
-
-        AstExpr *init = NULL;
-        if (match(p, TOKEN_EQUAL)) {
-            init = parse_expression(p);
-        }
-        consume(p, TOKEN_SEMICOLON, "expected `;` after variable declaration", "expected `;`");
-
-        AstStmt *stmt = ARENA_NEW(p->arena, AstStmt);
-        stmt->kind = STMT_VAR_DECL;
-        stmt->span = start_span;
-        stmt->var_decl.type = type;
-        stmt->var_decl.name = name;
-        stmt->var_decl.init = init;
-        return stmt;
-    }
+    if (is_decl_start(p)) return parse_local_declaration(p);
 
     if (match(p, TOKEN_IF)) {
         Span if_span = p->previous.span;
@@ -819,8 +1206,8 @@ static AstStmt *parse_statement_node(Parser *p) {
 
         AstStmt *init = NULL;
         if (!match(p, TOKEN_SEMICOLON)) {
-            if (is_type_start(p)) {
-                init = parse_statement(p);
+            if (is_decl_start(p)) {
+                init = parse_local_declaration(p);
             } else {
                 Span init_span = p->current.span;
                 AstExpr *init_expr = parse_expression(p);
@@ -972,133 +1359,78 @@ static AstStmt *parse_statement_node(Parser *p) {
 }
 
 // ============================================================================
-// 5. TOP-LEVEL DECLARATIONS (Typedefs, Structs & Functions)
+// 5. TOP-LEVEL DECLARATIONS (Typedefs, Structs, Functions & Globals)
 // ============================================================================
 
-static void parse_param_list(Parser *p, ArenaVec *params, bool *out_variadic) {
-    *out_variadic = false;
-    if (!check(p, TOKEN_RPAREN)) {
-        do {
-            if (match(p, TOKEN_ELLIPSIS)) {
-                if (params->len == 0) {
-                    parser_error_at(p, p->previous,
-                                    "a variadic function needs at least one named parameter before `...`",
-                                    "`...` cannot be the first parameter");
-                }
-                *out_variadic = true;
-                break;
-            }
-            AstType *ptype = parse_type(p);
-            // `f(void)`: no parameters
-            if (params->len == 0 && ptype->kind == TYPE_VOID && check(p, TOKEN_RPAREN)) break;
-            consume(p, TOKEN_IDENTIFIER, "expected parameter name", "expected identifier");
-            InternedStr pname = intern_slice(p->interner, p->previous.start, (size_t)p->previous.length);
-            ptype = parse_array_suffixes(p, ptype);
-            ARENA_VEC_PUSH(p->arena, *params, AstField) = (AstField){ ptype, pname, p->previous.span };
-        } while (match(p, TOKEN_COMMA));
+// Struct definitions met inside a declaration become declarations of their own
+static void flush_pending(Parser *p, ArenaVec *out) {
+    AstDecl **pending = p->pending.data;
+    for (size_t i = 0; i < p->pending.len; i++) {
+        ARENA_VEC_PUSH(p->arena, *out, AstDecl *) = pending[i];
     }
+    p->pending.len = 0;
 }
 
-// After the type at the start of a top-level declaration: `name(params) { ... }` (or
-// `;`) is a function, and `name;`, `name[N];` or `name = constant;` a global variable.
-static AstDecl *parse_function_or_global(Parser *p, AstType *type) {
-    consume(p, TOKEN_IDENTIFIER, "expected a function or variable name", "expected identifier");
-    InternedStr name = intern_slice(p->interner, p->previous.start, (size_t)p->previous.length);
-    Span name_span = p->previous.span;
-
-    if (!check(p, TOKEN_LPAREN)) {
-        AstDecl *decl = ARENA_NEW(p->arena, AstDecl);
-        decl->kind = DECL_VAR;
-        decl->name = name;
-        decl->span = name_span;
-        decl->var.type = parse_array_suffixes(p, type);
-        if (match(p, TOKEN_EQUAL)) {
-            decl->var.init = parse_expression(p);
-        }
-        consume(p, TOKEN_SEMICOLON, "expected `;` after global variable", "expected `;`");
-        return decl;
-    }
-
-    consume(p, TOKEN_LPAREN, "expected `(` after function name", "expected `(`");
-    ArenaVec params = {0};
-    bool variadic = false;
-    parse_param_list(p, &params, &variadic);
-    consume(p, TOKEN_RPAREN, "expected `)` after function parameters", "expected `)`");
-
-    AstStmt *body = NULL;
-    if (match(p, TOKEN_LBRACE)) {
-        body = parse_block(p);
-    } else {
-        consume(p, TOKEN_SEMICOLON, "expected `{` or `;` after function signature", "expected `{` or `;`");
-    }
-
+static AstDecl *new_decl(Parser *p, AstDeclKind kind, const DeclName *name) {
     AstDecl *decl = ARENA_NEW(p->arena, AstDecl);
-    decl->kind = DECL_FUNCTION;
-    decl->name = name;
-    decl->span = name_span;
-    decl->func.return_type = type;
-    decl->func.param_count = (int)params.len;
-    decl->func.is_variadic = variadic;
-    decl->func.body = body;
-    decl->func.params = params.data;
+    decl->kind = kind;
+    decl->name = name->name;
+    decl->span = name->span;
     return decl;
 }
 
-static AstDecl *parse_top_level_decl(Parser *p) {
-    if (match(p, TOKEN_TYPEDEF)) {
-        Span td_span = p->previous.span;
-        AstType *target = parse_type(p);
-        consume(p, TOKEN_IDENTIFIER, "expected alias name in `typedef`", "expected identifier");
-        InternedStr alias = intern_slice(p->interner, p->previous.start, (size_t)p->previous.length);
-        target = parse_array_suffixes(p, target);
-        consume(p, TOKEN_SEMICOLON, "expected `;` after `typedef`", "expected `;`");
+// One declaration at file scope, which may declare several names (`int a, *b;`), or a
+// function definition. Its declarations go to `out`.
+static void parse_external_declaration(Parser *p, ArenaVec *out) {
+    DeclSpecs specs;
+    parse_decl_specs(p, &specs);
+    flush_pending(p, out);
+    if (match(p, TOKEN_SEMICOLON)) return;   // `struct T { ... };` or `struct T;`
 
-        ARENA_VEC_PUSH(p->arena, p->typedefs, InternedStr) = alias;
+    for (bool first = true;; first = false) {
+        DeclName name = { .span = p->current.span };
+        AstType *type = parse_declarator(p, specs.type, &name, DECLARATOR_NAMED);
+        InternedStr asm_name = parse_asm_label(p);
+        skip_attributes(p);
+        flush_pending(p, out);   // Structs defined in parameter lists
+        if (!name.name) return;  // Reported by parse_declarator
 
-        AstDecl *decl = ARENA_NEW(p->arena, AstDecl);
-        decl->kind = DECL_TYPEDEF;
-        decl->name = alias;
-        decl->span = td_span;
-        decl->typedef_target = target;
-        return decl;
-    }
-
-    if (check(p, TOKEN_STRUCT)) {
-        Span start_span = p->current.span;
-        AstType *type = parse_type(p);
-
-        if (type->kind == TYPE_STRUCT && match(p, TOKEN_LBRACE)) {
-            ArenaVec fields = {0};
-
-            while (!check(p, TOKEN_RBRACE) && !check(p, TOKEN_EOF)) {
-                unsigned long before = p->tokens_consumed;
-                AstType *ftype = parse_type(p);
-                consume(p, TOKEN_IDENTIFIER, "expected struct field name", "expected identifier");
-                InternedStr fname = intern_slice(p->interner, p->previous.start, (size_t)p->previous.length);
-                Span fspan = p->previous.span;
-                ftype = parse_array_suffixes(p, ftype);
-                consume(p, TOKEN_SEMICOLON, "expected `;` after struct field", "expected `;`");
-
-                ARENA_VEC_PUSH(p->arena, fields, AstField) = (AstField){ ftype, fname, fspan };
-                ensure_progress(p, before);
+        if (specs.is_typedef) {
+            ARENA_VEC_PUSH(p->arena, p->typedefs, InternedStr) = name.name;
+            AstDecl *decl = new_decl(p, DECL_TYPEDEF, &name);
+            decl->typedef_target = type;
+            ARENA_VEC_PUSH(p->arena, *out, AstDecl *) = decl;
+        } else if (type->kind == TYPE_FUNCTION) {
+            AstDecl *decl = new_decl(p, DECL_FUNCTION, &name);
+            decl->storage = specs.storage;
+            decl->asm_name = asm_name;
+            decl->func.type = type;
+            ARENA_VEC_PUSH(p->arena, *out, AstDecl *) = decl;
+            if (first && match(p, TOKEN_LBRACE)) {
+                decl->func.body = parse_block(p);
+                flush_pending(p, out);   // Structs defined inside the body
+                return;
             }
-            consume(p, TOKEN_RBRACE, "expected `}` after struct fields", "expected `}`");
-            consume(p, TOKEN_SEMICOLON, "expected `;` after struct definition", "expected `;`");
-
-            AstDecl *decl = ARENA_NEW(p->arena, AstDecl);
-            decl->kind = DECL_STRUCT;
-            decl->name = type->struct_name;
-            decl->span = start_span;
-            decl->struct_decl.field_count = (int)fields.len;
-            decl->struct_decl.fields = fields.data;
-            return decl;
+            if (!check(p, TOKEN_COMMA)) {
+                consume(p, TOKEN_SEMICOLON, "expected `{` or `;` after function signature",
+                        "expected `{` or `;`");
+                return;
+            }
+        } else {
+            AstDecl *decl = new_decl(p, DECL_VAR, &name);
+            decl->storage = specs.storage;
+            decl->var.type = type;
+            if (asm_name) {
+                parser_error_at(p, p->previous, "`__asm__` labels are only supported on functions",
+                                "remove the label");
+            }
+            if (match(p, TOKEN_EQUAL)) decl->var.init = parse_constant_operand(p);
+            ARENA_VEC_PUSH(p->arena, *out, AstDecl *) = decl;
         }
-
-        return parse_function_or_global(p, type);
+        if (!match(p, TOKEN_COMMA)) break;
     }
-
-    AstType *type = parse_type(p);
-    return parse_function_or_global(p, type);
+    consume(p, TOKEN_SEMICOLON, specs.is_typedef ? "expected `;` after `typedef`" : "expected `;` after declaration",
+            "expected `;`");
 }
 
 AstTranslationUnit *parse_translation_unit(Parser *p) {
@@ -1106,8 +1438,8 @@ AstTranslationUnit *parse_translation_unit(Parser *p) {
 
     while (!check(p, TOKEN_EOF)) {
         unsigned long before = p->tokens_consumed;
-        AstDecl *decl = parse_top_level_decl(p);
-        if (decl) ARENA_VEC_PUSH(p->arena, decls, AstDecl *) = decl;
+        parse_external_declaration(p, &decls);
+        flush_pending(p, &decls);
         ensure_progress(p, before);
     }
 
@@ -1125,6 +1457,15 @@ static void print_indent(int depth) {
     for (int i = 0; i < depth; i++) printf("  ");
 }
 
+static void print_expr(const AstExpr *e);
+
+static const char *storage_prefix(AstStorage storage) {
+    return storage == STORAGE_EXTERN ? "extern " : storage == STORAGE_STATIC ? "static " : "";
+}
+
+// Types print in a readable postfix form, not C's declarator syntax: `int*[3]` is an
+// array of 3 pointers, `(fn(char*) -> int*)` a function, and `(fn(int) -> int)*` a
+// pointer to one
 static void print_type(const AstType *t) {
     if (!t) return;
     if (t->is_const) printf("const ");
@@ -1136,10 +1477,27 @@ static void print_type(const AstType *t) {
         case TYPE_LONG:         printf("%slong", t->is_unsigned ? "unsigned " : ""); break;
         case TYPE_FLOAT:        printf("float"); break;
         case TYPE_DOUBLE:       printf("double"); break;
-        case TYPE_STRUCT:       printf("struct %s", t->struct_name); break;
+        case TYPE_STRUCT:       printf("%s %s", t->is_union ? "union" : "struct", t->struct_name); break;
         case TYPE_TYPEDEF_NAME: printf("%s", t->typedef_name); break;
         case TYPE_POINTER:      print_type(t->pointee); printf("*"); break;
-        case TYPE_ARRAY:        print_type(t->array.elem); printf("[%d]", t->array.length); break;
+        case TYPE_ARRAY:
+            print_type(t->array.elem);
+            printf("[");
+            print_expr(t->array.length);
+            printf("]");
+            break;
+        case TYPE_FUNCTION:
+            printf("(fn(");
+            for (int i = 0; i < t->func.param_count; i++) {
+                if (i > 0) printf(", ");
+                print_type(t->func.params[i].type);
+                if (t->func.params[i].name) printf(" %s", t->func.params[i].name);
+            }
+            if (t->func.is_variadic) printf(t->func.param_count ? ", ..." : "...");
+            printf(") -> ");
+            print_type(t->func.ret);
+            printf(")");
+            break;
     }
 }
 
@@ -1309,15 +1667,21 @@ void ast_print(const AstTranslationUnit *tu) {
             print_type(d->typedef_target);
             printf(";\n\n");
         } else if (d->kind == DECL_STRUCT) {
-            printf("StructDecl `%s` {\n", d->name);
+            printf("%s `%s` {\n", d->struct_decl.is_union ? "UnionDecl" : "StructDecl", d->name);
             for (int f = 0; f < d->struct_decl.field_count; f++) {
+                const AstField *fd = &d->struct_decl.fields[f];
                 printf("  ");
-                print_type(d->struct_decl.fields[f].type);
-                printf(" %s;\n", d->struct_decl.fields[f].name);
+                print_type(fd->type);
+                if (fd->name) printf(" %s", fd->name);
+                if (fd->bit_width) {
+                    printf(" : ");
+                    print_expr(fd->bit_width);
+                }
+                printf(";\n");
             }
             printf("}\n\n");
         } else if (d->kind == DECL_VAR) {
-            printf("GlobalVar `%s`: ", d->name);
+            printf("%sGlobalVar `%s`: ", storage_prefix(d->storage), d->name);
             print_type(d->var.type);
             if (d->var.init) {
                 printf(" = ");
@@ -1325,15 +1689,9 @@ void ast_print(const AstTranslationUnit *tu) {
             }
             printf(";\n\n");
         } else if (d->kind == DECL_FUNCTION) {
-            printf("FuncDecl `%s`(", d->name);
-            for (int p = 0; p < d->func.param_count; p++) {
-                if (p > 0) printf(", ");
-                print_type(d->func.params[p].type);
-                printf(" %s", d->func.params[p].name);
-            }
-            if (d->func.is_variadic) printf(", ...");
-            printf(") -> ");
-            print_type(d->func.return_type);
+            printf("%sFuncDecl `%s`: ", storage_prefix(d->storage), d->name);
+            print_type(d->func.type);
+            if (d->asm_name) printf(" asm(\"%s\")", d->asm_name);
             printf("\n");
             if (d->func.body) {
                 print_stmt(d->func.body, 1);
