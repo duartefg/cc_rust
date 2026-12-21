@@ -99,6 +99,7 @@ typedef enum {
     HIR_EXPR_FLOAT_LIT,
     HIR_EXPR_STRING_LIT,
     HIR_EXPR_VAR,
+    HIR_EXPR_FUNC,        // A function's address: `var.name`, and the symbol `var.link_name`
     HIR_EXPR_ADDR_OF,     // &place
     HIR_EXPR_DEREF,       // *ptr
     HIR_EXPR_UNARY,       // -x, !x
@@ -127,6 +128,7 @@ typedef struct HirExpr {
             InternedStr name;
             uint32_t local_id; // Unique slot ID for MIR/borrow checker (locals only)
             bool is_global;    // A global variable, addressed by `name`
+            InternedStr link_name; // HIR_EXPR_FUNC only
         } var;
 
         struct {
@@ -154,7 +156,8 @@ typedef struct HirExpr {
         } assign;
 
         struct {
-            InternedStr func_name;
+            struct HirExpr *callee; // The function pointer to call through; NULL for a call by name
+            InternedStr func_name;  // "" when called through a pointer
             InternedStr link_name; // The symbol to call: `func_name` unless `__asm__` renamed it
             struct HirExpr **args;
             int arg_count;
@@ -257,7 +260,8 @@ typedef enum {
     HIR_INIT_ZERO,     // No initializer: zero-filled (`.bss`)
     HIR_INIT_INT,      // Integer, `char` or null pointer constant
     HIR_INIT_FLOAT,    // `float` / `double` constant
-    HIR_INIT_STRING    // `char *` pointing at a string literal
+    HIR_INIT_STRING,   // `char *` pointing at a string literal
+    HIR_INIT_FUNC      // Address of the function whose symbol is `str_val`
 } HirInitKind;
 
 typedef struct {

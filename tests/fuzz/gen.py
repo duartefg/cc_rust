@@ -108,7 +108,9 @@ class Gen:
         return self.dbl_leaf(dbls)
 
     def call(self, fn, ints, dbls, depth):
-        name, _, params = fn
+        name, ret, params = fn
+        if self.r.random() < 0.3:   # Through a function pointer
+            name = f"(({ret} (*)({', '.join(params)})){name})"
         args = [self.int_expr(ints, dbls, min(depth, 1)) if p == "int" else
                 self.dbl_expr(ints, dbls, min(depth, 1)) for p in params]
         return f"{name}({', '.join(args)})"

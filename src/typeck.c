@@ -79,7 +79,13 @@ typedef struct {
     int switch_depth;
 } TypeChecker;
 
-typedef struct ConstVal ConstVal;
+// The value of a constant expression
+typedef struct {
+    bool is_float;
+    long long i;
+    double f;
+} ConstVal;
+
 static bool eval_const(const HirExpr *e, ConstVal *out, const char **why);
 static HirExpr *check_expr(TypeChecker *tc, const AstExpr *expr);
 static bool eval_int_constant(TypeChecker *tc, const AstExpr *e, const char *what, long long *out);
@@ -126,6 +132,21 @@ static HirType *make_array_type(Arena *arena, HirType *elem, int length) {
     return t;
 }
 
+static bool types_equal(const HirType *a, const HirType *b);
+
+// `types_equal` for a type inside a function's: `const` behind a pointer counts too. A
+// caller lends a `const T *` argument but gives a `T *` away, so a pointer to a function
+// must agree with the function about it.
+static bool signature_types_equal(const HirType *a, const HirType *b) {
+    if (!types_equal(a, b)) return false;
+    while (a->kind == HIR_TY_POINTER && b->kind == HIR_TY_POINTER) {
+        a = a->pointee;
+        b = b->pointee;
+        if (a->is_const != b->is_const && a->kind != HIR_TY_ERROR && b->kind != HIR_TY_ERROR) return false;
+    }
+    return true;
+}
+
 static bool types_equal(const HirType *a, const HirType *b) {
     if (!a || !b) return false;
     if (a->kind == HIR_TY_ERROR || b->kind == HIR_TY_ERROR) return true;
@@ -138,11 +159,11 @@ static bool types_equal(const HirType *a, const HirType *b) {
     }
     if (a->kind == HIR_TY_FUNC) {
         if (a->func.param_count != b->func.param_count || a->func.is_variadic != b->func.is_variadic ||
-            !types_equal(a->func.ret, b->func.ret)) {
+            !signature_types_equal(a->func.ret, b->func.ret)) {
             return false;
         }
         for (int i = 0; i < a->func.param_count; i++) {
-            if (!types_equal(a->func.params[i], b->func.params[i])) return false;
+            if (!signature_types_equal(a->func.params[i], b->func.params[i])) return false;
         }
     }
     return true;
@@ -256,8 +277,8 @@ static HirExpr *coerce_value(TypeChecker *tc, HirExpr *e, HirType *target, Span 
             return e;
         }
         if (is_ptr_to_const(target) && !is_ptr_to_const(e->type)) {
-            if (e->kind == HIR_EXPR_ADDR_OF) {
-                e->type = target;  // `&x` stored as `const T *` is itself a shared borrow
+            if (e->kind == HIR_EXPR_ADDR_OF || e->kind == HIR_EXPR_INT_LIT) {
+                e->type = target;  // `&x` stored as `const T *` is itself a shared borrow; `NULL` stays null
                 return e;
             }
             HirExpr *cast = ARENA_NEW(tc->arena, HirExpr);
@@ -301,6 +322,10 @@ static TokenType compound_assign_binop(TokenType op) {
         case TOKEN_RSHIFT_EQUAL:  return TOKEN_RSHIFT;
         default:                  return TOKEN_ERROR;
     }
+}
+
+static bool is_func_ptr(const HirType *t) {
+    return t && t->kind == HIR_TY_POINTER && t->pointee->kind == HIR_TY_FUNC;
 }
 
 static void format_type_name_unqual(const HirType *t, char *buf, size_t cap);
@@ -356,7 +381,14 @@ static void format_type_name_unqual(const HirType *t, char *buf, size_t cap) {
             } else if (fn->func.param_count == 0) {
                 snprintf(params, sizeof(params), "void");
             }
-            snprintf(buf, cap, "%s %s(%s)", ret, t == fn ? "" : "(*)", params);
+            // A returned function pointer wraps around it: `int (*(*)(char))(int)`
+            const char *name_at = is_func_ptr(fn->func.ret) ? strstr(ret, "(*)") : NULL;
+            if (name_at) {
+                const char *rest = name_at + 2;
+                snprintf(buf, cap, "%.*s%s(%s)%s", (int)(rest - ret), ret, t == fn ? "" : "(*)", params, rest);
+            } else {
+                snprintf(buf, cap, "%s %s(%s)", ret, t == fn ? "" : "(*)", params);
+            }
             break;
         }
         case HIR_TY_ARRAY: {
@@ -716,6 +748,16 @@ static HirType *resolve_ast_type(TypeChecker *tc, const AstType *ast_ty, Span sp
     return base;
 }
 
+// C's null pointer constants: `0`, and `(void *)0`, which is `NULL`
+static bool is_null_constant(const AstExpr *e) {
+    if (!e) return false;
+    if (e->kind == EXPR_CAST && e->cast.type->kind == TYPE_POINTER &&
+        e->cast.type->pointee->kind == TYPE_VOID && !e->cast.type->pointee->is_const) {
+        e = e->cast.operand;
+    }
+    return e->kind == EXPR_INT_LIT && e->int_val == 0;
+}
+
 // Allows assigning `0` (null), `void*`, or decaying `T[N]` arrays to `T*`
 static bool is_assignable(const HirType *target, const AstExpr *rhs_ast, const HirType *rhs_ty) {
     if (target->kind == HIR_TY_ERROR || rhs_ty->kind == HIR_TY_ERROR) return true;
@@ -725,8 +767,10 @@ static bool is_assignable(const HirType *target, const AstExpr *rhs_ast, const H
     if (is_numeric_type(target) && is_numeric_type(rhs_ty)) return true;
 
     if (target->kind == HIR_TY_POINTER) {
-        // C null pointer constant (`0`)
-        if (rhs_ast && rhs_ast->kind == EXPR_INT_LIT && rhs_ast->int_val == 0) return true;
+        if (is_null_constant(rhs_ast)) return true;
+
+        // `void *` holds object pointers only: C has no implicit conversion for function pointers
+        if (is_func_ptr(target) || is_func_ptr(rhs_ty)) return false;
 
         // `void *` <-> `T *`
         if (rhs_ty->kind == HIR_TY_POINTER &&
@@ -846,10 +890,28 @@ static bool reject_long_double(TypeChecker *tc, const HirType *ty, Span span, co
     return false;
 }
 
+// A struct type written before the struct was defined has no size: give it the final one
+static HirType *completed_type(TypeChecker *tc, HirType *t) {
+    if (t->kind != HIR_TY_STRUCT || t->size != 0 || !t->struct_def->is_complete) return t;
+    HirType *copy = ARENA_NEW(tc->arena, HirType);
+    *copy = *t;
+    copy->size = t->struct_def->size;
+    copy->align = t->struct_def->align;
+    return copy;
+}
+
 static HirExpr *check_expr_kind(TypeChecker *tc, const AstExpr *expr);
 
+// A function used as a value is a pointer to it: `f`, `&f`, `*f` and `*fp` all are
+static HirExpr *decay_function(TypeChecker *tc, HirExpr *e) {
+    if (e->type->kind != HIR_TY_FUNC) return e;
+    if (e->kind == HIR_EXPR_DEREF) return e->unary.operand;   // `*fp` is `fp` again
+    e->type = make_pointer_type(tc->arena, e->type, false);
+    return e;
+}
+
 static HirExpr *check_expr(TypeChecker *tc, const AstExpr *expr) {
-    HirExpr *out = check_expr_kind(tc, expr);
+    HirExpr *out = decay_function(tc, check_expr_kind(tc, expr));
     if (!reject_long_double(tc, out->type, expr->span, "this has type `long double`")) {
         out->type = tc->ty_error;
     }
@@ -906,10 +968,10 @@ static HirExpr *check_expr_kind(TypeChecker *tc, const AstExpr *expr) {
                 return out;
             }
             if (sym->kind == SYM_FUNC) {
-                char msg[160];
-                snprintf(msg, sizeof(msg), "function `%s` can only be called: function pointers are not supported yet",
-                         expr->ident);
-                diag_emit(tc->diag, DIAG_ERROR, expr->span, msg, "not called");
+                out->kind = HIR_EXPR_FUNC;
+                out->type = sym->type;
+                out->var.name = sym->name;
+                out->var.link_name = sym->func_def->link_name;
                 return out;
             }
             out->kind = HIR_EXPR_VAR;
@@ -922,10 +984,13 @@ static HirExpr *check_expr_kind(TypeChecker *tc, const AstExpr *expr) {
         }
 
         case EXPR_UNARY: {
-            HirExpr *operand = check_expr(tc, expr->unary.operand);
+            bool is_addr = expr->unary.op == TOKEN_AMPERSAND;
+            HirExpr *operand = is_addr ? check_expr_kind(tc, expr->unary.operand) : check_expr(tc, expr->unary.operand);
             if (operand->type->kind == HIR_TY_ERROR) return out;
 
-            if (expr->unary.op == TOKEN_AMPERSAND) {
+            if (is_addr) {
+                if (operand->type->kind == HIR_TY_FUNC) return decay_function(tc, operand);
+                if (!reject_long_double(tc, operand->type, expr->span, "this has type `long double`")) return out;
                 if (!operand->is_lvalue && operand->type->kind != HIR_TY_ARRAY) {
                     diag_emit(tc->diag, DIAG_ERROR, expr->span,
                               "cannot take address of temporary rvalue expression",
@@ -947,7 +1012,8 @@ static HirExpr *check_expr_kind(TypeChecker *tc, const AstExpr *expr) {
                     diag_emit(tc->diag, DIAG_ERROR, expr->span, msg, "cannot dereference non-pointer");
                     return out;
                 }
-                if (operand->type->kind == HIR_TY_POINTER && is_incomplete(operand->type->pointee)) {
+                if (operand->type->kind == HIR_TY_POINTER && is_incomplete(operand->type->pointee) &&
+                    !is_func_ptr(operand->type)) {
                     report_incomplete(tc, operand->type->pointee, expr->span, "cannot dereference this pointer");
                     return out;
                 }
@@ -1011,6 +1077,10 @@ static HirExpr *check_expr_kind(TypeChecker *tc, const AstExpr *expr) {
             if (!is_numeric_type(target->type) && target->type->kind != HIR_TY_POINTER) {
                 diag_emit(tc->diag, DIAG_ERROR, expr->span,
                           "cannot apply `++`/`--` to this type", "invalid operand type");
+                return out;
+            }
+            if (target->type->kind == HIR_TY_POINTER && is_incomplete(target->type->pointee)) {
+                report_incomplete(tc, target->type->pointee, expr->span, "pointer arithmetic needs the size");
                 return out;
             }
             HirExpr *one = ARENA_NEW(tc->arena, HirExpr);
@@ -1152,10 +1222,15 @@ static HirExpr *check_expr_kind(TypeChecker *tc, const AstExpr *expr) {
             if (bty->kind == HIR_TY_ARRAY) bty = make_pointer_type(tc->arena, bty->array.elem, false);
             if (is_numeric_type(aty) && is_numeric_type(bty)) {
                 common = arith_common_type(tc, aty, bty);
+            } else if (aty->kind == HIR_TY_POINTER && is_null_constant(else_ast)) {
+                common = aty;   // `c ? p : NULL`
+            } else if (bty->kind == HIR_TY_POINTER && is_null_constant(then_ast)) {
+                common = bty;
             } else if (aty->kind == HIR_TY_POINTER && bty->kind == HIR_TY_POINTER) {
                 // `void *` with `T *` gives `void *`; `const` on either side is kept
                 HirType *to = bty->pointee->kind == HIR_TY_VOID ? bty->pointee : aty->pointee;
-                if (to->kind == HIR_TY_VOID || types_equal(aty, bty)) {
+                bool mixes_func = is_func_ptr(aty) != is_func_ptr(bty);
+                if (types_equal(aty, bty) || (to->kind == HIR_TY_VOID && !mixes_func)) {
                     if (!to->is_const && (is_ptr_to_const(aty) || is_ptr_to_const(bty))) {
                         HirType *copy = ARENA_NEW(tc->arena, HirType);
                         *copy = *to;
@@ -1164,10 +1239,6 @@ static HirExpr *check_expr_kind(TypeChecker *tc, const AstExpr *expr) {
                     }
                     common = make_pointer_type(tc->arena, to, false);
                 }
-            } else if (aty->kind == HIR_TY_POINTER && is_assignable(aty, else_ast, bty)) {
-                common = aty;   // `c ? p : 0`
-            } else if (bty->kind == HIR_TY_POINTER && is_assignable(bty, then_ast, aty)) {
-                common = bty;
             } else if (types_equal(aty, bty)) {
                 common = aty;   // The same struct, or both `void`
             }
@@ -1224,6 +1295,10 @@ static HirExpr *check_expr_kind(TypeChecker *tc, const AstExpr *expr) {
                 } else if ((bin == TOKEN_PLUS || bin == TOKEN_MINUS) &&
                            target->type->kind == HIR_TY_POINTER) {
                     ok = is_integer_type(val->type);
+                    if (ok && is_incomplete(target->type->pointee)) {
+                        report_incomplete(tc, target->type->pointee, expr->span, "pointer arithmetic needs the size");
+                        return out;
+                    }
                 } else {
                     ok = is_numeric_type(target->type) && is_numeric_type(val->type);
                 }
@@ -1341,35 +1416,46 @@ static HirExpr *check_expr_kind(TypeChecker *tc, const AstExpr *expr) {
         }
 
         case EXPR_CALL: {
-            if (expr->call.callee->kind != EXPR_IDENT) {
-                diag_emit(tc->diag, DIAG_ERROR, expr->call.callee->span,
-                          "indirect function pointer calls are not yet supported", "expected function name");
-                return out;
-            }
-
-            InternedStr fn_name = expr->call.callee->ident;
-            Symbol *sym = lookup_symbol(tc, fn_name);
-
-            if (!sym && (strcmp(fn_name, "va_start") == 0 || strcmp(fn_name, "va_end") == 0 ||
-                         strcmp(fn_name, "va_copy") == 0)) {
-                return check_va_builtin(tc, expr, out);
-            }
-            if (!sym || sym->kind != SYM_FUNC) {
+            const AstExpr *callee_ast = expr->call.callee;
+            if (callee_ast->kind == EXPR_IDENT && !lookup_symbol(tc, callee_ast->ident)) {
+                InternedStr name = callee_ast->ident;
+                if (strcmp(name, "va_start") == 0 || strcmp(name, "va_end") == 0 || strcmp(name, "va_copy") == 0) {
+                    return check_va_builtin(tc, expr, out);
+                }
                 char msg[128];
-                snprintf(msg, sizeof(msg), "cannot find function `%s` in this scope", fn_name);
-                diag_emit(tc->diag, DIAG_ERROR, expr->call.callee->span, msg, "undeclared function");
+                snprintf(msg, sizeof(msg), "cannot find function `%s` in this scope", name);
+                diag_emit(tc->diag, DIAG_ERROR, callee_ast->span, msg, "undeclared function");
                 return out;
             }
 
-            HirFunction *fn = sym->func_def;
-            if (expr->call.arg_count != fn->param_count &&
-                !(fn->is_variadic && expr->call.arg_count > fn->param_count)) {
+            // Always a pointer here: a function's own name has become one
+            HirExpr *callee = check_expr(tc, callee_ast);
+            if (callee->type->kind == HIR_TY_ERROR) return out;
+            if (!is_func_ptr(callee->type)) {
+                char tbuf[128], msg[256];
+                format_type_name(callee->type, tbuf, sizeof(tbuf));
+                snprintf(msg, sizeof(msg), "cannot call a value of type `%s`", tbuf);
+                diag_emit(tc->diag, DIAG_ERROR, callee_ast->span, msg, "not a function or a pointer to one");
+                return out;
+            }
+            const HirType *fn = callee->type->pointee;
+            int param_count = fn->func.param_count;
+            if (expr->call.arg_count != param_count &&
+                !(fn->func.is_variadic && expr->call.arg_count > param_count)) {
                 char msg[160];
                 snprintf(msg, sizeof(msg),
                          "this function takes %s%d argument(s) but %d argument(s) were supplied",
-                         fn->is_variadic ? "at least " : "", fn->param_count, expr->call.arg_count);
+                         fn->func.is_variadic ? "at least " : "", param_count, expr->call.arg_count);
                 diag_emit(tc->diag, DIAG_ERROR, expr->span, msg, "wrong number of arguments");
                 return out;
+            }
+            HirType *ret = fn->func.ret;
+            if (ret->kind == HIR_TY_STRUCT) {
+                if (is_incomplete(ret)) {
+                    report_incomplete(tc, ret, expr->span, "the return type needs to be complete");
+                    return out;
+                }
+                ret = completed_type(tc, ret);
             }
 
             HirExpr **args = NULL;
@@ -1377,7 +1463,7 @@ static HirExpr *check_expr_kind(TypeChecker *tc, const AstExpr *expr) {
                 args = ARENA_ARRAY(tc->arena, HirExpr *, (size_t)expr->call.arg_count);
                 for (int i = 0; i < expr->call.arg_count; i++) {
                     args[i] = check_expr(tc, expr->call.args[i]);
-                    if (i >= fn->param_count) {
+                    if (i >= param_count) {
                         // Default argument promotions for `...`: float -> double, and the
                         // integer promotions (`char`, `short` -> `int`)
                         HirType *aty = args[i]->type;
@@ -1395,31 +1481,36 @@ static HirExpr *check_expr_kind(TypeChecker *tc, const AstExpr *expr) {
                         }
                         continue;
                     }
-                    if (!reject_long_double(tc, fn->params[i].type, expr->call.args[i]->span,
+                    if (!reject_long_double(tc, fn->func.params[i], expr->call.args[i]->span,
                                             "this parameter has type `long double`")) {
                         continue;
                     }
-                    if (!is_assignable(fn->params[i].type, expr->call.args[i], args[i]->type)) {
+                    if (!is_assignable(fn->func.params[i], expr->call.args[i], args[i]->type)) {
                         char ebuf[128], fbuf[128], msg[320];
-                        format_type_name(fn->params[i].type, ebuf, sizeof(ebuf));
+                        format_type_name(fn->func.params[i], ebuf, sizeof(ebuf));
                         format_type_name(args[i]->type, fbuf, sizeof(fbuf));
                         snprintf(msg, sizeof(msg),
                                  "mismatched argument type: expected `%s`, found `%s`", ebuf, fbuf);
                         diag_emit(tc->diag, DIAG_ERROR, expr->call.args[i]->span, msg, "wrong argument type");
                     } else {
-                        args[i] = coerce_value(tc, args[i], fn->params[i].type, expr->call.args[i]->span);
+                        args[i] = coerce_value(tc, args[i], fn->func.params[i], expr->call.args[i]->span);
                     }
                 }
             }
 
             out->kind = HIR_EXPR_CALL;
-            out->type = fn->return_type;
-            out->call.func_name = fn_name;
-            out->call.link_name = fn->link_name;
+            out->type = ret;
+            if (callee->kind == HIR_EXPR_FUNC) {   // `f(x)`, and `(*f)(x)`
+                out->call.func_name = callee->var.name;
+                out->call.link_name = callee->var.link_name;
+            } else {
+                out->call.callee = callee;
+                out->call.func_name = intern_cstr(tc->interner, "");
+            }
             out->call.args = args;
             out->call.arg_count = expr->call.arg_count;
-            out->call.fixed_arg_count = fn->param_count;
-            out->call.has_varargs = fn->is_variadic;
+            out->call.fixed_arg_count = param_count;
+            out->call.has_varargs = fn->func.is_variadic;
             return out;
         }
 
@@ -1487,6 +1578,18 @@ static HirExpr *check_expr_kind(TypeChecker *tc, const AstExpr *expr) {
             }
 
             if (target->kind == HIR_TY_POINTER) {
+                if (is_func_ptr(target) && is_integer_type(from)) {
+                    // Function pointers have special constants, such as <signal.h>'s
+                    // `SIG_IGN`, `((void (*)(int))1)`: values to compare, not to call
+                    ConstVal v;
+                    const char *why = NULL;
+                    if (eval_const(operand, &v, &why) && !v.is_float) {
+                        out->kind = HIR_EXPR_INT_LIT;
+                        out->type = target;
+                        out->int_val = v.i;
+                        return out;
+                    }
+                }
                 if (from->kind == HIR_TY_POINTER || from->kind == HIR_TY_ARRAY) {
                     const HirType *pointee = from->kind == HIR_TY_ARRAY ? from->array.elem : from->pointee;
                     if (pointee->is_const && !is_ptr_to_const(target)) {
@@ -1543,7 +1646,8 @@ static HirExpr *check_expr_kind(TypeChecker *tc, const AstExpr *expr) {
                 out->int_val = (long long)strlen(operand->str_val) + 1;
                 return out;
             } else {
-                ty = check_expr(tc, operand)->type;
+                ty = check_expr_kind(tc, operand)->type;   // A function does not decay here
+                if (!reject_long_double(tc, ty, operand->span, "this has type `long double`")) return out;
             }
             if (ty->kind == HIR_TY_ERROR) return out;
             if (ty->kind == HIR_TY_VOID || ty->size == 0) {
@@ -1551,7 +1655,8 @@ static HirExpr *check_expr_kind(TypeChecker *tc, const AstExpr *expr) {
                 format_type_name(ty, tbuf, sizeof(tbuf));
                 snprintf(msg, sizeof(msg), "cannot take the size of `%s`", tbuf);
                 diag_emit(tc->diag, DIAG_ERROR, expr->span, msg,
-                          ty->kind == HIR_TY_VOID ? "`void` has no size" : "incomplete type");
+                          ty->kind == HIR_TY_VOID ? "`void` has no size"
+                          : ty->kind == HIR_TY_FUNC ? "a function has no size" : "incomplete type");
                 return out;
             }
             out->kind = HIR_EXPR_INT_LIT;
@@ -1975,12 +2080,6 @@ static HirStmt *check_stmt(TypeChecker *tc, const AstStmt *stmt) {
 // Global variables: constant initializers folded at compile time
 // ----------------------------------------------------------------------------
 
-typedef struct ConstVal {
-    bool is_float;
-    long long i;
-    double f;
-} ConstVal;
-
 // Wrap an integer result to the width and signedness of `ty`, as the generated code
 // would. Done with unsigned arithmetic: no undefined behavior here.
 static long long const_wrap(const HirType *ty, unsigned long long v) {
@@ -2398,6 +2497,12 @@ static void fold_global_init(TypeChecker *tc, const AstDecl *d, HirGlobal *g) {
         return;
     }
 
+    if (is_func_ptr(ty) && lit->kind == HIR_EXPR_FUNC) {
+        g->init_kind = HIR_INIT_FUNC;
+        g->str_val = lit->var.link_name;
+        return;
+    }
+
     ConstVal v;
     const char *why = NULL;
     if (!eval_const(init, &v, &why)) {
@@ -2406,7 +2511,7 @@ static void fold_global_init(TypeChecker *tc, const AstDecl *d, HirGlobal *g) {
         diag_emit(tc->diag, DIAG_ERROR, span, msg, why);
         return;
     }
-    if (ty->kind == HIR_TY_POINTER && (v.is_float || v.i != 0)) {
+    if (ty->kind == HIR_TY_POINTER && !is_func_ptr(ty) && (v.is_float || v.i != 0)) {
         diag_emit(tc->diag, DIAG_ERROR, span,
                   "a global pointer can only be initialized to `0` or a string literal",
                   "not a null pointer constant");
@@ -2842,6 +2947,7 @@ static void hir_print_expr(const HirExpr *e) {
             if (e->var.is_global) printf("global %s: %s", e->var.name, ty_buf);
             else printf("%s#%u: %s", e->var.name, e->var.local_id, ty_buf);
             break;
+        case HIR_EXPR_FUNC:       printf("fn %s: %s", e->var.name, ty_buf); break;
         case HIR_EXPR_ADDR_OF:
             printf("(&"); hir_print_expr(e->unary.operand); printf("): %s", ty_buf); break;
         case HIR_EXPR_DEREF:
@@ -2876,7 +2982,8 @@ static void hir_print_expr(const HirExpr *e) {
             printf("("); hir_print_expr(e->field.base);
             printf(".%s [offset +%zu]): %s", e->field.field->name ? e->field.field->name : "(anonymous)", e->field.field->offset, ty_buf); break;
         case HIR_EXPR_CALL:
-            printf("%s(", e->call.func_name);
+            if (e->call.callee) { printf("("); hir_print_expr(e->call.callee); printf(")("); }
+            else printf("%s(", e->call.func_name);
             for (int i = 0; i < e->call.arg_count; i++) {
                 if (i > 0) printf(", ");
                 hir_print_expr(e->call.args[i]);
@@ -2982,6 +3089,7 @@ void hir_print(const HirModule *mod) {
             case HIR_INIT_INT:    printf("%lld\n", g->int_val); break;
             case HIR_INIT_FLOAT:  printf("%g\n", g->float_val); break;
             case HIR_INIT_STRING: printf("\"%s\"\n", g->str_val); break;
+            case HIR_INIT_FUNC:   printf("&%s\n", g->str_val); break;
         }
     }
     if (mod->global_count > 0) printf("\n");

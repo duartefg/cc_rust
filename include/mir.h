@@ -47,7 +47,8 @@ typedef enum {
     MIR_RV_CAST,           // Numeric conversion of `cast_from` to the destination's type
     MIR_RV_VA_START,       // Initialize the `va_list` that `va_ap` points to
     MIR_RV_VA_ARG,         // Fetch the next variadic argument (destination's type) from `va_ap`
-    MIR_RV_GLOBAL_ADDR     // Address of the global variable `global_name`
+    MIR_RV_GLOBAL_ADDR,    // Address of the global variable `global_name`
+    MIR_RV_FUNC_ADDR       // Address of the function whose symbol is `global_name`
 } MirRvalueKind;
 
 typedef struct {
@@ -68,7 +69,9 @@ typedef struct {
             MirOperand rhs;
         } binary;
         struct {
-            InternedStr func_name;
+            bool is_indirect;      // Call through the function pointer in local `callee`
+            MirLocalId callee;
+            InternedStr func_name; // "" when indirect
             InternedStr link_name; // The symbol to call; NULL means `func_name`
             MirOperand *args;
             int arg_count;

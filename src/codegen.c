@@ -508,7 +508,13 @@ static void emit_call(CodegenCtx *cg, MirPlace lhs, const HirType *lhs_ty, MirRv
 
     // %al = number of vector registers used, as variadic callees like printf() expect
     fprintf(cg->out, "    movl $%d, %%eax\n", sum.sse_used);
-    fprintf(cg->out, "    call %s@PLT\n", rhs.call.link_name ? rhs.call.link_name : rhs.call.func_name);
+    if (rhs.call.is_indirect) {
+        // %r11 carries no argument in any call
+        fprintf(cg->out, "    movq %d(%%rbp), %%r11\n", cg->local_offsets[rhs.call.callee]);
+        fprintf(cg->out, "    call *%%r11\n");
+    } else {
+        fprintf(cg->out, "    call %s@PLT\n", rhs.call.link_name ? rhs.call.link_name : rhs.call.func_name);
+    }
     if (area > 0) fprintf(cg->out, "    addq $%zu, %%rsp\n", area);
 
     if (!lhs_ty || lhs_ty->kind == HIR_TY_VOID || sret) return;   // sret: already in place
@@ -553,6 +559,13 @@ static void emit_stmt(CodegenCtx *cg, MirStmt stmt) {
 
         case MIR_RV_GLOBAL_ADDR:
             fprintf(cg->out, "    leaq %s(%%rip), %%rax\n", rhs.global_name);
+            emit_store_place(cg, lhs, lhs_ty);
+            break;
+
+        case MIR_RV_FUNC_ADDR:
+            // Through the GOT: the function may be in a shared library, and C requires one
+            // address for it program-wide
+            fprintf(cg->out, "    movq %s@GOTPCREL(%%rip), %%rax\n", rhs.global_name);
             emit_store_place(cg, lhs, lhs_ty);
             break;
 
@@ -1089,6 +1102,9 @@ static void emit_global(FILE *out, const HirGlobal *g) {
                 memcpy(&bits, &g->float_val, sizeof(double));
                 fprintf(out, "    .quad %llu\n", bits);
             }
+            break;
+        case HIR_INIT_FUNC:
+            fprintf(out, "    .quad %s\n", g->str_val);
             break;
         case HIR_INIT_STRING:
             fprintf(out, "    .quad .LG_%s\n", g->name);

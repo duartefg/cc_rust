@@ -215,6 +215,10 @@ def main():
         for t in extra:
             args.append(f"({t}){rng.randint(0, 1000)}")
         call = f"f{f}({', '.join(args)})"
+        if rng.random() < 0.4:   # The same call through a function pointer
+            types_only = ", ".join(spell(t) for t in params) + (", ..." if extra else "")
+            caller += f"        {spell(ret)} (*fp)({types_only or 'void'}) = f{f};\n"
+            call = rng.choice(["fp", "(*fp)"]) + call[len(f"f{f}"):]
         if isinstance(ret, Aggregate):
             caller += f"        {ret.name} r = {call};\n        note{tag[ret.name]}(&r);\n"
         else:

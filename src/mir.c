@@ -124,6 +124,21 @@ static MirOperand lower_expr_to_operand(MirBuilder *b, const HirExpr *expr);
 static void lower_cond(MirBuilder *b, const HirExpr *cond, MirBlockId then_bb,
                        MirBlockId else_bb, Span span);
 
+// Lowers a pointer that is about to be dereferenced or called to a local that holds it
+static MirLocalId lower_pointer_to_local(MirBuilder *b, const HirExpr *ptr) {
+    MirOperand op = lower_expr_to_operand(b, ptr);
+    if (op.kind == MIR_OP_COPY && !op.place.deref && !op.place.field) return op.place.local;
+    // `*s.p` / `**pp`: copy the pointer into a borrow temp, which reads it without moving it
+    MirLocalId tmp = mir_new_temp(b, ptr->type, ptr->span);
+    b->body->locals[tmp].is_borrow = true;
+    mir_push_stmt(b, (MirStmt){
+        .kind = MIR_STMT_ASSIGN,
+        .span = ptr->span,
+        .assign = { .lhs = { .local = tmp }, .rhs = { .kind = MIR_RV_USE, .use = op } }
+    });
+    return tmp;
+}
+
 static MirPlace lower_lvalue_to_place(MirBuilder *b, const HirExpr *expr) {
     if (expr->kind == HIR_EXPR_VAR && expr->var.is_global) {
         // A global lives outside the frame: take its address into a temp and go through
@@ -149,20 +164,7 @@ static MirPlace lower_lvalue_to_place(MirBuilder *b, const HirExpr *expr) {
         return (MirPlace){ .local = expr->var.local_id, .deref = false, .field = NULL };
     }
     if (expr->kind == HIR_EXPR_DEREF) {
-        MirOperand ptr_op = lower_expr_to_operand(b, expr->unary.operand);
-        if (ptr_op.kind == MIR_OP_COPY && !ptr_op.place.deref && !ptr_op.place.field) {
-            return (MirPlace){ .local = ptr_op.place.local, .deref = true, .field = NULL };
-        }
-        // `*s.p` / `**pp`: copy the pointer into a borrow temp, which reads it without moving it
-        MirLocalId tmp = mir_new_temp(b, expr->unary.operand->type, expr->span);
-        b->body->locals[tmp].is_borrow = true;
-        MirPlace lhs = { .local = tmp };
-        mir_push_stmt(b, (MirStmt){
-            .kind = MIR_STMT_ASSIGN,
-            .span = expr->span,
-            .assign = { .lhs = lhs, .rhs = { .kind = MIR_RV_USE, .use = ptr_op } }
-        });
-        return (MirPlace){ .local = tmp, .deref = true, .field = NULL };
+        return (MirPlace){ .local = lower_pointer_to_local(b, expr->unary.operand), .deref = true };
     }
     if (expr->kind == HIR_EXPR_FIELD) {
         MirPlace base = lower_lvalue_to_place(b, expr->field.base);
@@ -210,6 +212,18 @@ static MirOperand lower_expr_to_operand(MirBuilder *b, const HirExpr *expr) {
             return (MirOperand){ .kind = MIR_OP_CONST_INT, .type = expr->type, .int_val = expr->int_val };
         case HIR_EXPR_FLOAT_LIT:
             return (MirOperand){ .kind = MIR_OP_CONST_FLOAT, .type = expr->type, .float_val = expr->float_val };
+        case HIR_EXPR_FUNC: {
+            MirLocalId tmp = mir_new_temp(b, expr->type, expr->span);
+            mir_push_stmt(b, (MirStmt){
+                .kind = MIR_STMT_ASSIGN,
+                .span = expr->span,
+                .assign = {
+                    .lhs = { .local = tmp },
+                    .rhs = { .kind = MIR_RV_FUNC_ADDR, .global_name = expr->var.link_name }
+                }
+            });
+            return (MirOperand){ .kind = MIR_OP_COPY, .type = expr->type, .place = { .local = tmp } };
+        }
         case HIR_EXPR_STRING_LIT:
             return (MirOperand){ .kind = MIR_OP_CONST_STR, .type = expr->type, .str_val = expr->str_val };
         case HIR_EXPR_VAR:
@@ -543,6 +557,8 @@ static MirOperand lower_expr_to_operand(MirBuilder *b, const HirExpr *expr) {
             return (MirOperand){ .kind = MIR_OP_COPY, .type = expr->type, .place = target };
         }
         case HIR_EXPR_CALL: {
+            MirLocalId callee = 0;
+            if (expr->call.callee) callee = lower_pointer_to_local(b, expr->call.callee);
             MirOperand *args = NULL;
             if (expr->call.arg_count > 0) {
                 args = ARENA_ARRAY(b->arena, MirOperand, (size_t)expr->call.arg_count);
@@ -560,6 +576,8 @@ static MirOperand lower_expr_to_operand(MirBuilder *b, const HirExpr *expr) {
                     .rhs = {
                         .kind = MIR_RV_CALL,
                         .call = {
+                            .is_indirect = expr->call.callee != NULL,
+                            .callee = callee,
                             .func_name = expr->call.func_name,
                             .link_name = expr->call.link_name,
                             .args = args,
@@ -1168,7 +1186,7 @@ static SlotInfo join_slot(SlotInfo a, SlotInfo b) {
 
 // Dereferencing a pointer that is null, or may be: `malloc()` and friends return null
 // on failure, so like Rust's `Option<Box<T>>` the result must be checked before use.
-static void report_null_deref(const CheckCtx *cx, const SlotInfo *info, uint32_t id, Span span) {
+static void report_null_deref(const CheckCtx *cx, const SlotInfo *info, uint32_t id, bool is_call, Span span) {
     // A temp (`p[i]` lowers to `_t = p + i; *_t`) is reported under the variable it came from
     uint32_t named = id;
     if (id < cx->t->n_locals && cx->body->locals[id].is_temp && info->null_src < cx->t->n_slots) {
@@ -1180,10 +1198,12 @@ static void report_null_deref(const CheckCtx *cx, const SlotInfo *info, uint32_t
     }
     char msg[256], label[160], note[256], note_label[240];
     if (info->null == NULL_IS) {
-        snprintf(msg, sizeof(msg), "dereference of null pointer `%s`", name);
+        snprintf(msg, sizeof(msg), is_call ? "call through null function pointer `%s`"
+                                           : "dereference of null pointer `%s`", name);
         snprintf(label, sizeof(label), "`%s` is null here", name);
     } else {
-        snprintf(msg, sizeof(msg), "dereference of `%s`, which may be null", name);
+        snprintf(msg, sizeof(msg), is_call ? "call through `%s`, which may be null"
+                                           : "dereference of `%s`, which may be null", name);
         snprintf(label, sizeof(label), "`%s` is not checked for null before this use", name);
     }
     diag_emit(cx->diag, DIAG_ERROR, span, msg, label);
@@ -1203,15 +1223,19 @@ static void report_null_deref(const CheckCtx *cx, const SlotInfo *info, uint32_t
         snprintf(note, sizeof(note), "`%s` is null because of this", name);
         snprintf(note_label, sizeof(note_label), "set to null or tested as null here");
     } else {
-        snprintf(note, sizeof(note), "`%s` is null on some paths that reach the dereference", name);
+        snprintf(note, sizeof(note), "`%s` is null on some paths that reach the %s", name,
+                 is_call ? "call" : "dereference");
         snprintf(note_label, sizeof(note_label), "may become null here");
     }
     diag_emit(cx->diag, DIAG_NOTE, info->null_span, note, note_label);
 }
 
+typedef enum { READ_VALUE, READ_DEREF, READ_CALL } ReadKind;
+
 static void check_slot_read(const CheckCtx *cx, const SlotInfo *slots, uint32_t id,
-                            bool deref, Span span) {
+                            ReadKind how, Span span) {
     if (!cx->emit_errors || id == NO_SLOT || cx->reported[id]) return;
+    bool deref = how != READ_VALUE;
 
     SlotInfo info = slots[id];
     const char *name = slot_name(cx->body, cx->t, id);
@@ -1263,7 +1287,7 @@ static void check_slot_read(const CheckCtx *cx, const SlotInfo *slots, uint32_t 
         diag_emit(diag, DIAG_ERROR, span, msg, label);
         cx->reported[id] = true;
     } else if (deref && info.state != STATE_BOTTOM && info.null != NULL_NONNULL) {
-        report_null_deref(cx, &info, id, span);
+        report_null_deref(cx, &info, id, how == READ_CALL, span);
         cx->reported[id] = true;
     }
 }
@@ -1273,10 +1297,10 @@ static void check_slot_read(const CheckCtx *cx, const SlotInfo *slots, uint32_t 
 static void check_place_read(const CheckCtx *cx, const SlotInfo *slots, MirPlace place,
                              const HirType *ty, Span span) {
     uint32_t s = slot_of_place(cx->t, place);
-    check_slot_read(cx, slots, s != NO_SLOT ? s : place.local, place.deref, span);
+    check_slot_read(cx, slots, s != NO_SLOT ? s : place.local, place.deref ? READ_DEREF : READ_VALUE, span);
     uint32_t lo, hi;
     if (place_field_slots(cx->t, place, ty, &lo, &hi)) {
-        for (uint32_t f = lo; f < hi; f++) check_slot_read(cx, slots, f, false, span);
+        for (uint32_t f = lo; f < hi; f++) check_slot_read(cx, slots, f, READ_VALUE, span);
     }
 }
 
@@ -1438,7 +1462,7 @@ static void transfer_stmt(const CheckCtx *cx, SlotInfo *slots, const MirStmt *st
 
     // If writing through a dereference `*ptr = val`, `ptr` itself is being read/dereferenced!
     if (lhs.deref) {
-        check_slot_read(cx, slots, lhs.local, true, span);
+        check_slot_read(cx, slots, lhs.local, READ_DEREF, span);
     }
 
     // Check operands read on the RHS
@@ -1448,7 +1472,7 @@ static void transfer_stmt(const CheckCtx *cx, SlotInfo *slots, const MirStmt *st
             break;
         case MIR_RV_REF:
             if (rhs.ref_place.deref) {
-                check_slot_read(cx, slots, rhs.ref_place.local, true, span);
+                check_slot_read(cx, slots, rhs.ref_place.local, READ_DEREF, span);
             }
             break;
         case MIR_RV_UNARY:
@@ -1462,12 +1486,14 @@ static void transfer_stmt(const CheckCtx *cx, SlotInfo *slots, const MirStmt *st
             check_operand_read(cx, slots, rhs.va_ap, span);
             break;
         case MIR_RV_GLOBAL_ADDR:
+        case MIR_RV_FUNC_ADDR:
             break;
         case MIR_RV_BINARY:
             check_operand_read(cx, slots, rhs.binary.lhs, span);
             check_operand_read(cx, slots, rhs.binary.rhs, span);
             break;
         case MIR_RV_CALL:
+            if (rhs.call.is_indirect) check_slot_read(cx, slots, rhs.call.callee, READ_CALL, span);
             for (int a = 0; a < rhs.call.arg_count; a++) {
                 // `free(p)` on a freed `p` is reported below as a double free
                 if (a == 0 && strcmp(rhs.call.func_name, "free") == 0 &&
@@ -1808,12 +1834,14 @@ static void stmt_uses(const BorrowCk *bc, const MirStmt *st, uint64_t *set) {
         case MIR_RV_CAST:     use_operand(bc, set, rhs.cast_from); break;
         case MIR_RV_VA_START:
         case MIR_RV_VA_ARG:   use_operand(bc, set, rhs.va_ap); break;
-        case MIR_RV_GLOBAL_ADDR: break;
+        case MIR_RV_GLOBAL_ADDR:
+        case MIR_RV_FUNC_ADDR: break;
         case MIR_RV_BINARY:
             use_operand(bc, set, rhs.binary.lhs);
             use_operand(bc, set, rhs.binary.rhs);
             break;
         case MIR_RV_CALL:
+            if (rhs.call.is_indirect) bit_set(set, rhs.call.callee);
             for (int a = 0; a < rhs.call.arg_count; a++) use_operand(bc, set, rhs.call.args[a]);
             break;
     }
@@ -1952,7 +1980,9 @@ static void holds_transfer(const BorrowCk *bc, uint64_t *H, const MirStmt *st, i
             holds_add_operand(bc, H, rhs.binary.rhs, acc);
             break;
         case MIR_RV_CALL:
-            // Like Rust's lifetime elision: a returned pointer may borrow from any pointer argument
+            // Like Rust's lifetime elision: a returned pointer may borrow from any pointer
+            // argument. A function pointer borrows nothing.
+            if (dst_ty->pointee && dst_ty->pointee->kind == HIR_TY_FUNC) break;
             for (int a = 0; a < rhs.call.arg_count; a++) holds_add_operand(bc, H, rhs.call.args[a], acc);
             break;
         default:
@@ -2163,6 +2193,7 @@ static void collect_accesses(const BorrowCk *bc, const MirStmt *st, AccessList *
             access_operand(bc, list, rhs.va_ap);
             break;
         case MIR_RV_GLOBAL_ADDR:
+        case MIR_RV_FUNC_ADDR:
             break;
         case MIR_RV_BINARY:
             access_operand(bc, list, rhs.binary.lhs);
@@ -2171,6 +2202,12 @@ static void collect_accesses(const BorrowCk *bc, const MirStmt *st, AccessList *
         case MIR_RV_CALL: {
             bool is_free = strcmp(rhs.call.func_name, "free") == 0;
             int owning = call_owning_arg_count(rhs);
+            if (rhs.call.is_indirect) {
+                access_operand(bc, list, (MirOperand){
+                    .kind = MIR_OP_COPY, .type = bc->body->locals[rhs.call.callee].type,
+                    .place = { .local = rhs.call.callee }
+                });
+            }
             for (int a = 0; a < rhs.call.arg_count; a++) {
                 MirOperand arg = rhs.call.args[a];
                 access_operand(bc, list, arg);
@@ -2676,6 +2713,9 @@ void mir_print(const MirModule *mir) {
                     case MIR_RV_GLOBAL_ADDR:
                         printf("&global %s", rv.global_name);
                         break;
+                    case MIR_RV_FUNC_ADDR:
+                        printf("&fn %s", rv.global_name);
+                        break;
                     case MIR_RV_VA_START:
                     case MIR_RV_VA_ARG:
                         printf("%s(", rv.kind == MIR_RV_VA_START ? "va_start" : "va_arg");
@@ -2693,7 +2733,8 @@ void mir_print(const MirModule *mir) {
                         mir_print_operand(body, rv.binary.rhs);
                         break;
                     case MIR_RV_CALL:
-                        printf("%s(", rv.call.func_name);
+                        if (rv.call.is_indirect) printf("(*_%u)(", rv.call.callee);
+                        else printf("%s(", rv.call.func_name);
                         for (int a = 0; a < rv.call.arg_count; a++) {
                             if (a > 0) printf(", ");
                             mir_print_operand(body, rv.call.args[a]);
