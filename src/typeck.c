@@ -32,6 +32,7 @@ typedef struct Scope {
     int count;
     int capacity;
     size_t typedef_mark;   // Where its typedefs start in `typedefs`; they go when it ends
+    size_t tag_mark;       // The same for its struct tags in `tags`
 } Scope;
 
 typedef struct {
@@ -75,7 +76,9 @@ typedef struct {
     HirStructDef *va_tag;    // Built-in `struct __va_list_tag` (System V AMD64 layout)
 
     // Registered structs
-    ArenaVec structs;    // HirStructDef *
+    ArenaVec structs;    // HirStructDef *: all of them, for the module
+    ArenaVec tags;       // HirStructDef *: the struct and union tags in scope, innermost last
+    bool file_tags_only; // Tags in blocks are not seen: resolving a file-scope typedef
 
     // Registered typedefs
     ArenaVec typedefs;   // TypedefEntry
@@ -446,6 +449,9 @@ static void format_type_name_unqual(const HirType *t, char *buf, size_t cap) {
         case HIR_TY_LONG_DOUBLE: snprintf(buf, cap, "long double"); break;
         case HIR_TY_STRUCT:
             if (t->struct_def->is_anonymous) snprintf(buf, cap, "%s", t->struct_def->name);
+            else if (t->struct_def->in_block)   // Tell it from an outer one of that name
+                snprintf(buf, cap, "%s %s (line %d)", t->struct_def->is_union ? "union" : "struct", t->struct_def->name,
+                         t->struct_def->span.line);
             else snprintf(buf, cap, "%s %s", t->struct_def->is_union ? "union" : "struct", t->struct_def->name);
             break;
         case HIR_TY_FUNC:
@@ -502,12 +508,16 @@ static void push_scope(TypeChecker *tc) {
     s->capacity = 16;
     s->symbols = ARENA_ARRAY(tc->arena, Symbol, 16);
     s->typedef_mark = tc->typedefs.len;
+    s->tag_mark = tc->tags.len;
     tc->current_scope = s;
 }
 
 static void pop_scope(TypeChecker *tc) {
     if (tc->current_scope) {
-        if (tc->current_scope->parent) tc->typedefs.len = tc->current_scope->typedef_mark;   // A block's typedefs
+        if (tc->current_scope->parent) {   // A block's typedefs and tags
+            tc->typedefs.len = tc->current_scope->typedef_mark;
+            tc->tags.len = tc->current_scope->tag_mark;
+        }
         tc->current_scope = tc->current_scope->parent;
     }
 }
@@ -543,12 +553,28 @@ static Symbol *insert_symbol(TypeChecker *tc, Symbol sym) {
     return &s->symbols[s->count++];
 }
 
-static HirStructDef *find_struct(TypeChecker *tc, InternedStr name) {
-    HirStructDef **structs = tc->structs.data;
-    for (size_t i = 0; i < tc->structs.len; i++) {
-        if (structs[i]->name == name) return structs[i];
+// The outermost block scope, inside the file scope: what it holds was declared in a function
+static Scope *function_scope(TypeChecker *tc) {
+    Scope *s = tc->current_scope;
+    if (!s || !s->parent) return NULL;
+    while (s->parent->parent) s = s->parent;
+    return s;
+}
+
+// Where the tag `name` in scope is in `tags`, the innermost one, or -1
+static long find_struct_index(TypeChecker *tc, InternedStr name) {
+    HirStructDef **tags = tc->tags.data;
+    Scope *fs = tc->file_tags_only ? function_scope(tc) : NULL;
+    size_t end = fs ? fs->tag_mark : tc->tags.len;
+    for (size_t i = end; i-- > 0;) {
+        if (tags[i]->name == name) return (long)i;
     }
-    return NULL;
+    return -1;
+}
+
+static HirStructDef *find_struct(TypeChecker *tc, InternedStr name) {
+    long i = find_struct_index(tc, name);
+    return i < 0 ? NULL : ((HirStructDef **)tc->tags.data)[i];
 }
 
 // A struct tag, incomplete until its definition is laid out. `struct T *p` may name a
@@ -559,6 +585,7 @@ static HirStructDef *declare_struct(TypeChecker *tc, InternedStr name, bool is_u
     sdef->is_union = is_union;
     sdef->span = span;
     ARENA_VEC_PUSH(tc->arena, tc->structs, HirStructDef *) = sdef;
+    ARENA_VEC_PUSH(tc->arena, tc->tags, HirStructDef *) = sdef;
     return sdef;
 }
 
@@ -629,7 +656,9 @@ static size_t attr_value(TypeChecker *tc, AstAttr *attr) {
         long long n = 0;
         attr->cached_align = -1;
         if (eval_int_constant(tc, attr->align, "alignment", &n)) {
-            if (n <= 0 || (n & (n - 1)) != 0) {
+            if (n == 0 && attr->is_alignas) {
+                attr->cached_align = -2;   // `_Alignas(0)` changes nothing
+            } else if (n <= 0 || (n & (n - 1)) != 0) {
                 diag_emit(tc->diag, DIAG_ERROR, attr->align->span, "an alignment must be a positive power of 2",
                           "invalid alignment");
             } else if (n > MAX_ALIGNMENT) {
@@ -697,8 +726,14 @@ static HirType *find_typedef(TypeChecker *tc, InternedStr alias) {
     for (size_t i = tc->typedefs.len; i-- > 0;) {   // The innermost one
         if (typedefs[i].alias != alias) continue;
         if (typedefs[i].ast && typedefs[i].target->kind != HIR_TY_ERROR) {
-            return resolve_typedef(tc, typedefs[i].ast, typedefs[i].attrs,
-                                   typedefs[i].was_incomplete, typedefs[i].span);
+            // Tags in it mean those of the typedef's scope, not those of a block here
+            Scope *fs = function_scope(tc);
+            bool saved = tc->file_tags_only;
+            tc->file_tags_only = saved || !fs || i < fs->typedef_mark;
+            HirType *t = resolve_typedef(tc, typedefs[i].ast, typedefs[i].attrs, typedefs[i].was_incomplete,
+                                         typedefs[i].span);
+            tc->file_tags_only = saved;
+            return t;
         }
         return typedefs[i].target;
     }
@@ -2082,9 +2117,11 @@ static HirExpr *check_expr_kind(TypeChecker *tc, const AstExpr *expr) {
             // The operand is type-checked for its type, but never evaluated
             HirType *ty;
             const AstExpr *operand = expr->size_of.operand;
+            bool is_alignof = expr->size_of.is_alignof;
+            const char *what = is_alignof ? "alignment" : "size";
             if (expr->size_of.type) {
                 ty = resolve_ast_type(tc, expr->size_of.type, expr->span);
-            } else if (literal_array_size(tc, operand) > 0) {
+            } else if (!is_alignof && literal_array_size(tc, operand) > 0) {
                 out->kind = HIR_EXPR_INT_LIT;
                 out->type = tc->ty_ulong;   // `size_t`
                 out->int_val = (long long)literal_array_size(tc, operand);
@@ -2094,7 +2131,7 @@ static HirExpr *check_expr_kind(TypeChecker *tc, const AstExpr *expr) {
                 ty = sized->type;
                 if (sized->kind == HIR_EXPR_FIELD && sized->field.field->bit_width) {
                     char msg[160];
-                    snprintf(msg, sizeof(msg), "cannot take the size of bit-field `%s`", sized->field.field->name);
+                    snprintf(msg, sizeof(msg), "cannot take the %s of bit-field `%s`", what, sized->field.field->name);
                     diag_emit(tc->diag, DIAG_ERROR, expr->span, msg, "its size is not a number of bytes");
                     return out;
                 }
@@ -2104,15 +2141,16 @@ static HirExpr *check_expr_kind(TypeChecker *tc, const AstExpr *expr) {
             if (ty->kind == HIR_TY_VOID || ty->size == 0) {
                 char tbuf[128], msg[256];
                 format_type_name(ty, tbuf, sizeof(tbuf));
-                snprintf(msg, sizeof(msg), "cannot take the size of `%s`", tbuf);
+                snprintf(msg, sizeof(msg), "cannot take the %s of `%s`", what, tbuf);
                 diag_emit(tc->diag, DIAG_ERROR, expr->span, msg,
-                          ty->kind == HIR_TY_VOID ? "`void` has no size"
-                          : ty->kind == HIR_TY_FUNC ? "a function has no size" : "incomplete type");
+                          ty->kind == HIR_TY_VOID ? (is_alignof ? "`void` has no alignment" : "`void` has no size")
+                          : ty->kind == HIR_TY_FUNC ? (is_alignof ? "a function has no alignment" : "a function has no size")
+                          : "incomplete type");
                 return out;
             }
             out->kind = HIR_EXPR_INT_LIT;
             out->type = tc->ty_ulong;   // `size_t`
-            out->int_val = (long long)ty->size;
+            out->int_val = (long long)(is_alignof ? ty->align : ty->size);
             return out;
         }
 
@@ -3930,7 +3968,10 @@ static void check_definition_signature(TypeChecker *tc, const AstDecl *d, HirFun
 // Registers a struct or union definition and lays it out
 static void define_struct(TypeChecker *tc, const AstDecl *d) {
     const char *kw = d->struct_decl.is_union ? "union" : "struct";
-    HirStructDef *sdef = find_struct(tc, d->name);
+    long at = find_struct_index(tc, d->name);
+    // A definition in a block makes a new type, which hides one of an enclosing scope
+    if (at >= 0 && tc->current_scope->parent && (size_t)at < tc->current_scope->tag_mark) at = -1;
+    HirStructDef *sdef = at < 0 ? NULL : ((HirStructDef **)tc->tags.data)[at];
     if (sdef && (sdef->is_defined || sdef->is_union != d->struct_decl.is_union)) {
         char msg[160];
         if (sdef->is_defined) snprintf(msg, sizeof(msg), "redefinition of `%s %s`", kw, d->name);
@@ -3942,6 +3983,7 @@ static void define_struct(TypeChecker *tc, const AstDecl *d) {
     if (!sdef) sdef = declare_struct(tc, d->name, d->struct_decl.is_union, d->span);
     sdef->is_defined = true;
     sdef->is_anonymous = d->struct_decl.is_anonymous;
+    sdef->in_block = tc->current_scope->parent != NULL;
     sdef->span = d->span;
     // Fields and byte offsets now, in declaration order, so that a later
     // `typedef struct S arr[1];` sees a complete type (structs nested in a

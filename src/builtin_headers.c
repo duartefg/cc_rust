@@ -137,10 +137,20 @@ static const char FLOAT_H[] =
     "#define LDBL_HAS_SUBNORM 1\n"
     "#endif\n";
 
+static const char STDALIGN_H[] =
+    "/* cc_rust <stdalign.h> */\n"
+    "#ifndef __alignas_is_defined\n"
+    "#define alignas _Alignas\n"
+    "#define alignof _Alignof\n"
+    "#define __alignas_is_defined 1\n"
+    "#define __alignof_is_defined 1\n"
+    "#endif\n";
+
 static const struct {
     const char *name;
     const char *text;
 } BUILTIN_HEADERS[] = {
+    { "stdalign.h", STDALIGN_H },
     { "stddef.h", STDDEF_H },
     { "stdarg.h", STDARG_H },
     { "stdbool.h", STDBOOL_H },

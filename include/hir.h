@@ -47,6 +47,7 @@ typedef struct {
     size_t align;       // Required alignment in bytes
     bool is_union;      // All fields at offset 0
     bool is_anonymous;
+    bool in_block;          // Defined in a function, where it may hide a tag of the same name
     bool is_defined;    // A definition `struct T { ... }` was seen
     bool is_complete;   // True once body has been resolved
     Span span;

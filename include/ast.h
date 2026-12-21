@@ -41,6 +41,7 @@ typedef struct AstAttr {
     bool is_packed;            // Else `aligned`
     struct AstExpr *align;     // `aligned(N)`; NULL for plain `aligned`, which means 16
     long long cached_align;    // Set by the type checker on first use; 0 before, -1 if invalid
+    bool is_alignas;           // `_Alignas(N)`, where N may be 0 (no change)
     Span span;
     struct AstAttr *next;
 } AstAttr;
@@ -240,6 +241,7 @@ typedef struct AstExpr {
         struct {
             struct AstType *type;     // `sizeof(T)`; NULL for `sizeof expr`
             struct AstExpr *operand;  // `sizeof expr`, never evaluated
+            bool is_alignof;          // `_Alignof` (`__alignof__`): the alignment instead
         } size_of;
 
         struct {

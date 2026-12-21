@@ -222,6 +222,20 @@ static bool is_attribute_start(Token tok) {
     return token_is(tok, "__attribute__") || token_is(tok, "__attribute");
 }
 
+// `[[deprecated]]`: a C23 attribute
+static bool is_std_attribute_start(Parser *p) {
+    return check(p, TOKEN_LBRACKET) && peek(p)->type == TOKEN_LBRACKET;
+}
+
+static bool is_alignas(Token tok) {
+    return token_is(tok, "_Alignas") || token_is(tok, "alignas");
+}
+
+static bool is_alignof(Token tok) {
+    return token_is(tok, "_Alignof") || token_is(tok, "alignof") || token_is(tok, "__alignof__") ||
+           token_is(tok, "__alignof");
+}
+
 // The attributes that change how a type is laid out or passed, other than `packed` and
 // `aligned`. They are refused, not silently ignored.
 static const char *unsupported_attribute(Token name) {
@@ -316,9 +330,71 @@ static void parse_attribute(Parser *p, AstAttr **attrs) {
     }
 }
 
-// Parses any `__attribute__((...))`s here
+// `[[a, gnu::b(1), c]]`, after its `[[`: `gnu::` ones mean what they do in `__attribute__`,
+// `noreturn` too, and the others give hints (`deprecated`, `nodiscard`, `fallthrough`, ...)
+static void parse_std_attributes(Parser *p, AstAttr **attrs) {
+    while (!check(p, TOKEN_RBRACKET) && !check(p, TOKEN_EOF)) {
+        if (match(p, TOKEN_COMMA)) continue;
+        Token name = p->current;
+        if (name.type != TOKEN_IDENTIFIER) {
+            parser_error_at(p, name, "expected an attribute name", "expected a name");
+            return;
+        }
+        advance(p);
+        if (check(p, TOKEN_COLON) && peek(p)->type == TOKEN_COLON) {   // `vendor::name`
+            advance(p);
+            advance(p);
+            bool gnu = token_is(name, "gnu") || token_is(name, "__gnu__");
+            if (gnu && check(p, TOKEN_IDENTIFIER)) {
+                parse_attribute(p, attrs);
+                continue;
+            }
+            if (!match(p, TOKEN_IDENTIFIER)) {
+                parser_error_at(p, p->current, "expected an attribute name after `::`", "expected a name");
+                return;
+            }
+        } else if (token_is(name, "noreturn") || token_is(name, "_Noreturn") || token_is(name, "__noreturn__")) {
+            p->is_noreturn = true;
+        }
+        if (!match(p, TOKEN_LPAREN)) continue;
+        for (int depth = 1; depth > 0 && !check(p, TOKEN_EOF); advance(p)) {
+            if (check(p, TOKEN_LPAREN)) depth++;
+            if (check(p, TOKEN_RPAREN)) depth--;
+        }
+    }
+    if (consume(p, TOKEN_RBRACKET, "expected `]]` after an attribute", "expected `]`")) {
+        consume(p, TOKEN_RBRACKET, "expected `]]` after an attribute", "expected `]`");
+    }
+}
+
+static AstExpr *parse_alignof(Parser *p, Token tok);
+static bool is_type_start(const Parser *p);
+
+// `_Alignas(N)` or `_Alignas(T)`, which asks for the alignment of T, as `aligned`
+static void parse_alignas(Parser *p, AstAttr **attrs) {
+    Token tok = p->current;
+    advance(p);
+    AstAttr *attr = ARENA_NEW(p->arena, AstAttr);
+    attr->is_alignas = true;
+    attr->span = tok.span;
+    attr->next = *attrs;
+    *attrs = attr;
+    if (!check(p, TOKEN_LPAREN)) {
+        parser_error_at(p, p->current, "expected `(` after `_Alignas`", "expected `(`");
+        return;
+    }
+    attr->align = parse_alignof(p, tok);   // A constant, or `_Alignof(T)`
+}
+
+// Parses any `__attribute__((...))`s and `[[...]]`s here
 static void parse_attributes(Parser *p, AstAttr **attrs) {
-    while (is_attribute_start(p->current)) {
+    while (is_attribute_start(p->current) || is_std_attribute_start(p)) {
+        if (check(p, TOKEN_LBRACKET)) {
+            advance(p);
+            advance(p);
+            parse_std_attributes(p, attrs);
+            continue;
+        }
         advance(p);
         if (!consume(p, TOKEN_LPAREN, "expected `((` after `__attribute__`", "expected `(`") ||
             !consume(p, TOKEN_LPAREN, "expected `((` after `__attribute__`", "expected `(`")) {
@@ -412,7 +488,9 @@ static bool is_type_start(const Parser *p) {
             return true;
         case TOKEN_IDENTIFIER:
             return is_typedef_name(p, p->current) || is_ignored_word(p->current) || is_typeof(p->current) ||
-                   is_attribute_start(p->current);
+                   is_attribute_start(p->current) || is_alignas(p->current);
+        case TOKEN_LBRACKET:
+            return is_std_attribute_start((Parser *)p);   // Only reads ahead
         default:
             return false;
     }
@@ -721,8 +799,13 @@ static void parse_decl_specs(Parser *p, DeclSpecs *specs) {
             advance(p);
             continue;
         }
-        if (is_attribute_start(p->current)) {
+        if (is_attribute_start(p->current) || is_std_attribute_start(p)) {
             parse_attributes(p, &specs->attrs);
+            has_attributes = true;
+            continue;
+        }
+        if (is_alignas(p->current)) {
+            parse_alignas(p, &specs->attrs);
             has_attributes = true;
             continue;
         }
@@ -843,6 +926,7 @@ static void parse_param_list(Parser *p, ArenaVec *params, bool *out_variadic) {
 // left: `a[2][3]` is an array of 2 arrays of 3
 static AstType *parse_declarator_suffixes(Parser *p, AstType *type) {
     if (!check(p, TOKEN_LBRACKET) && !check(p, TOKEN_LPAREN)) return type;
+    if (is_std_attribute_start(p)) return type;   // `int x [[maybe_unused]]`
     if (!enter_nesting(p)) {
         leave_nesting(p);
         return type;
@@ -1268,9 +1352,37 @@ static void parse_typeof(Parser *p, AstType *type) {
     consume(p, TOKEN_RPAREN, "expected `)` after the operand of `typeof`", "expected `)`");
 }
 
+// `_Alignof(T)` or `__alignof__ expr`, after the keyword. After `_Alignas`, `(N)` gives N
+// itself.
+static AstExpr *parse_alignof(Parser *p, Token tok) {
+    AstExpr *expr = ARENA_NEW(p->arena, AstExpr);
+    expr->kind = EXPR_SIZEOF;
+    expr->span = tok.span;
+    expr->size_of.is_alignof = true;
+    bool is_statement = check(p, TOKEN_LPAREN) && peek(p)->type == TOKEN_LBRACE;   // `({ ... })`
+    if (is_statement || !match(p, TOKEN_LPAREN)) {
+        expr->size_of.operand = parse_expression_prec(p, PREC_UNARY);
+        return expr;
+    }
+    skip_extension(p);
+    AstExpr *operand = NULL;
+    if (is_type_start(p)) expr->size_of.type = parse_type_of(p, expr);
+    else operand = parse_expression(p);
+    consume(p, TOKEN_RPAREN, "expected `)` after the operand", "expected `)` here");
+    if (!operand) return expr;
+    if (is_alignas(tok)) return operand;
+    expr->size_of.operand = parse_operators(p, operand, PREC_UNARY);
+    return expr;
+}
+
 static AstExpr *parse_prefix(Parser *p) {
     skip_extension(p);
     Token tok = p->current;
+
+    if (is_alignof(tok)) {
+        advance(p);
+        return parse_alignof(p, tok);
+    }
 
     if (match(p, TOKEN_NUMBER)) {
         AstExpr *expr = ARENA_NEW(p->arena, AstExpr);
@@ -2315,6 +2427,7 @@ static void print_expr(const AstExpr *e) {
             break;
         case EXPR_SIZEOF:
             printf("sizeof(");
+            if (e->size_of.is_alignof) printf("alignof ");
             if (e->size_of.type) print_type(e->size_of.type);
             else print_expr(e->size_of.operand);
             printf(")");
