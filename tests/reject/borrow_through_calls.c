@@ -1,5 +1,5 @@
 // expect-error: cannot borrow `a` as mutable more than once at a time
-// expect-error: cannot borrow `b` as mutable more than once at a time
+// expect-error: cannot borrow `b` as mutable because it is also borrowed as shared
 // expect-error: `buf` does not live long enough
 // expect-error: `config` does not live long enough
 // expect-error: `inner` does not live long enough
@@ -9,8 +9,8 @@
 // expect-error: cannot assign to `r->x` because it is borrowed
 // expect-error: cannot borrow `*w` as mutable more than once at a time
 // expect-error: cannot borrow `*s` as mutable because it is also borrowed as shared
-// expect-error: cannot borrow `t` as mutable more than once at a time
-// expect-error: cannot borrow `u` as mutable more than once at a time
+// expect-error: cannot borrow `t` as mutable because it is also borrowed as shared
+// expect-error: cannot borrow `u` as mutable because it is also borrowed as shared
 // What a function returns may point into its arguments, or to what they lead to.
 #include <stdlib.h>
 struct Vec { int *data; int len; };
