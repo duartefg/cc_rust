@@ -1514,7 +1514,6 @@ static SlotInfo join_slot(SlotInfo a, SlotInfo b) {
 
 // Dereferencing a pointer that is null, or may be: `malloc()` and friends return null
 // on failure, so like Rust's `Option<Box<T>>` the result must be checked before use.
-static bool field_path(const HirType *ty, size_t off, const HirType *want, char *buf, size_t cap);
 
 static void report_null_deref(const CheckCtx *cx, const SlotInfo *info, uint32_t id, bool is_call, Span span) {
     // A temp (`p[i]` lowers to `_t = p + i; *_t`) is reported under the variable it came from
@@ -1527,7 +1526,7 @@ static void report_null_deref(const CheckCtx *cx, const SlotInfo *info, uint32_t
     if (info->null_ptr) {
         const HirGlobal *g = cx->global_ptrs[info->null_ptr - 1].global;
         const HirField *f = cx->global_ptrs[info->null_ptr - 1].field;
-        if (f && !field_path(g->type, f->offset, f->type, path, sizeof(path))) {
+        if (f && !mir_field_path(g->type, f->offset, f->type, path, sizeof(path))) {
             snprintf(path, sizeof(path), ".%s", f->name ? f->name : "");
         }
         snprintf(global_name, sizeof(global_name), "%.31s%s", g->name, path);
@@ -2506,7 +2505,7 @@ static uint32_t deref_key(const BorrowCk *bc, MirLocalId local) {
 }
 
 // ".inner.x": the field path inside `ty` to the field of type `want` at byte offset `off`
-static bool field_path(const HirType *ty, size_t off, const HirType *want, char *buf, size_t cap) {
+bool mir_field_path(const HirType *ty, size_t off, const HirType *want, char *buf, size_t cap) {
     if (!ty || ty->kind != HIR_TY_STRUCT || !ty->struct_def) return false;
     const HirStructDef *def = ty->struct_def;
     for (int i = 0; i < def->field_count; i++) {
@@ -2518,7 +2517,7 @@ static bool field_path(const HirType *ty, size_t off, const HirType *want, char 
             return true;
         }
         char sub[96];
-        if (field_path(f->type, off - f->offset, want, sub, sizeof(sub))) {
+        if (mir_field_path(f->type, off - f->offset, want, sub, sizeof(sub))) {
             snprintf(buf, cap, "%s%s%s", f->name ? "." : "", f->name ? f->name : "", sub);
             return true;
         }
@@ -2534,7 +2533,7 @@ static void place_display_name(const BorrowCk *bc, MirPlace p, char *buf, size_t
         const HirType *ptr = bc->body->locals[p.local].type;
         char path[96];
         if (p.field && ptr && ptr->kind == HIR_TY_POINTER &&
-            field_path(ptr->pointee, p.field->offset, p.field->type, path, sizeof(path))) {
+            mir_field_path(ptr->pointee, p.field->offset, p.field->type, path, sizeof(path))) {
             snprintf(buf, cap, "%s->%s", kn, path + 1);   // Without the first `.`
         } else if (p.field) {
             snprintf(buf, cap, "%s->%s", kn, p.field->name);
@@ -2546,7 +2545,7 @@ static void place_display_name(const BorrowCk *bc, MirPlace p, char *buf, size_t
         char path[96];
         if (s != NO_SLOT) {
             snprintf(buf, cap, "%s", slot_name(bc->body, bc->t, s));
-        } else if (field_path(bc->body->locals[p.local].type, p.field->offset, p.field->type,
+        } else if (mir_field_path(bc->body->locals[p.local].type, p.field->offset, p.field->type,
                               path, sizeof(path))) {
             snprintf(buf, cap, "%s%s", base, path);
         } else {
@@ -3418,7 +3417,11 @@ static bool is_harmless_access(const BorrowCk *bc, const Access *acc, const Slot
         }
         // `Node *node = find(table); Node *slot = free_slot(table);`: `node` points into
         // `*table`, and all of that is still there after the second call
-        if (acc->frees_nothing && !any_direct) return true;
+        // `sq = &ring->sq; get_entry(ring); tail = sq->tail;`, where `*ring` came from the
+        // caller: the call may change `ring->sq`, but frees nothing, so `sq` still points
+        // to it. Memory this function owns, or its locals, keep the strict rule.
+        bool is_foreign = acc->place.deref && slots[acc->place.key].prov == PROV_UNKNOWN && bc->loans[l].mut;
+        if (acc->frees_nothing && (!any_direct || is_foreign)) return true;
         // `found = lookup(list); list->head = NULL;`, see is_harmless_move: a guess
         if (acc->place.deref && slots[acc->place.key].prov == PROV_UNKNOWN && !any_certain) return true;
     }
@@ -3927,7 +3930,7 @@ static void report_kept_address(const CheckCtx *cx, MirBlockId b, int at, Global
     const char *local = cx->body->locals[target].name;
     char path[96] = "", msg[320];
     if (g && g->type->kind == HIR_TY_STRUCT && stored.is_exact) {
-        field_path(g->type, stored.lo, stored.type, path, sizeof(path));
+        mir_field_path(g->type, stored.lo, stored.type, path, sizeof(path));
     }
     snprintf(msg, sizeof(msg),
              "dangling pointer: %s variable `%s%s` can still hold the address of `%s` when `%s` goes out of scope",

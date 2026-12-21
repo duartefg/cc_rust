@@ -22,13 +22,13 @@
 typedef struct {
     MirLocalId base;
     size_t offset;
-    const char *field;   // Its name, or NULL for `*base`
+    const HirField *field;   // NULL for `*base`
 } Member;
 
 typedef struct {
     int param;
     size_t offset;
-    const char *field;
+    const HirField *field;
 } ParamMember;
 
 typedef struct {
@@ -110,7 +110,7 @@ static const Summary *find_summary(const Ctx *cx, const MirRvalue *call) {
 // ---- Members ----
 
 // The number of a member, or -1. With `add`, one that is new is added if there is room.
-static int find_member(Ctx *cx, MirLocalId base, size_t offset, const char *field, bool add) {
+static int find_member(Ctx *cx, MirLocalId base, size_t offset, const HirField *field, bool add) {
     base = cx->same_as[base];
     if (cx->body->locals[base].is_temp || cx->in_memory[base] || !is_pointer(cx->body->locals[base].type)) return -1;
     for (int m = 0; m < cx->member_count; m++) {
@@ -123,7 +123,7 @@ static int find_member(Ctx *cx, MirLocalId base, size_t offset, const char *fiel
 
 static int member_of_place(Ctx *cx, MirPlace p, bool add) {
     if (!p.deref || !is_pointer(place_type(cx->body, p))) return -1;
-    return find_member(cx, p.local, p.field ? p.field->offset : 0, p.field ? p.field->name : NULL, add);
+    return find_member(cx, p.local, p.field ? p.field->offset : 0, p.field, add);
 }
 
 // The member of the caller's that `pm` of a called function is
@@ -256,9 +256,18 @@ static bool join_state(const MirBody *body, State *to, const State *from) {
 // ---- Transfer ----
 
 static void member_name(const Ctx *cx, int m, char *out, size_t size) {
-    const char *base = cx->body->locals[cx->members[m].base].name;
-    if (cx->members[m].field) snprintf(out, size, "%s->%s", base, cx->members[m].field);
-    else                      snprintf(out, size, "*%s", base);
+    const Member *mb = &cx->members[m];
+    const char *base = cx->body->locals[mb->base].name;
+    const HirType *ptr = cx->body->locals[mb->base].type;
+    char path[96];
+    if (mb->field && ptr && ptr->kind == HIR_TY_POINTER &&
+        mir_field_path(ptr->pointee, mb->field->offset, mb->field->type, path, sizeof(path))) {
+        snprintf(out, size, "%s->%s", base, path + 1);   // Without the first `.`
+    } else if (mb->field) {
+        snprintf(out, size, "%s->%s", base, mb->field->name);
+    } else {
+        snprintf(out, size, "*%s", base);
+    }
 }
 
 static void report_freed_at(const Ctx *cx, int m) {
