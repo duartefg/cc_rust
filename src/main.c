@@ -225,6 +225,7 @@ static int compile(int argc, char **argv) {
 
     if (!opts.no_safety) {
         mir_check_safety(mir, &diag);
+        mir_check_freed_members(mir, &diag);
         if (diag.error_count > 0) goto finish;
 
         // Synthesize Rust-style `free()` calls and drop flags. They are only right in a

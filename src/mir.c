@@ -1920,6 +1920,17 @@ static bool is_quiet_libc(const MirRvalue *call) {
     return false;
 }
 
+bool mir_is_harmless_libc(const MirRvalue *call) {
+    if (is_quiet_libc(call)) return true;
+    if (find_borrowing_libc(call) < 0) return false;
+    // `memset(t, 0, sizeof(*t))` sets the pointers in `*t`, but `strcpy(s, t)` sets none
+    for (int a = 0; a < call->call.arg_count; a++) {
+        const HirType *ty = call->call.args[a].type;
+        if (type_is_pointer(ty) && !type_is_ptr_to_const(ty) && !hir_is_integer(ty->pointee)) return false;
+    }
+    return true;
+}
+
 // Whether nothing is known about what `call` does with its arguments
 static bool is_unknown_call(const ResultFlows *flows, const MirRvalue *call) {
     return !find_flow(flows, call) && find_borrowing_libc(call) < 0;

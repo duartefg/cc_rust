@@ -196,6 +196,11 @@ void mir_elaborate_drops(MirModule *mir, Arena *mir_arena,
 void mir_check_safety(const MirModule *mir, DiagEngine *diag);
 void mir_print(const MirModule *mir);
 
+// Reports uses of memory freed through a member of a struct behind a pointer (freed.c)
+void mir_check_freed_members(const MirModule *mir, DiagEngine *diag);
+// Whether `call` is of a library function that neither frees memory nor stores pointers in it
+bool mir_is_harmless_libc(const MirRvalue *call);
+
 // ============================================================================
 // 4. AFTER THE CHECKS (opt.c)
 // ============================================================================
