@@ -1454,6 +1454,7 @@ typedef struct {
     const bool *is_exposed;  // Per slot: the address of its variable is taken
     bool *null_reported;     // Per slot: a null error has named it
     bool emit_errors;
+    const bool *never_negative;   // Per local: an integer that only counts up from 0, or NULL
 } CheckCtx;
 
 static SlotInfo join_slot(SlotInfo a, SlotInfo b) {
@@ -4713,21 +4714,302 @@ static void forget_block_stores(const CheckCtx *cx, bool *is_set, const SlotInfo
 //
 // In `if (!head) head = tail = node; else tail->next = node;`, `tail` is not null in the
 // `else` because it is set whenever `head` is. So for each two locals that are set to null
-// somewhere, this keeps whether the second is not null if the first is not.
+// somewhere, or tested, this keeps whether the second is not null if the first is not.
+//
+// Integer locals take part too, with "above 0" for "not null": after `if (!p && n) return;`,
+// `p` is not null where `n` is above 0, as in `while (n > 0)` or `for (i = 0; i < n; i++)`.
+// (For a signed `n`, "not 0" is not enough: after `if (!p && n > 0) return;`, `n` may be
+// below 0 with `p` null.)
 
 #define MAX_LINKED 32
 
 typedef struct {
     int count;
     uint32_t slot[MAX_LINKED];
+    uint32_t ints;     // Bit k: `slot[k]` is an integer
+    uint32_t nonneg;   // Bit k: an integer that is never below 0
+    const MirBody *body;
 } LinkedSlots;
+
+// What a branch says about an integer
+typedef enum {
+    FACT_UNKNOWN = 0,
+    FACT_ZERO,
+    FACT_NONZERO,
+    FACT_POS,       // Above 0
+    FACT_NONPOS     // 0 or below
+} IntFact;
+
+#define MAX_ZERO_TESTS 8
+
+typedef struct {
+    uint32_t slot;
+    IntFact if_true, if_false;   // On the `then` edge and on the `else` edge
+} ZeroTest;
+
+// Whether `slot` is an integer local that integer links can follow
+static bool is_linkable_int(const CheckCtx *cx, uint32_t s) {
+    if (s >= cx->t->n_locals || cx->is_exposed[s]) return false;
+    const HirType *ty = cx->body->locals[s].type;
+    return ty && hir_is_integer(ty);
+}
+
+static bool const_int(MirOperand op, long long *v) {
+    if (op.kind != MIR_OP_CONST_INT) return false;
+    *v = op.int_val;
+    return true;
+}
+
+// Per local: an integer that is never negative, because it is only ever set to a constant that
+// is not, or counted up: `for (int i = 0; i < n; i++)`. Only `int` and wider ones, whose
+// overflow is undefined; a `short` wraps around to below 0. (Not inlined, as `links_on_edge`.)
+__attribute__((noinline)) static bool *find_never_negative(const MirBody *body, const SlotTable *t,
+                                                           const bool *is_exposed) {
+    bool *out = calloc(t->n_locals + 1, sizeof(bool));
+    for (uint32_t l = 0; l < t->n_locals; l++) {
+        const HirType *ty = body->locals[l].type;
+        out[l] = ty && hir_is_integer(ty) && ty->size >= 4 && !body->locals[l].is_param && !is_exposed[l];
+    }
+    for (uint32_t b = 0; b < body->block_count; b++) {
+        const MirBasicBlock *bb = &body->blocks[b];
+        for (int i = 0; i < bb->stmt_count; i++) {
+            const MirStmt *st = &bb->stmts[i];
+            if (st->kind != MIR_STMT_ASSIGN) continue;
+            uint32_t l = st->assign.lhs.local;
+            if (l >= t->n_locals || !out[l]) continue;
+            if (st->assign.lhs.deref || st->assign.lhs.field) { out[l] = false; continue; }
+            const MirRvalue *rv = &st->assign.rhs;
+            long long c;
+            if (rv->kind == MIR_RV_USE && const_int(rv->use, &c) && c >= 0) continue;
+            if (rv->kind == MIR_RV_BINARY && (rv->binary.op == TOKEN_PLUS_PLUS || rv->binary.op == TOKEN_PLUS_EQUAL ||
+                                              rv->binary.op == TOKEN_PLUS) &&
+                rv->binary.lhs.kind == MIR_OP_COPY && !rv->binary.lhs.place.deref && !rv->binary.lhs.place.field &&
+                rv->binary.lhs.place.local == l && const_int(rv->binary.rhs, &c) && c >= 0) {
+                continue;
+            }
+            out[l] = false;
+        }
+    }
+    return out;
+}
+
+static bool is_never_negative(const CheckCtx *cx, MirOperand op) {
+    long long c;
+    if (const_int(op, &c)) return c >= 0;
+    if (op.type && hir_is_integer(op.type) && op.type->is_unsigned) return true;
+    return cx->never_negative && op.kind == MIR_OP_COPY && !op.place.deref && !op.place.field &&
+           op.place.local < cx->t->n_locals && cx->never_negative[op.place.local];
+}
+
+// What `l < r` (or `l <= r` with `or_equal`) being true says about `l` and `r`
+static void facts_of_less(const CheckCtx *cx, MirOperand l, MirOperand r, bool or_equal, bool is_unsigned,
+                          IntFact *lf, IntFact *rf) {
+    long long c;
+    *lf = *rf = FACT_UNKNOWN;
+    if (!or_equal) {
+        if (is_unsigned || is_never_negative(cx, l)) *rf = FACT_POS;                // `0 <= l < r`
+        if (const_int(r, &c)) {
+            if (is_unsigned) *lf = c == 1 ? FACT_ZERO : FACT_UNKNOWN;                   // `l < 1`
+            else if (c <= 1) *lf = FACT_NONPOS;                                       // `l < 1`
+        }
+    } else {
+        if (const_int(l, &c) && (is_unsigned ? c != 0 : c >= 1)) *rf = FACT_POS;     // `1 <= r`
+        if (const_int(r, &c)) {
+            if (is_unsigned) *lf = c == 0 ? FACT_ZERO : FACT_UNKNOWN;                   // `l <= 0`
+            else if (c <= 0) *lf = FACT_NONPOS;
+        }
+    }
+}
+
+// The value of a condition: 1 if `f` says it is not 0, 0 if it says it is, otherwise -1
+static int truth_of(IntFact f) {
+    return f == FACT_NONZERO || f == FACT_POS ? 1 : f == FACT_ZERO || f == FACT_NONPOS ? 0 : -1;
+}
+
+// What `f` about the result of an integer cast from `from` to `to` says about its operand
+static IntFact fact_through_cast(IntFact f, const HirType *from, const HirType *to) {
+    if (to->kind == HIR_TY_BOOL) return truth_of(f) == 1 ? FACT_NONZERO : truth_of(f) == 0 ? FACT_ZERO : FACT_UNKNOWN;
+    if (to->size < from->size) return FACT_UNKNOWN;
+    bool keeps_sign = from->is_unsigned || !to->is_unsigned;
+    switch (f) {
+        case FACT_POS:    return keeps_sign ? FACT_POS : FACT_NONZERO;
+        case FACT_NONPOS: return to->is_unsigned ? FACT_ZERO : !from->is_unsigned ? FACT_NONPOS : FACT_UNKNOWN;
+        default:          return f;
+    }
+}
+
+// Follows `op`, about which `if_true` holds on the `then` edge and `if_false` on the other, back
+// through the statements of `bb` before `pos`, to the integer locals it says something about
+static void collect_zero_tests(const CheckCtx *cx, const MirBasicBlock *bb, MirOperand op, int pos,
+                               IntFact if_true, IntFact if_false, ZeroTest *out, int *n, int depth) {
+    const MirBody *body = cx->body;
+    const SlotTable *t = cx->t;
+    if (depth > 8 || op.kind != MIR_OP_COPY || op.place.deref || op.place.field) return;
+    if (if_true == FACT_UNKNOWN && if_false == FACT_UNKNOWN) return;
+    uint32_t s = slot_of_place(t, op.place);
+    if (s == NO_SLOT || slot_assigned_in(body, t, bb, s, pos, bb->stmt_count)) return;
+    // A named variable, or a temporary set in an earlier block: `switch (len & 15)` tests the
+    // temporary in one block per `case`
+    bool is_named = s < t->n_locals && !body->locals[s].is_temp;
+    if (is_linkable_int(cx, s)) {
+        if (is_named || !slot_assigned_in(body, t, bb, s, 0, pos)) {
+            if (*n < MAX_ZERO_TESTS) out[(*n)++] = (ZeroTest){ s, if_true, if_false };
+            return;
+        }
+        // A copy of a variable that changes before the test, as in `while (n--)`: the copy
+        // keeps what the variable implied
+        for (int i = pos - 1; i >= 0; i--) {
+            const MirStmt *st = &bb->stmts[i];
+            if (st->kind != MIR_STMT_ASSIGN || st->assign.lhs.deref || slot_of_place(t, st->assign.lhs) != s) continue;
+            const MirRvalue *rv = &st->assign.rhs;
+            if (rv->kind == MIR_RV_USE && rv->use.kind == MIR_OP_COPY && !rv->use.place.deref && !rv->use.place.field &&
+                *n < MAX_ZERO_TESTS) {
+                out[(*n)++] = (ZeroTest){ s, if_true, if_false };
+            }
+            break;
+        }
+    }
+    const IntFact facts[2] = { if_true, if_false };
+    for (int i = pos - 1; i >= 0; i--) {
+        const MirStmt *st = &bb->stmts[i];
+        if (st->kind != MIR_STMT_ASSIGN || st->assign.lhs.deref || slot_of_place(t, st->assign.lhs) != s) continue;
+        MirRvalue rv = st->assign.rhs;
+        // Per edge, and for up to two operands: what it says about them
+        IntFact of[2][2] = {{FACT_UNKNOWN, FACT_UNKNOWN}, {FACT_UNKNOWN, FACT_UNKNOWN}};
+        MirOperand ops[2] = {{0}};
+        int n_ops = 0;
+        switch (rv.kind) {
+            case MIR_RV_USE:
+                ops[n_ops++] = rv.use;
+                for (int e = 0; e < 2; e++) of[e][0] = facts[e];
+                break;
+            case MIR_RV_CAST: {
+                const HirType *from = rv.cast_from.type, *to = body->locals[s].type;
+                if (!from || !to || !hir_is_integer(from) || !hir_is_integer(to)) break;
+                ops[n_ops++] = rv.cast_from;
+                for (int e = 0; e < 2; e++) of[e][0] = fact_through_cast(facts[e], from, to);
+                break;
+            }
+            case MIR_RV_UNARY:
+                if (rv.unary.op != TOKEN_BANG) break;
+                ops[n_ops++] = rv.unary.operand;
+                for (int e = 0; e < 2; e++) {
+                    int v = truth_of(facts[e]);
+                    of[e][0] = v == 1 ? FACT_ZERO : v == 0 ? FACT_NONZERO : FACT_UNKNOWN;
+                }
+                break;
+            case MIR_RV_BINARY: {
+                MirOperand l = rv.binary.lhs, r = rv.binary.rhs;
+                TokenType o = rv.binary.op;
+                long long c;
+                bool is_unsigned = l.type && hir_is_integer(l.type) && l.type->is_unsigned;
+                ops[0] = l;
+                ops[1] = r;
+                if (o == TOKEN_EQUAL_EQUAL || o == TOKEN_BANG_EQUAL) {
+                    // `x == c`: true says `x` is c, false that it is not
+                    int k = 0;
+                    if (!const_int(r, &c)) {
+                        if (!const_int(l, &c)) break;
+                        k = 1;
+                    }
+                    IntFact eq = c == 0 ? FACT_ZERO : (is_unsigned || c > 0) ? FACT_POS : FACT_NONPOS;
+                    IntFact ne = c == 0 ? FACT_NONZERO : FACT_UNKNOWN;
+                    n_ops = 2;
+                    for (int e = 0; e < 2; e++) {
+                        int v = truth_of(facts[e]);
+                        if (v >= 0) of[e][k] = (v == 1) == (o == TOKEN_EQUAL_EQUAL) ? eq : ne;
+                    }
+                } else if (o == TOKEN_LT || o == TOKEN_LT_EQUAL || o == TOKEN_GT || o == TOKEN_GT_EQUAL) {
+                    // As `a < b` or `a <= b`, where false is `b <= a` or `b < a`
+                    bool swap = o == TOKEN_GT || o == TOKEN_GT_EQUAL;
+                    bool or_equal = o == TOKEN_LT_EQUAL || o == TOKEN_GT_EQUAL;
+                    MirOperand a = swap ? r : l, bo = swap ? l : r;
+                    IntFact at, bt, af, bf;
+                    facts_of_less(cx, a, bo, or_equal, is_unsigned, &at, &bt);
+                    facts_of_less(cx, bo, a, !or_equal, is_unsigned, &bf, &af);
+                    n_ops = 2;
+                    for (int e = 0; e < 2; e++) {
+                        int v = truth_of(facts[e]);
+                        if (v < 0) continue;
+                        of[e][swap] = v ? at : af;
+                        of[e][!swap] = v ? bt : bf;
+                    }
+                } else if (o == TOKEN_AMPERSAND || o == TOKEN_AMP_EQUAL || o == TOKEN_STAR || o == TOKEN_STAR_EQUAL ||
+                           o == TOKEN_RSHIFT || o == TOKEN_RSHIFT_EQUAL || o == TOKEN_LSHIFT || o == TOKEN_LSHIFT_EQUAL ||
+                           o == TOKEN_SLASH || o == TOKEN_SLASH_EQUAL || o == TOKEN_PERCENT || o == TOKEN_PERCENT_EQUAL) {
+                    // Not 0 only if the left side is not, and for `&` and `*` the right side too
+                    bool both = o == TOKEN_AMPERSAND || o == TOKEN_AMP_EQUAL || o == TOKEN_STAR || o == TOKEN_STAR_EQUAL;
+                    n_ops = both ? 2 : 1;
+                    for (int e = 0; e < 2; e++) {
+                        if (truth_of(facts[e]) != 1) continue;
+                        for (int k = 0; k < n_ops; k++) of[e][k] = FACT_NONZERO;
+                    }
+                } else if (o == TOKEN_PIPE || o == TOKEN_PIPE_EQUAL) {
+                    // 0 only if both are
+                    n_ops = 2;
+                    for (int e = 0; e < 2; e++) {
+                        if (facts[e] != FACT_ZERO) continue;
+                        for (int k = 0; k < 2; k++) of[e][k] = FACT_ZERO;
+                    }
+                }
+                break;
+            }
+            default:
+                break;
+        }
+        for (int k = 0; k < n_ops; k++) collect_zero_tests(cx, bb, ops[k], i, of[0][k], of[1][k], out, n, depth + 1);
+        return;   // Only the last definition before `pos` matters
+    }
+}
+
+static int block_zero_tests(const CheckCtx *cx, const MirBasicBlock *bb, ZeroTest *out) {
+    int n = 0;
+    if (bb->terminator.kind == MIR_TERM_SWITCH_INT) {
+        collect_zero_tests(cx, bb, bb->terminator.switch_int.cond, bb->stmt_count, FACT_NONZERO, FACT_ZERO, out, &n, 0);
+    }
+    return n;
+}
 
 typedef struct {
     uint32_t implies[MAX_LINKED];   // Bit `b` of entry `a`: if `a` is not null, neither is `b`
 } NullLinks;
 
-static LinkedSlots find_linked_slots(const CheckCtx *cx) {
-    LinkedSlots out = {0};
+static int linked_index(const LinkedSlots *ls, uint32_t slot) {
+    for (int k = 0; k < ls->count; k++) {
+        if (ls->slot[k] == slot) return k;
+    }
+    return -1;
+}
+
+static void add_linked(LinkedSlots *ls, uint32_t s, bool is_int) {
+    int k = 0;
+    while (k < ls->count && ls->slot[k] != s) k++;
+    if (k < ls->count || ls->count == MAX_LINKED) return;
+    if (is_int) ls->ints |= (uint32_t)1 << k;
+    ls->slot[ls->count++] = s;
+}
+
+static bool int_slot_nonneg(const CheckCtx *cx, uint32_t s) {
+    return cx->body->locals[s].type->is_unsigned || (cx->never_negative && cx->never_negative[s]);
+}
+
+// Whether the path from block `b` ends without joining another: `if (!p) return 0;`
+static bool is_dead_end(const MirBody *body, MirBlockId b) {
+    for (int k = 0; k < 8; k++) {
+        const MirBasicBlock *bb = &body->blocks[b];
+        for (int i = 0; i < bb->stmt_count; i++) {
+            if (stmt_is_noreturn(&bb->stmts[i])) return true;
+        }
+        if (bb->terminator.kind == MIR_TERM_RETURN) return true;
+        if (bb->terminator.kind != MIR_TERM_GOTO) return false;
+        b = bb->terminator.goto_target;
+    }
+    return false;
+}
+
+// `ztests` and `n_ztests` get each block's tests of integers. (Not inlined, as `links_on_edge`.)
+__attribute__((noinline)) static LinkedSlots find_linked_slots(const CheckCtx *cx, ZeroTest (*ztests)[MAX_ZERO_TESTS], int *n_ztests) {
+    LinkedSlots out = { .body = cx->body };
     for (uint32_t b = 0; b < cx->body->block_count; b++) {
         const MirBasicBlock *bb = &cx->body->blocks[b];
         for (int i = 0; i < bb->stmt_count; i++) {
@@ -4736,20 +5018,68 @@ static LinkedSlots find_linked_slots(const CheckCtx *cx) {
             uint32_t s = st->assign.lhs.local;
             if (st->assign.rhs.kind != MIR_RV_USE || !is_null_const(st->assign.rhs.use) || out.count == MAX_LINKED ||
                 cx->body->locals[s].is_temp || !slot_is_pointer(cx->body, cx->t, s) || cx->is_exposed[s]) continue;
-            int k = 0;
-            while (k < out.count && out.slot[k] != s) k++;
-            if (k == out.count) out.slot[out.count++] = s;
+            add_linked(&out, s, false);
         }
     }
-    if (out.count < 2) out.count = 0;
+    // Pointers tested for null, with the integers tested for 0, which may tell about them
+    bool any_int = false;
+    for (uint32_t b = 0; b < cx->body->block_count; b++) {
+        ZeroTest *zt = ztests[b];
+        int nz = n_ztests[b] = block_zero_tests(cx, &cx->body->blocks[b], zt);
+        for (int k = 0; k < nz; k++) {
+            add_linked(&out, zt[k].slot, true);
+            int x = linked_index(&out, zt[k].slot);
+            if (x >= 0 && int_slot_nonneg(cx, zt[k].slot)) out.nonneg |= (uint32_t)1 << x;
+            any_int = true;
+        }
+    }
+    if (any_int) {
+        // Only the pointers that are still used after their null side joins the other
+        for (uint32_t b = 0; b < cx->body->block_count; b++) {
+            const MirBasicBlock *bb = &cx->body->blocks[b];
+            NullTest tests[MAX_NULL_TESTS];
+            int n = block_null_tests(cx, bb, tests);
+            for (int k = 0; k < n; k++) {
+                uint32_t s = tests[k].slot;
+                MirBlockId null_bb = tests[k].nonnull_if_true ? bb->terminator.switch_int.else_bb
+                                                              : bb->terminator.switch_int.then_bb;
+                if (s < cx->t->n_locals && !cx->body->locals[s].is_temp && !cx->is_exposed[s] &&
+                    !is_dead_end(cx->body, null_bb)) {
+                    add_linked(&out, s, false);
+                }
+            }
+        }
+    }
+    if (out.ints == ((uint32_t)1 << out.count) - 1 || out.count < 2) out.count = 0;   // No pointer to tell about
+    if (out.count == 0) out.ints = 0;
     return out;
 }
 
-static int linked_index(const LinkedSlots *ls, uint32_t slot) {
-    for (int k = 0; k < ls->count; k++) {
-        if (ls->slot[k] == slot) return k;
+// On an edge where `tests` say an integer is not above 0, it being above 0 implies anything;
+// where they say it is above 0, the pointers it implies are not null
+static void apply_zero_tests(const LinkedSlots *ls, NullLinks *links, SlotInfo *edge, const ZeroTest *tests, int n,
+                             bool then_edge) {
+    for (int k = 0; k < n; k++) {
+        int a = linked_index(ls, tests[k].slot);
+        if (a < 0) continue;
+        IntFact f = then_edge ? tests[k].if_true : tests[k].if_false;
+        if (f == FACT_ZERO || f == FACT_NONPOS) {
+            links->implies[a] = UINT32_MAX;
+            continue;
+        }
+        if (f != FACT_POS && !(f == FACT_NONZERO && (ls->nonneg >> a & 1))) continue;
+        for (int b = 0; b < ls->count; b++) {
+            links->implies[b] |= (uint32_t)1 << a;
+            SlotInfo *si = &edge[ls->slot[b]];
+            if (!(links->implies[a] >> b & 1) || (ls->ints >> b & 1) || si->state == STATE_BOTTOM ||
+                si->null != NULL_MAYBE) continue;
+            si->null = NULL_NONNULL;
+            si->null_span = (Span){0};
+            si->null_fn = NULL;
+            si->null_ptr = 0;
+            si->null_src = 0;
+        }
     }
-    return -1;
 }
 
 static bool is_surely_null(const SlotInfo *si) { return si->state == STATE_INIT && si->null == NULL_IS; }
@@ -4759,9 +5089,36 @@ static bool is_surely_set(const SlotInfo *si) { return si->state != STATE_BOTTOM
 // Adds what the state of the pointers themselves says
 static void links_from_state(const LinkedSlots *ls, NullLinks *links, const SlotInfo *slots) {
     uint32_t set = 0;
-    for (int k = 0; k < ls->count; k++) set |= (uint32_t)is_surely_set(&slots[ls->slot[k]]) << k;
     for (int k = 0; k < ls->count; k++) {
-        links->implies[k] |= is_surely_null(&slots[ls->slot[k]]) ? UINT32_MAX : set;
+        if (!(ls->ints >> k & 1)) set |= (uint32_t)is_surely_set(&slots[ls->slot[k]]) << k;
+    }
+    for (int k = 0; k < ls->count; k++) {
+        if (ls->ints >> k & 1) links->implies[k] |= set;   // What its state says is not kept
+        else links->implies[k] |= is_surely_null(&slots[ls->slot[k]]) ? UINT32_MAX : set;
+    }
+}
+
+// The operands of `rv` that are not 0 if its result is not: both sides of `a & b`, the left
+// side of `a >> 2` or `a % 4`, the value of a widening cast. Returns how many.
+static int nonzero_operands(const MirBody *body, uint32_t x, const MirRvalue *rv, MirOperand out[2]) {
+    if (rv->kind == MIR_RV_CAST) {
+        const HirType *from = rv->cast_from.type, *to = body->locals[x].type;
+        if (!from || !to || !hir_is_integer(from) || !hir_is_integer(to) ||
+            (to->kind != HIR_TY_BOOL && to->size < from->size)) return 0;
+        out[0] = rv->cast_from;
+        return 1;
+    }
+    if (rv->kind != MIR_RV_BINARY) return 0;
+    out[0] = rv->binary.lhs;
+    out[1] = rv->binary.rhs;
+    switch (rv->binary.op) {
+        case TOKEN_AMPERSAND: case TOKEN_AMP_EQUAL: case TOKEN_STAR: case TOKEN_STAR_EQUAL:
+            return 2;
+        case TOKEN_RSHIFT: case TOKEN_RSHIFT_EQUAL: case TOKEN_LSHIFT: case TOKEN_LSHIFT_EQUAL:
+        case TOKEN_SLASH: case TOKEN_SLASH_EQUAL: case TOKEN_PERCENT: case TOKEN_PERCENT_EQUAL:
+            return 1;
+        default:
+            return 0;
     }
 }
 
@@ -4773,6 +5130,44 @@ static void links_transfer(const LinkedSlots *ls, NullLinks *links, const SlotTa
     if (!is_dead && (st->kind != MIR_STMT_ASSIGN || st->assign.lhs.deref || st->assign.lhs.field)) return;
     int x = linked_index(ls, is_dead ? st->dead_local : st->assign.lhs.local), y = -1;
     if (x < 0) return;
+    if (!is_dead && (ls->ints >> x & 1)) {
+        uint32_t bit = (uint32_t)1 << x;
+        long long c;
+        // It may not be above 0 now: nothing implies that it is
+        for (int a = 0; a < ls->count; a++) if (a != x) links->implies[a] &= ~bit;
+        if (st->assign.rhs.kind == MIR_RV_USE && const_int(st->assign.rhs.use, &c)) {
+            bool is_pos = (ls->nonneg >> x & 1) ? c != 0 : c > 0;
+            links->implies[x] = is_pos ? bit : UINT32_MAX;
+            if (is_pos) for (int a = 0; a < ls->count; a++) links->implies[a] |= bit;
+            return;
+        }
+        if (!(st->assign.rhs.kind == MIR_RV_USE && st->assign.rhs.use.kind == MIR_OP_COPY &&
+              !st->assign.rhs.use.place.deref)) {
+            // If it is above 0, some operands are not 0, and what those imply holds if they
+            // are never below 0: `x &= 31`, `t = len & 15`. A cast that keeps the sign keeps
+            // the value above 0.
+            MirOperand ops[2];
+            int n_ops = nonzero_operands(ls->body, ls->slot[x], &st->assign.rhs, ops);
+            uint32_t keep = 0;
+            bool is_self = false;
+            bool keeps_sign = false;
+            if (st->assign.rhs.kind == MIR_RV_CAST) {
+                const HirType *from = st->assign.rhs.cast_from.type, *to = ls->body->locals[ls->slot[x]].type;
+                keeps_sign = to->kind != HIR_TY_BOOL && (from->is_unsigned || !to->is_unsigned);
+            }
+            for (int k = 0; k < n_ops; k++) {
+                if (ops[k].kind != MIR_OP_COPY || ops[k].place.deref || ops[k].place.field) continue;
+                uint32_t s = slot_of_place(t, ops[k].place);
+                int y = linked_index(ls, s);
+                if (y < 0 || !(keeps_sign || (ls->nonneg >> y & 1))) continue;
+                if (y == x) is_self = true;
+                else keep |= (links->implies[y] & ~bit) | (uint32_t)1 << y;
+            }
+            links->implies[x] = (is_self ? links->implies[x] : 0) | keep | bit;
+            links_from_state(ls, links, after);
+            return;
+        }
+    }
     if (!is_dead && st->assign.rhs.kind == MIR_RV_USE && st->assign.rhs.use.kind == MIR_OP_COPY &&
         !st->assign.rhs.use.place.deref) {
         y = linked_index(ls, slot_of_place(t, st->assign.rhs.use.place));
@@ -4807,6 +5202,25 @@ static void apply_links(const LinkedSlots *ls, const NullLinks *links, SlotInfo 
     }
 }
 
+// Updates `dst_in`, what holds where an edge leads, with what holds on the edge, given the tests
+// that decide it. Returns whether that changed `dst_in`. (Not inlined: `mir_check_body` would
+// then be too large for gcc to inline the small functions its loop calls.)
+__attribute__((noinline)) static bool links_on_edge(const LinkedSlots *ls, const NullLinks *links, SlotInfo *edge,
+                                                    const NullTest *tests, int n_tests, const ZeroTest *ztests,
+                                                    int n_ztests, bool then_edge, NullLinks *dst_in) {
+    apply_links(ls, links, edge, tests, n_tests, then_edge);
+    NullLinks to = *links;
+    if (ls->ints) apply_zero_tests(ls, &to, edge, ztests, n_ztests, then_edge);
+    links_from_state(ls, &to, edge);
+    bool changed = false;
+    for (int a = 0; a < ls->count; a++) {
+        if (!(dst_in->implies[a] & ~to.implies[a])) continue;
+        dst_in->implies[a] &= to.implies[a];
+        changed = true;
+    }
+    return changed;
+}
+
 // Per slot: whether the address of its variable is taken, so that it can change unseen
 static bool *find_exposed_slots(const MirBody *body, const SlotTable *t, uint32_t n_slots) {
     bool *out = calloc(n_slots, sizeof(bool));
@@ -4821,6 +5235,30 @@ static bool *find_exposed_slots(const MirBody *body, const SlotTable *t, uint32_
         }
     }
     return out;
+}
+
+// Final diagnostic pass over `cx->body`, from the converged states `in_state` (`n_slots` per
+// block). (Not inlined: `mir_check_body` would then be too large for gcc to inline the small
+// functions its loop calls.)
+__attribute__((noinline)) static void report_body(const MirModule *mir, CheckCtx *cx, const SlotInfo *in_state,
+                                                  uint32_t n_slots) {
+    const MirBody *body = cx->body;
+    BorrowCk *bc = borrow_ck_new(body, cx->t, mir->flows, cx->diag);
+    for (uint32_t b = 0; b < body->block_count; b++) {
+        SlotInfo cur[n_slots];
+        memcpy(cur, &in_state[(size_t)b * n_slots], sizeof(cur));
+        borrow_begin_block(bc, b);
+
+        const MirBasicBlock *bb = &body->blocks[b];
+        for (int s = 0; s < bb->stmt_count; s++) {
+            borrow_check_stmt(bc, b, s, cur);
+            check_global_store(cx, cur, b, s);
+            transfer_with_globals(cx, cur, &bb->stmts[s]);
+            if (stmt_is_noreturn(&bb->stmts[s])) memset(cur, 0, sizeof(cur));
+        }
+        check_terminator(cx, cur, &bb->terminator);
+    }
+    borrow_ck_free(bc);
 }
 
 // Checks `body`. With `never_null_out`, reports nothing, and only clears the entries of the
@@ -4849,7 +5287,11 @@ static void mir_check_body(const MirModule *mir, const MirBody *body, DiagEngine
     cx.null_reported = calloc(n_slots, sizeof(bool));
     bool *is_exposed = find_exposed_slots(body, &table, n_slots);
     cx.is_exposed = is_exposed;
-    LinkedSlots linked = find_linked_slots(&cx);
+    bool *never_negative = find_never_negative(body, &table, is_exposed);
+    cx.never_negative = never_negative;
+    ZeroTest (*ztests)[MAX_ZERO_TESTS] = malloc(n_blocks * sizeof(*ztests));
+    int *n_ztests = malloc(n_blocks * sizeof(int));
+    LinkedSlots linked = find_linked_slots(&cx, ztests, n_ztests);
     NullLinks *links_in = linked.count ? malloc(n_blocks * sizeof(NullLinks)) : NULL, links = {0};
     if (links_in) {
         memset(links_in, 0xff, n_blocks * sizeof(NullLinks));
@@ -4883,7 +5325,7 @@ static void mir_check_body(const MirModule *mir, const MirBody *body, DiagEngine
             if (links_in) links = links_in[b];
             for (int s = 0; s < bb->stmt_count; s++) {
                 transfer_with_globals(&cx, cur, &bb->stmts[s]);
-                links_transfer(&linked, &links, &table, cur, &bb->stmts[s]);
+                if (links_in) links_transfer(&linked, &links, &table, cur, &bb->stmts[s]);
                 if (stmt_is_noreturn(&bb->stmts[s])) memset(cur, 0, sizeof(cur));
             }
 
@@ -4910,15 +5352,9 @@ static void mir_check_body(const MirModule *mir, const MirBody *body, DiagEngine
                 SlotInfo edge[n_slots];
                 memcpy(edge, out_state[b], sizeof(edge));
                 if (n_tests > 0 && !apply_null_tests(&cx, edge, tests, n_tests, k == 0, bb->terminator.span)) continue;
-                if (links_in && edge[0].state != STATE_BOTTOM) {
-                    apply_links(&linked, &links, edge, tests, n_tests, k == 0);
-                    NullLinks to = links;
-                    links_from_state(&linked, &to, edge);
-                    for (int a = 0; a < linked.count; a++) {
-                        if (!(links_in[dst].implies[a] & ~to.implies[a])) continue;
-                        links_in[dst].implies[a] &= to.implies[a];
-                        changed = true;
-                    }
+                if (links_in && edge[0].state != STATE_BOTTOM &&
+                    links_on_edge(&linked, &links, edge, tests, n_tests, ztests[b], n_ztests[b], k == 0, &links_in[dst])) {
+                    changed = true;
                 }
                 for (uint32_t l = 0; l < n_slots; l++) {
                     if (memcmp(&edge[l], &in_state[dst][l], sizeof(SlotInfo)) == 0) continue;   // Most of them
@@ -4939,36 +5375,25 @@ static void mir_check_body(const MirModule *mir, const MirBody *body, DiagEngine
         free(cx.reported);
         free(cx.null_reported);
         free(is_exposed);
+        free(never_negative);
+        free(ztests);
+        free(n_ztests);
         free(links_in);
         free(global_ptrs);
         slot_table_free(&table);
         return;
     }
 
-    // Final diagnostic pass using converged fixed-point states
     cx.emit_errors = true;
-    BorrowCk *bc = borrow_ck_new(body, &table, mir->flows, diag);
-    for (uint32_t b = 0; b < n_blocks; b++) {
-        SlotInfo cur[n_slots];
-        memcpy(cur, in_state[b], sizeof(cur));
-        borrow_begin_block(bc, b);
-
-        const MirBasicBlock *bb = &body->blocks[b];
-        for (int s = 0; s < bb->stmt_count; s++) {
-            borrow_check_stmt(bc, b, s, cur);
-            check_global_store(&cx, cur, b, s);
-            transfer_with_globals(&cx, cur, &bb->stmts[s]);
-            if (stmt_is_noreturn(&bb->stmts[s])) memset(cur, 0, sizeof(cur));
-        }
-        check_terminator(&cx, cur, &bb->terminator);
-    }
-
-    borrow_ck_free(bc);
+    report_body(mir, &cx, &in_state[0][0], n_slots);
     free(in_state);
     free(out_state);
     free(cx.reported);
     free(cx.null_reported);
     free(is_exposed);
+    free(never_negative);
+    free(ztests);
+    free(n_ztests);
     free(links_in);
     free(global_ptrs);
     slot_table_free(&table);
