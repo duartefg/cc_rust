@@ -103,6 +103,7 @@ typedef enum {
     HIR_EXPR_DEREF,       // *ptr
     HIR_EXPR_UNARY,       // -x, !x
     HIR_EXPR_BINARY,      // lhs op rhs
+    HIR_EXPR_CONDITIONAL, // cond ? then_expr : else_expr, both arms of the result type
     HIR_EXPR_ASSIGN,      // target = value
     HIR_EXPR_CALL,        // fn(args...)
     HIR_EXPR_FIELD,       // base.field (after lowering ptr->field to (*ptr).field)
@@ -138,6 +139,12 @@ typedef struct HirExpr {
             struct HirExpr *lhs;
             struct HirExpr *rhs;
         } binary;
+
+        struct {
+            struct HirExpr *cond;
+            struct HirExpr *then_expr;
+            struct HirExpr *else_expr;
+        } conditional;
 
         struct {
             TokenType op;

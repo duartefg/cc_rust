@@ -84,6 +84,7 @@ static void synchronize(Parser *p) {
         switch (p->current.type) {
             case TOKEN_STRUCT:
             case TOKEN_UNION:
+            case TOKEN_ENUM:
             case TOKEN_TYPEDEF:
             case TOKEN_EXTERN:
             case TOKEN_STATIC:
@@ -266,6 +267,7 @@ static bool is_type_start(const Parser *p) {
         case TOKEN_DOUBLE:
         case TOKEN_STRUCT:
         case TOKEN_UNION:
+        case TOKEN_ENUM:
             return true;
         case TOKEN_IDENTIFIER:
             return is_typedef_name(p, p->current) || is_ignored_word(p->current) ||
@@ -452,6 +454,90 @@ static void parse_struct_or_union(Parser *p, AstType *type) {
 
 // Storage class, qualifiers and type specifier, in any order: `static const char`,
 // `unsigned long extern`. Storage classes are accepted here and checked by the caller.
+static AstEnum *find_enum_tag(Parser *p, InternedStr tag, size_t from) {
+    AstEnum **tags = p->enum_tags.data;
+    for (size_t i = p->enum_tags.len; i-- > from;) {
+        if (tags[i]->tag == tag) return tags[i];
+    }
+    return NULL;
+}
+
+// `enum T`, or a definition `enum T { A, B = 4, C }`, whose tag may be left out
+static void parse_enum(Parser *p, AstType *type) {
+    Span span = p->current.span;
+    advance(p);
+    skip_attributes(p);
+    InternedStr tag = NULL;
+    if (match(p, TOKEN_IDENTIFIER)) {
+        tag = intern_slice(p->interner, p->previous.start, (size_t)p->previous.length);
+        span = p->previous.span;
+    }
+
+    bool is_definition = match(p, TOKEN_LBRACE);
+    if (!tag && !is_definition) {
+        parser_error_at(p, p->current, "expected a tag name or `{` after `enum`", "expected identifier or `{`");
+        type->kind = TYPE_INT;
+        return;
+    }
+    // A definition declares its tag in this block; a use finds it in any enclosing one
+    AstEnum *def = tag ? find_enum_tag(p, tag, is_definition ? p->enum_scope : 0) : NULL;
+    if (def && is_definition && def->is_defined) {
+        char msg[128];
+        snprintf(msg, sizeof(msg), "redefinition of `enum %s`", tag);
+        diag_emit(p->diag, DIAG_ERROR, span, msg, "redefined here");
+        p->had_error = true;
+        def = NULL;
+    }
+    if (!def && !is_definition) {
+        char msg[128];
+        snprintf(msg, sizeof(msg), "`enum %s` is used without a definition before it", tag);
+        diag_emit(p->diag, DIAG_ERROR, span, msg, "its values are not known here");
+        p->had_error = true;
+        type->kind = TYPE_INT;
+        return;
+    }
+    if (!def) {
+        def = ARENA_NEW(p->arena, AstEnum);
+        def->tag = tag;
+        def->span = span;
+        if (tag) ARENA_VEC_PUSH(p->arena, p->enum_tags, AstEnum *) = def;
+    }
+    type->kind = TYPE_ENUM;
+    type->enum_def = def;
+    if (!is_definition) return;
+
+    def->is_defined = true;
+    def->span = span;
+    ArenaVec items = {0};
+    while (!check(p, TOKEN_RBRACE) && !check(p, TOKEN_EOF)) {
+        if (!check(p, TOKEN_IDENTIFIER)) {
+            parser_error_at(p, p->current, "expected an enumerator name", "expected identifier");
+            break;
+        }
+        AstEnumerator item = { .span = p->current.span };
+        item.name = intern_slice(p->interner, p->current.start, (size_t)p->current.length);
+        advance(p);
+        skip_attributes(p);
+        if (match(p, TOKEN_EQUAL)) item.value = parse_constant_operand(p);
+        ARENA_VEC_PUSH(p->arena, items, AstEnumerator) = item;
+        if (!match(p, TOKEN_COMMA)) break;   // A comma may follow the last one
+    }
+    if (items.len == 0 && check(p, TOKEN_RBRACE)) {
+        parser_error_at(p, p->current, "an enum needs at least one enumerator", "nothing declared here");
+    }
+    consume(p, TOKEN_RBRACE, "expected `,` or `}` after an enumerator", "expected `}`");
+    skip_attributes(p);
+    def->items = items.data;
+    def->count = (int)items.len;
+
+    AstDecl *decl = ARENA_NEW(p->arena, AstDecl);
+    decl->kind = DECL_ENUM;
+    decl->name = tag;
+    decl->span = span;
+    decl->enum_def = def;
+    ARENA_VEC_PUSH(p->arena, p->pending, AstDecl *) = decl;
+}
+
 static void parse_decl_specs(Parser *p, DeclSpecs *specs) {
     AstType *type = ARENA_NEW(p->arena, AstType);
     *specs = (DeclSpecs){ .type = type, .storage = STORAGE_NONE };
@@ -497,6 +583,13 @@ static void parse_decl_specs(Parser *p, DeclSpecs *specs) {
         if (t == TOKEN_STRUCT || t == TOKEN_UNION) {
             if (words == 0) w.first = p->current;
             parse_struct_or_union(p, type);
+            w.n_other++;
+            words++;
+            continue;
+        }
+        if (t == TOKEN_ENUM) {
+            if (words == 0) w.first = p->current;
+            parse_enum(p, type);
             w.n_other++;
             words++;
             continue;
@@ -679,6 +772,7 @@ static AstType *parse_type(Parser *p) {
 typedef enum {
     PREC_NONE = 0,
     PREC_ASSIGN,      // = += -= *= /= %= &= |= ^= <<= >>=
+    PREC_CONDITIONAL, // ?:
     PREC_OR,          // ||
     PREC_AND,         // &&
     PREC_BIT_OR,      // |
@@ -707,6 +801,8 @@ static Precedence get_infix_precedence(TokenType type) {
         case TOKEN_LSHIFT_EQUAL:
         case TOKEN_RSHIFT_EQUAL:
             return PREC_ASSIGN;
+        case TOKEN_QUESTION:
+            return PREC_CONDITIONAL;
         case TOKEN_PIPE_PIPE:
             return PREC_OR;
         case TOKEN_AMP_AMP:
@@ -1121,6 +1217,16 @@ static AstExpr *parse_infix(Parser *p, AstExpr *lhs) {
     }
 
     Precedence prec = get_infix_precedence(op.type);
+    if (prec == PREC_CONDITIONAL) {
+        AstExpr *expr = ARENA_NEW(p->arena, AstExpr);
+        expr->kind = EXPR_CONDITIONAL;
+        expr->span = op.span;
+        expr->conditional.cond = lhs;
+        expr->conditional.then_expr = parse_expression(p);
+        consume(p, TOKEN_COLON, "expected `:` in a conditional expression", "expected `:`");
+        expr->conditional.else_expr = parse_expression_prec(p, PREC_CONDITIONAL);
+        return expr;
+    }
     if (prec == PREC_ASSIGN) {
         AstExpr *rhs = parse_expression_prec(p, PREC_ASSIGN);
         AstExpr *assign = ARENA_NEW(p->arena, AstExpr);
@@ -1159,6 +1265,10 @@ static AstExpr *finish_expr(Parser *p, AstExpr *e) {
         case EXPR_UNARY:   h = expr_height(e->unary.operand); break;
         case EXPR_POST_INC: h = expr_height(e->post_inc.target); break;
         case EXPR_BINARY:  h = max_int(expr_height(e->binary.lhs), expr_height(e->binary.rhs)); break;
+        case EXPR_CONDITIONAL:
+            h = max_int(expr_height(e->conditional.cond),
+                        max_int(expr_height(e->conditional.then_expr), expr_height(e->conditional.else_expr)));
+            break;
         case EXPR_ASSIGN:  h = max_int(expr_height(e->assign.target), expr_height(e->assign.value)); break;
         case EXPR_MEMBER:  h = expr_height(e->member.object); break;
         case EXPR_INDEX:   h = max_int(expr_height(e->index.array), expr_height(e->index.index)); break;
@@ -1212,6 +1322,8 @@ static AstStmt *parse_statement(Parser *p);
 static AstStmt *parse_block(Parser *p) {
     Token lbrace = p->previous;
     ArenaVec stmts = {0};
+    size_t outer_tags = p->enum_tags.len, outer_scope = p->enum_scope;
+    p->enum_scope = outer_tags;
 
     while (!check(p, TOKEN_RBRACE) && !check(p, TOKEN_EOF)) {
         unsigned long before = p->tokens_consumed;
@@ -1219,6 +1331,8 @@ static AstStmt *parse_block(Parser *p) {
         ARENA_VEC_PUSH(p->arena, stmts, AstStmt *) = st;
         ensure_progress(p, before);
     }
+    p->enum_tags.len = outer_tags;
+    p->enum_scope = outer_scope;
     consume(p, TOKEN_RBRACE, "unclosed block `{`", "expected `}` to close block");
 
     AstStmt *blk = ARENA_NEW(p->arena, AstStmt);
@@ -1234,6 +1348,7 @@ static AstStmt *parse_statement_node(Parser *p);
 // Statements nest through blocks, `if`, loops and `switch`: bound the recursion
 static AstStmt *parse_statement(Parser *p) {
     AstStmt *st;
+    size_t outer_pending = p->pending.len;
     if (enter_nesting(p)) {
         st = parse_statement_node(p);
     } else {
@@ -1242,7 +1357,28 @@ static AstStmt *parse_statement(Parser *p) {
         st->span = p->current.span;
     }
     leave_nesting(p);
-    return st;
+    if (p->pending.len == outer_pending) return st;
+
+    // Structs and enums defined in this statement are declared just before it, in the
+    // same scope: `enum { N = 4 };` in a block is local to it
+    int count = (int)(p->pending.len - outer_pending);
+    AstStmt *tags = ARENA_NEW(p->arena, AstStmt);
+    tags->kind = STMT_TAGS;
+    tags->span = st->span;
+    tags->tags.decls = ARENA_ARRAY(p->arena, AstDecl *, (size_t)count);
+    tags->tags.decl_count = count;
+    memcpy(tags->tags.decls, (AstDecl **)p->pending.data + outer_pending, sizeof(AstDecl *) * (size_t)count);
+    p->pending.len = outer_pending;
+
+    AstStmt *group = ARENA_NEW(p->arena, AstStmt);
+    group->kind = STMT_BLOCK;
+    group->span = st->span;
+    group->block.is_decl_group = true;
+    group->block.stmt_count = 2;
+    group->block.stmts = ARENA_ARRAY(p->arena, AstStmt *, 2);
+    group->block.stmts[0] = tags;
+    group->block.stmts[1] = st;
+    return group;
 }
 
 // A declaration inside a function: one STMT_VAR_DECL per name (`int a = 1, *b;`),
@@ -1377,26 +1513,16 @@ static AstStmt *parse_statement_node(Parser *p) {
         consume(p, TOKEN_LBRACE, "expected `{` to start `switch` body", "expected `{`");
 
         ArenaVec cases = {0};
+        size_t outer_tags = p->enum_tags.len, outer_scope = p->enum_scope;
+        p->enum_scope = outer_tags;
 
         while (!check(p, TOKEN_RBRACE) && !check(p, TOKEN_EOF)) {
             bool is_def = false;
-            long long val = 0;
+            AstExpr *val = NULL;
             Span arm_span = p->current.span;
 
             if (match(p, TOKEN_CASE)) {
-                bool neg = match(p, TOKEN_MINUS);
-                if (check(p, TOKEN_NUMBER) && !number_is_float(p->current)) {
-                    advance(p);
-                    // The bits of the value; the type checker converts it to the
-                    // promoted type of the `switch` condition
-                    int flags;
-                    val = parse_int_literal(p, p->previous, &flags);
-                    if (neg) val = (long long)(0ULL - (unsigned long long)val);
-                } else if (match(p, TOKEN_CHAR)) {
-                    val = (signed char)decode_char_token(p->previous);
-                } else {
-                    parser_error_at(p, p->current, "expected integer or character constant after `case`", "expected constant");
-                }
+                val = parse_constant_operand(p);
                 consume(p, TOKEN_COLON, "expected `:` after `case` value", "expected `:`");
             } else if (match(p, TOKEN_DEFAULT)) {
                 is_def = true;
@@ -1418,13 +1544,15 @@ static AstStmt *parse_statement_node(Parser *p) {
 
             ARENA_VEC_PUSH(p->arena, cases, AstSwitchCase) = (AstSwitchCase){
                 .is_default = is_def,
-                .case_val = val,
+                .value = val,
                 .span = arm_span,
                 .stmt_count = (int)arm.len,
                 .stmts = arm.data
             };
         }
 
+        p->enum_tags.len = outer_tags;
+        p->enum_scope = outer_scope;
         consume(p, TOKEN_RBRACE, "unclosed `switch` body", "expected `}`");
 
         AstStmt *stmt = ARENA_NEW(p->arena, AstStmt);
@@ -1532,7 +1660,6 @@ static void parse_external_declaration(Parser *p, ArenaVec *out) {
             ARENA_VEC_PUSH(p->arena, *out, AstDecl *) = decl;
             if (first && match(p, TOKEN_LBRACE)) {
                 decl->func.body = parse_block(p);
-                flush_pending(p, out);   // Structs defined inside the body
                 return;
             }
             if (!check(p, TOKEN_COMMA)) {
@@ -1603,6 +1730,7 @@ static void print_type(const AstType *t) {
         case TYPE_DOUBLE:       printf("double"); break;
         case TYPE_LONG_DOUBLE:  printf("long double"); break;
         case TYPE_STRUCT:       printf("%s %s", t->is_union ? "union" : "struct", t->struct_name); break;
+        case TYPE_ENUM:         printf("enum %s", t->enum_def->tag ? t->enum_def->tag : "(anonymous)"); break;
         case TYPE_TYPEDEF_NAME: printf("%s", t->typedef_name); break;
         case TYPE_POINTER:      print_type(t->pointee); printf("*"); break;
         case TYPE_ARRAY:
@@ -1652,6 +1780,15 @@ static void print_expr(const AstExpr *e) {
             print_expr(e->binary.lhs);
             printf(" %.*s ", e->span.length, e->span.start);
             print_expr(e->binary.rhs);
+            printf(")");
+            break;
+        case EXPR_CONDITIONAL:
+            printf("(");
+            print_expr(e->conditional.cond);
+            printf(" ? ");
+            print_expr(e->conditional.then_expr);
+            printf(" : ");
+            print_expr(e->conditional.else_expr);
             printf(")");
             break;
         case EXPR_ASSIGN:
@@ -1719,9 +1856,47 @@ static void print_expr(const AstExpr *e) {
     }
 }
 
+// A struct, union or enum definition
+static void print_tag_decl(const AstDecl *d, int depth) {
+    print_indent(depth);
+    if (d->kind == DECL_ENUM) {
+        printf("EnumDecl `%s` {\n", d->name ? d->name : "(anonymous)");
+        for (int i = 0; i < d->enum_def->count; i++) {
+            const AstEnumerator *item = &d->enum_def->items[i];
+            print_indent(depth + 1);
+            printf("%s", item->name);
+            if (item->value) {
+                printf(" = ");
+                print_expr(item->value);
+            }
+            printf(",\n");
+        }
+        print_indent(depth);
+        printf("}\n");
+        return;
+    }
+    printf("%s `%s` {\n", d->struct_decl.is_union ? "UnionDecl" : "StructDecl", d->name);
+    for (int f = 0; f < d->struct_decl.field_count; f++) {
+        const AstField *fd = &d->struct_decl.fields[f];
+        print_indent(depth + 1);
+        print_type(fd->type);
+        if (fd->name) printf(" %s", fd->name);
+        if (fd->bit_width) {
+            printf(" : ");
+            print_expr(fd->bit_width);
+        }
+        printf(";\n");
+    }
+    print_indent(depth);
+    printf("}\n");
+}
+
 static void print_stmt(const AstStmt *s, int depth) {
     if (!s) return;
     switch (s->kind) {
+        case STMT_TAGS:
+            for (int i = 0; i < s->tags.decl_count; i++) print_tag_decl(s->tags.decls[i], depth);
+            break;
         case STMT_BLOCK:
             print_indent(depth); printf("Block {\n");
             for (int i = 0; i < s->block.stmt_count; i++) {
@@ -1771,7 +1946,11 @@ static void print_stmt(const AstStmt *s, int depth) {
             for (int c = 0; c < s->switch_stmt.case_count; c++) {
                 print_indent(depth + 1);
                 if (s->switch_stmt.cases[c].is_default) printf("default:\n");
-                else printf("case %lld:\n", s->switch_stmt.cases[c].case_val);
+                else {
+                    printf("case ");
+                    print_expr(s->switch_stmt.cases[c].value);
+                    printf(":\n");
+                }
                 for (int j = 0; j < s->switch_stmt.cases[c].stmt_count; j++) {
                     print_stmt(s->switch_stmt.cases[c].stmts[j], depth + 2);
                 }
@@ -1807,20 +1986,9 @@ void ast_print(const AstTranslationUnit *tu) {
             printf("Typedef `%s` = ", d->name);
             print_type(d->typedef_target);
             printf(";\n\n");
-        } else if (d->kind == DECL_STRUCT) {
-            printf("%s `%s` {\n", d->struct_decl.is_union ? "UnionDecl" : "StructDecl", d->name);
-            for (int f = 0; f < d->struct_decl.field_count; f++) {
-                const AstField *fd = &d->struct_decl.fields[f];
-                printf("  ");
-                print_type(fd->type);
-                if (fd->name) printf(" %s", fd->name);
-                if (fd->bit_width) {
-                    printf(" : ");
-                    print_expr(fd->bit_width);
-                }
-                printf(";\n");
-            }
-            printf("}\n\n");
+        } else if (d->kind == DECL_STRUCT || d->kind == DECL_ENUM) {
+            print_tag_decl(d, 0);
+            printf("\n");
         } else if (d->kind == DECL_VAR) {
             printf("%sGlobalVar `%s`: ", storage_prefix(d->storage), d->name);
             print_type(d->var.type);

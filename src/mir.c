@@ -121,6 +121,8 @@ static bool mir_block_terminated(const MirBuilder *b, MirBlockId id) {
 // ============================================================================
 
 static MirOperand lower_expr_to_operand(MirBuilder *b, const HirExpr *expr);
+static void lower_cond(MirBuilder *b, const HirExpr *cond, MirBlockId then_bb,
+                       MirBlockId else_bb, Span span);
 
 static MirPlace lower_lvalue_to_place(MirBuilder *b, const HirExpr *expr) {
     if (expr->kind == HIR_EXPR_VAR && expr->var.is_global) {
@@ -405,6 +407,36 @@ static MirOperand lower_expr_to_operand(MirBuilder *b, const HirExpr *expr) {
                 }
             });
             return (MirOperand){ .kind = MIR_OP_COPY, .type = expr->type, .place = lhs };
+        }
+        case HIR_EXPR_CONDITIONAL: {
+            bool is_void = expr->type->kind == HIR_TY_VOID;
+            MirPlace res = { .local = mir_new_temp(b, expr->type, expr->span) };
+            MirBlockId arms[2] = { mir_new_block(b), mir_new_block(b) };
+            MirBlockId ends[2];
+            lower_cond(b, expr->conditional.cond, arms[0], arms[1], expr->span);
+            for (int i = 0; i < 2; i++) {
+                b->current_bb = arms[i];
+                MirOperand val = lower_expr_to_operand(b, i == 0 ? expr->conditional.then_expr
+                                                                 : expr->conditional.else_expr);
+                if (!is_void) {
+                    mir_push_stmt(b, (MirStmt){
+                        .kind = MIR_STMT_ASSIGN,
+                        .span = expr->span,
+                        .assign = { .lhs = res, .rhs = { .kind = MIR_RV_USE, .use = val } }
+                    });
+                }
+                ends[i] = b->current_bb;
+            }
+            // Numbered after the blocks inside the arms, so the dataflow passes, which go
+            // in block order, need not repeat for each level of a nested `?:`
+            MirBlockId join_bb = mir_new_block(b);
+            for (int i = 0; i < 2; i++) {
+                b->current_bb = ends[i];
+                mir_terminate(b, (MirTerminator){ .kind = MIR_TERM_GOTO, .span = expr->span, .goto_target = join_bb });
+            }
+            b->current_bb = join_bb;
+            if (is_void) return (MirOperand){ .kind = MIR_OP_CONST_INT, .type = expr->type, .int_val = 0 };
+            return (MirOperand){ .kind = MIR_OP_COPY, .type = expr->type, .place = res };
         }
         case HIR_EXPR_ASSIGN: {
             MirPlace target = lower_lvalue_to_place(b, expr->assign.target);
@@ -2731,7 +2763,9 @@ typedef struct {
     const MirBody *body;
     const SlotTable *t;
     MirBuilder *b;           // NULL: update states only
-    const MirLocalId *flags; // Drop flag local per slot (UINT32_MAX = none)
+    MirLocalId *flags;       // Drop flag local per slot (UINT32_MAX = none)
+    MirBuilder *flag_alloc;  // Set while allocating flags: gives one to every slot copied
+                             // while it may own, so its new owner learns whether it does
     HirType *int_ty;
     Span span;
 } DropCtx;
@@ -2761,6 +2795,9 @@ static void own_transfer(DropCtx *dc, OwnershipState *own, uint32_t dst, uint32_
     if (!own_is_owning(own[src])) {
         own_set(dc, own, dst, OWN_NONE);
         return;
+    }
+    if (dc->flag_alloc && own[src] == OWN_MAYBE && dc->flags[src] == UINT32_MAX) {
+        dc->flags[src] = mir_new_temp(dc->flag_alloc, dc->int_ty, dc->span);
     }
     own[dst] = own[src];
     if (own[src] == OWN_MAYBE && dc->flags[src] != UINT32_MAX) {
@@ -2986,7 +3023,9 @@ static void elaborate_drops_body(MirBody *body, Arena *arena, StringInterner *in
         .current_bb = 0
     };
 
-    // Step 2: Allocate a drop flag for every slot that may own an allocation at its StorageDead
+    // Step 2: Allocate a drop flag for every slot that may own an allocation at its
+    // StorageDead, or when it is copied to another slot
+    dc.flag_alloc = &builder;
     for (uint32_t b = 0; b < orig_blocks; b++) {
         if (in_own[b][0] == OWN_BOTTOM) continue;
         OwnershipState cur[n_slots];
@@ -3006,6 +3045,8 @@ static void elaborate_drops_body(MirBody *body, Arena *arena, StringInterner *in
             drop_transfer_stmt(&dc, cur, st);
         }
     }
+
+    dc.flag_alloc = NULL;
 
     // Step 3: Rewrite each original block to maintain drop flags & inject free()
     for (uint32_t b = 0; b < orig_blocks; b++) {

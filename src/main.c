@@ -250,7 +250,8 @@ static int compile(int argc, char **argv) {
         }
 
         char cmd[1024];
-        snprintf(cmd, sizeof(cmd), "gcc %s -o %s", tmp_asm, opts.output_file);
+        // libm is separate from libc; `--as-needed` leaves it out when nothing uses it
+        snprintf(cmd, sizeof(cmd), "gcc %s -o %s -Wl,--as-needed -lm", tmp_asm, opts.output_file);
         int rc = system(cmd);
         remove(tmp_asm);
 

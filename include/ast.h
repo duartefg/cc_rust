@@ -21,6 +21,7 @@ typedef enum {
     TYPE_DOUBLE,
     TYPE_LONG_DOUBLE,
     TYPE_STRUCT,       // `struct T` or `union T`
+    TYPE_ENUM,         // `enum T`: an integer type chosen from its values
     TYPE_POINTER,
     TYPE_ARRAY,
     TYPE_FUNCTION,     // `int (int, char *)`: only behind a pointer, or naming a function
@@ -29,6 +30,24 @@ typedef enum {
 
 struct AstExpr;
 struct AstField;
+struct HirType;
+
+typedef struct {
+    InternedStr name;
+    struct AstExpr *value;     // NULL: one more than the previous enumerator
+    Span span;
+} AstEnumerator;
+
+// An enum. The parser resolves tags to these (with block scope), so every use of
+// `enum T` points at its definition.
+typedef struct AstEnum {
+    InternedStr tag;           // NULL for an anonymous enum
+    Span span;
+    AstEnumerator *items;
+    int count;
+    bool is_defined;           // `{ ... }` was seen, not just `enum T`
+    struct HirType *resolved;  // Set by the type checker at the definition; NULL before
+} AstEnum;
 
 typedef struct AstType {
     AstTypeKind kind;
@@ -38,6 +57,7 @@ typedef struct AstType {
     union {
         InternedStr struct_name;   // TYPE_STRUCT: the tag (made up for an anonymous one)
         InternedStr typedef_name;  // TYPE_TYPEDEF_NAME
+        AstEnum *enum_def;         // TYPE_ENUM
         struct AstType *pointee;   // TYPE_POINTER
         struct {
             struct AstType *elem;
@@ -66,6 +86,7 @@ typedef enum {
     EXPR_UNARY,
     EXPR_POST_INC,    // i++ or i--
     EXPR_BINARY,
+    EXPR_CONDITIONAL, // cond ? then_expr : else_expr
     EXPR_ASSIGN,
     EXPR_CALL,
     EXPR_MEMBER,      // obj.field or ptr->field
@@ -115,6 +136,12 @@ typedef struct AstExpr {
             struct AstExpr *lhs;
             struct AstExpr *rhs;
         } binary;
+
+        struct {
+            struct AstExpr *cond;
+            struct AstExpr *then_expr;
+            struct AstExpr *else_expr;
+        } conditional;
 
         struct {
             TokenType op;      // =, +=, -=, *=, /=
@@ -176,12 +203,13 @@ typedef enum {
     STMT_BREAK,
     STMT_CONTINUE,
     STMT_RETURN,
-    STMT_EXPR
+    STMT_EXPR,
+    STMT_TAGS         // Struct, union and enum definitions met in the next statement
 } AstStmtKind;
 
 typedef struct {
     bool is_default;
-    long long case_val;
+    AstExpr *value;            // Constant expression; NULL for `default`
     Span span;
     struct AstStmt **stmts;
     int stmt_count;
@@ -234,6 +262,11 @@ typedef struct AstStmt {
             AstSwitchCase *cases;
             int case_count;
         } switch_stmt;
+
+        struct {
+            struct AstDecl **decls;
+            int decl_count;
+        } tags;
     };
 } AstStmt;
 
@@ -252,6 +285,7 @@ typedef struct AstField {
 typedef enum {
     DECL_FUNCTION,
     DECL_STRUCT,      // A struct or union definition
+    DECL_ENUM,        // An enum definition
     DECL_TYPEDEF,
     DECL_VAR          // Global variable
 } AstDeclKind;
@@ -280,6 +314,8 @@ typedef struct AstDecl {
             bool is_union;
             bool is_anonymous; // `struct { ... }`: `name` is made up
         } struct_decl;
+
+        AstEnum *enum_def;
 
         AstType *typedef_target;
 
@@ -319,7 +355,9 @@ typedef struct {
     bool too_deep;                   // PARSER_MAX_NESTING was exceeded: parsing has stopped
 
     ArenaVec typedefs;   // InternedStr names declared with `typedef`
-    ArenaVec pending;    // AstDecl *: struct definitions met inside a declaration
+    ArenaVec pending;    // AstDecl *: struct and enum definitions met inside a declaration
+    ArenaVec enum_tags;  // AstEnum *: tagged enums in scope, innermost last
+    size_t enum_scope;   // Where the current block's tags start in `enum_tags`
     int anon_count;      // Anonymous structs and unions so far, to name them
 
     Token next;          // One token of lookahead past `current`, when has_next

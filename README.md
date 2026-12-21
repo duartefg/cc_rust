@@ -12,7 +12,7 @@ The compiler is built with `-std=c11`: standard C11, without GNU extensions. The
 - **C11 features the code depends on.** These won't compile as C99:
   - *anonymous unions* hold the per-kind payload of every AST, HIR and MIR node (`expr->binary.lhs` instead of `expr->u.binary.lhs`);
   - `_Alignof` and `max_align_t` let the arena allocator (`arena.h`) align every object correctly, so its allocations are not undefined behavior.
-- **Same language as its input.** The compiler accepts a subset of C, and is written in C, so its own source is a constant reference for the semantics it implements (struct layout, integer promotions, the varargs ABI). It is not self-hosting yet: it compiles programs that include glibc's `<stdio.h>`, `<stdlib.h>`, `<string.h>`, `<stdint.h>`, `<inttypes.h>` and other headers with its own preprocessor, but headers that declare an `enum` (`<ctype.h>`, `<math.h>`, `<unistd.h>`, `<signal.h>`) are not supported yet.
+- **Same language as its input.** The compiler accepts a subset of C, and is written in C, so its own source is a constant reference for the semantics it implements (struct layout, integer promotions, the varargs ABI). It is not self-hosting yet: it compiles programs that include glibc's `<stdio.h>`, `<stdlib.h>`, `<string.h>`, `<stdint.h>`, `<ctype.h>`, `<math.h>`, `<unistd.h>` and other headers with its own preprocessor, but headers that need anonymous struct members (`<signal.h>`), flexible array members (`<sys/socket.h>`) or `_Complex` (`<complex.h>`) are not supported yet.
 
 What `-std=c11` does *not* mean: the language the compiler **accepts** is a C subset, not all of C11 (no `_Generic`, `_Atomic`, `_Alignas` or threads, for example).
 
@@ -47,7 +47,7 @@ What `-std=c11` does *not* mean: the language the compiler **accepts** is a C su
 | Lexer | `src/lexer.c` | text → tokens | tracks source spans for diagnostics |
 | Parser | `src/parser.c` | tokens → AST | C declarators, Pratt expression parser, `typedef`s, `...`, `va_arg` |
 | Type checker | `src/typeck.c` | AST → HIR | types, struct layouts, numeric and `const` conversions, variadic promotion |
-| MIR lowering | `src/mir.c` | HIR → MIR | basic blocks, short-circuit `&&` and `\|\|` |
+| MIR lowering | `src/mir.c` | HIR → MIR | basic blocks, short-circuit `&&`, `\|\|` and `?:` |
 | Safety & borrow checker | `src/mir.c` | MIR → errors | init/move/free/dangling checks, per-field ownership, shared and mutable borrows |
 | Drop elaboration | `src/mir.c` | MIR → MIR | inserts `free()` at scope exit, with runtime drop flags where ownership differs by path |
 | Code generation | `src/codegen.c` | MIR → x86-64 assembly | System V calling convention, SSE floating point, variadic register save area |
@@ -75,6 +75,9 @@ What `-std=c11` does *not* mean: the language the compiler **accepts** is a C su
   - Explicit casts convert between numeric types (`(int)3.9`, `(char)300`), between pointer types (`(char *)&word`, `(int *)malloc(n * sizeof(int))`, `(T *)arr`), and `(T *)0` is the null pointer. A pointer cast is an ordinary copy to the safety checker: ownership moves with it, it stays possibly null, and a cast to `const T *` is a shared borrow. `(void)expr` discards a value. Casting away `const` (a shared borrow cannot become a mutable one), integers other than `0` to pointers, pointers to integers, and structs are errors.
   - Global variables (`int count;`, `double rate = 1.0 / 3;`, `const char *name = "cc";`, `int table[64];`, `struct Point origin;`) are visible from their declaration to the end of the file, as in C, and locals can shadow them. Their initializers are folded at compile time: numbers, `sizeof`, casts and arithmetic on those, and for pointers only `0` or a string literal. Initialized globals go in `.data`, the rest in `.bss` (zero-filled). Arrays and structs cannot have initializers yet. `static` globals and functions are not exported (no `.globl`). `extern int x;` declares a global defined elsewhere, such as libc's `stdout`, or later in the same file. A function may be declared any number of times with the same type, and a typedef repeated with the same type. A conflicting redeclaration is an error, and so is a second definition, including `int x; int x;`, which C would merge into one.
   - Union members share their memory, so the safety checker does not track pointers stored in them: storing an owned pointer in a union hands ownership over, as storing it through a pointer does, and it is not freed automatically.
+  - Enums (`enum Color { RED, GREEN = 5, BLUE };`, anonymous ones, and `typedef enum { ... } T;`) have gcc's types: enumerators are `int` constants, and the enum itself is `unsigned int`, or `int` if a value is negative, or a 64-bit type when a value does not fit in 32 bits. Enumerators can be used in any constant expression, and an enum defined in a block is local to it. `enum T` cannot be used before its definition.
+  - `case` labels take any integer constant expression (`case RED:`, `case FLAG_A | FLAG_B:`). Two labels with the same value are an error.
+  - `cond ? a : b` evaluates only the chosen arm. Both arms are converted to a common type, and an owned pointer moves out of the arm it is in. If the result is not stored in a variable (`peek(c ? p : q)`), that pointer is not freed automatically.
   - `sizeof` is a compile-time `unsigned long` (`size_t`) constant; its operand is never evaluated. Arrays keep their full size (`sizeof(arr) / sizeof(arr[0])`), and `sizeof "abc"` is 4, as in gcc.
 - **MIR CFG, Safety Checker & Drop Elaboration (`mir.c`):** Lowers functions into basic blocks (`BasicBlock`), turning `&&`/`||` into branches so they short-circuit (in `if`/`while`/`for` conditions, `&&`, `||` and `!` become control flow directly, so each operand gets its own branch), and runs forward dataflow analysis to catch:
   - Uninitialized variable reads
@@ -133,7 +136,7 @@ make
 | `--no-color` | Print diagnostics without ANSI colors |
 | `-h`, `--help` | Show the usage message |
 
-One input file is compiled per run. Linking uses `gcc`, so programs can call libc, and `#include <stdio.h>` reads the system's own C library headers (see the preprocessor above for what is supported). `va_list`, `va_start` and the rest of `<stdarg.h>` are built in, so including it is optional.
+One input file is compiled per run. Linking uses `gcc`, so programs can call libc, and libm without `-lm`, and `#include <stdio.h>` reads the system's own C library headers (see the preprocessor above for what is supported). `va_list`, `va_start` and the rest of `<stdarg.h>` are built in, so including it is optional.
 
 ### Make targets
 

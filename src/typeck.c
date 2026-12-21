@@ -8,7 +8,8 @@
 
 typedef enum {
     SYM_VAR,
-    SYM_FUNC
+    SYM_FUNC,
+    SYM_ENUMERATOR
 } SymbolKind;
 
 typedef struct {
@@ -19,6 +20,7 @@ typedef struct {
     HirFunction *func_def; // For SYM_FUNC: its first declaration, which calls use
     bool is_defined;       // SYM_FUNC: a definition (with a body) was seen
     bool is_global;        // SYM_VAR declared at file scope
+    long long enum_val;    // SYM_ENUMERATOR: the value's bits
     Span span;
 } Symbol;
 
@@ -79,6 +81,7 @@ typedef struct ConstVal ConstVal;
 static bool eval_const(const HirExpr *e, ConstVal *out, const char **why);
 static HirExpr *check_expr(TypeChecker *tc, const AstExpr *expr);
 static bool eval_int_constant(TypeChecker *tc, const AstExpr *e, const char *what, long long *out);
+static void define_tag(TypeChecker *tc, const AstDecl *d);
 
 static size_t align_up_sz(size_t val, size_t align) {
     if (align == 0) return val;
@@ -540,6 +543,17 @@ static HirType *resolve_ast_type(TypeChecker *tc, const AstType *ast_ty, Span sp
             return fn;
         }
 
+        case TYPE_ENUM:
+            base = ast_ty->enum_def->resolved;
+            if (!base) {
+                char msg[128];
+                snprintf(msg, sizeof(msg), "`enum %s` is used without a definition before it",
+                         ast_ty->enum_def->tag ? ast_ty->enum_def->tag : "(anonymous)");
+                diag_emit(tc->diag, DIAG_ERROR, span, msg, "its values are not known here");
+                return tc->ty_error;
+            }
+            break;
+
         case TYPE_TYPEDEF_NAME: {
             HirType *aliased = find_typedef(tc, ast_ty->typedef_name);
             if (!aliased) {
@@ -763,6 +777,12 @@ static HirExpr *check_expr_kind(TypeChecker *tc, const AstExpr *expr) {
                 char msg[128];
                 snprintf(msg, sizeof(msg), "cannot find value `%s` in this scope", expr->ident);
                 diag_emit(tc->diag, DIAG_ERROR, expr->span, msg, "not found in this scope");
+                return out;
+            }
+            if (sym->kind == SYM_ENUMERATOR) {
+                out->kind = HIR_EXPR_INT_LIT;
+                out->type = sym->type;
+                out->int_val = sym->enum_val;
                 return out;
             }
             if (sym->kind == SYM_FUNC) {
@@ -989,6 +1009,66 @@ static HirExpr *check_expr_kind(TypeChecker *tc, const AstExpr *expr) {
             out->binary.op = op;
             out->binary.lhs = lhs;
             out->binary.rhs = rhs;
+            return out;
+        }
+
+        case EXPR_CONDITIONAL: {
+            const AstExpr *then_ast = expr->conditional.then_expr, *else_ast = expr->conditional.else_expr;
+            HirExpr *cond = check_expr(tc, expr->conditional.cond);
+            HirExpr *a = check_expr(tc, then_ast);
+            HirExpr *b = check_expr(tc, else_ast);
+            if (cond->type->kind == HIR_TY_STRUCT || cond->type->kind == HIR_TY_VOID) {
+                diag_emit(tc->diag, DIAG_ERROR, expr->conditional.cond->span,
+                          "`?:` condition must be a scalar (integer, float, or pointer)",
+                          "invalid condition type");
+                return out;
+            }
+            if (cond->type->kind == HIR_TY_ERROR || a->type->kind == HIR_TY_ERROR ||
+                b->type->kind == HIR_TY_ERROR) return out;
+
+            HirType *aty = a->type, *bty = b->type, *common = NULL;
+            if (aty->kind == HIR_TY_ARRAY) aty = make_pointer_type(tc->arena, aty->array.elem, false);
+            if (bty->kind == HIR_TY_ARRAY) bty = make_pointer_type(tc->arena, bty->array.elem, false);
+            if (is_numeric_type(aty) && is_numeric_type(bty)) {
+                common = arith_common_type(tc, aty, bty);
+            } else if (aty->kind == HIR_TY_POINTER && bty->kind == HIR_TY_POINTER) {
+                // `void *` with `T *` gives `void *`; `const` on either side is kept
+                HirType *to = bty->pointee->kind == HIR_TY_VOID ? bty->pointee : aty->pointee;
+                if (to->kind == HIR_TY_VOID || types_equal(aty, bty)) {
+                    if (!to->is_const && (is_ptr_to_const(aty) || is_ptr_to_const(bty))) {
+                        HirType *copy = ARENA_NEW(tc->arena, HirType);
+                        *copy = *to;
+                        copy->is_const = true;
+                        to = copy;
+                    }
+                    common = make_pointer_type(tc->arena, to, false);
+                }
+            } else if (aty->kind == HIR_TY_POINTER && is_assignable(aty, else_ast, bty)) {
+                common = aty;   // `c ? p : 0`
+            } else if (bty->kind == HIR_TY_POINTER && is_assignable(bty, then_ast, aty)) {
+                common = bty;
+            } else if (types_equal(aty, bty)) {
+                common = aty;   // The same struct, or both `void`
+            }
+            if (!common) {
+                char abuf[128], bbuf[128], msg[320];
+                format_type_name(aty, abuf, sizeof(abuf));
+                format_type_name(bty, bbuf, sizeof(bbuf));
+                snprintf(msg, sizeof(msg), "the arms of `?:` have different types: `%s` and `%s`", abuf, bbuf);
+                diag_emit(tc->diag, DIAG_ERROR, expr->span, msg, "no common type");
+                return out;
+            }
+            if (common->is_const) {   // The result is a value, not the `const` object
+                HirType *copy = ARENA_NEW(tc->arena, HirType);
+                *copy = *common;
+                copy->is_const = false;
+                common = copy;
+            }
+            out->kind = HIR_EXPR_CONDITIONAL;
+            out->type = common;
+            out->conditional.cond = cond;
+            out->conditional.then_expr = coerce_value(tc, a, common, then_ast->span);
+            out->conditional.else_expr = coerce_value(tc, b, common, else_ast->span);
             return out;
         }
 
@@ -1488,7 +1568,7 @@ static HirStmt *check_stmt(TypeChecker *tc, const AstStmt *stmt) {
 
             if (lookup_in_current_scope(tc, stmt->var_decl.name)) {
                 char msg[128];
-                snprintf(msg, sizeof(msg), "redefinition of variable `%s` in the same scope",
+                snprintf(msg, sizeof(msg), "redefinition of `%s` in the same scope",
                          stmt->var_decl.name);
                 diag_emit(tc->diag, DIAG_ERROR, stmt->span, msg, "redefined here");
             }
@@ -1646,9 +1726,19 @@ static HirStmt *check_stmt(TypeChecker *tc, const AstStmt *stmt) {
                 for (int c = 0; c < ccount; c++) {
                     AstSwitchCase ac = stmt->switch_stmt.cases[c];
                     cases[c].is_default = ac.is_default;
-                    cases[c].case_val = int_cond ? hir_int_normalize(cond->type, (unsigned long long)ac.case_val)
-                                                 : ac.case_val;
                     cases[c].span = ac.span;
+                    long long val = 0;
+                    bool valid = ac.is_default || eval_int_constant(tc, ac.value, "`case` value", &val);
+                    cases[c].case_val = int_cond ? hir_int_normalize(cond->type, (unsigned long long)val) : val;
+                    for (int k = 0; valid && int_cond && k < c; k++) {
+                        if (cases[k].is_default != ac.is_default || cases[k].case_val != cases[c].case_val) continue;
+                        char msg[96];
+                        if (ac.is_default) snprintf(msg, sizeof(msg), "multiple `default` labels in one `switch`");
+                        else snprintf(msg, sizeof(msg), "duplicate `case` value %lld", cases[c].case_val);
+                        diag_emit(tc->diag, DIAG_ERROR, ac.is_default ? ac.span : ac.value->span, msg,
+                                  "already handled above");
+                        break;
+                    }
                     cases[c].stmt_count = ac.stmt_count;
                     if (ac.stmt_count > 0) {
                         cases[c].stmts = ARENA_ARRAY(tc->arena, HirStmt *, (size_t)ac.stmt_count);
@@ -1724,6 +1814,12 @@ static HirStmt *check_stmt(TypeChecker *tc, const AstStmt *stmt) {
         case STMT_EXPR:
             out->kind = HIR_STMT_EXPR;
             out->expr_stmt.expr = check_expr(tc, stmt->expr_stmt.expr);
+            return out;
+
+        case STMT_TAGS:
+            for (int i = 0; i < stmt->tags.decl_count; i++) define_tag(tc, stmt->tags.decls[i]);
+            out->kind = HIR_STMT_BLOCK;   // Nothing to run
+            out->block.is_decl_group = true;
             return out;
     }
     return out;
@@ -1819,6 +1915,12 @@ static bool eval_const(const HirExpr *e, ConstVal *out, const char **why) {
             }
             break;
         }
+        case HIR_EXPR_CONDITIONAL: {
+            ConstVal c;   // The arm not taken may be invalid, as in `N ? 100 / N : 0`
+            if (!eval_const(e->conditional.cond, &c, why)) return false;
+            bool taken = c.is_float ? c.f != 0.0 : c.i != 0;
+            return eval_const(taken ? e->conditional.then_expr : e->conditional.else_expr, out, why);
+        }
         case HIR_EXPR_BINARY: {
             ConstVal a, b;
             if (!eval_const(e->binary.lhs, &a, why) || !eval_const(e->binary.rhs, &b, why)) return false;
@@ -1905,8 +2007,10 @@ static bool eval_const(const HirExpr *e, ConstVal *out, const char **why) {
 }
 
 // Evaluates the integer constant expression `e` for `what` ("array size", ...)
-static bool eval_int_constant(TypeChecker *tc, const AstExpr *e, const char *what, long long *out) {
+static bool eval_int_constant_type(TypeChecker *tc, const AstExpr *e, const char *what,
+                                   long long *out, HirType **type) {
     HirExpr *h = check_expr(tc, e);
+    *type = h->type;
     if (h->type->kind == HIR_TY_ERROR) return false;
     char msg[128];
     if (!is_integer_type(h->type)) {
@@ -1921,9 +2025,13 @@ static bool eval_int_constant(TypeChecker *tc, const AstExpr *e, const char *wha
         diag_emit(tc->diag, DIAG_ERROR, e->span, msg, why);
         return false;
     }
-    // An unsigned value above LLONG_MAX is negative here, and too large anyway
-    *out = v.i;
+    *out = v.i;   // An unsigned value above LLONG_MAX is negative here
     return true;
+}
+
+static bool eval_int_constant(TypeChecker *tc, const AstExpr *e, const char *what, long long *out) {
+    HirType *type;
+    return eval_int_constant_type(tc, e, what, out, &type);
 }
 
 // The length of array type `ast_ty`, a constant expression. Computed on first use and
@@ -2144,8 +2252,9 @@ static void check_global(TypeChecker *tc, const AstDecl *d) {
         HirGlobal *g = find_global(tc, d->name);
         if (prev->kind == SYM_FUNC || !prev->is_global || (g && !g->is_extern && !is_extern)) {
             char msg[256];
-            snprintf(msg, sizeof(msg), "`%s` is already defined as a %s", d->name,
-                     prev->kind == SYM_FUNC ? "function" : "global variable");
+            snprintf(msg, sizeof(msg), "`%s` is already defined as %s", d->name,
+                     prev->kind == SYM_FUNC ? "a function"
+                     : prev->kind == SYM_ENUMERATOR ? "an enumerator" : "a global variable");
             diag_emit(tc->diag, DIAG_ERROR, d->span, msg, "redefined here");
             return;
         }
@@ -2218,6 +2327,13 @@ static HirFunction *declare_function(TypeChecker *tc, const AstDecl *d) {
         return fn;
     }
 
+    if (prev->kind != SYM_FUNC) {
+        char msg[160];
+        snprintf(msg, sizeof(msg), "`%s` is already defined as an enumerator", d->name);
+        diag_emit(tc->diag, DIAG_ERROR, d->span, msg, "redefined here");
+        return fn;
+    }
+
     HirFunction *first = prev->func_def;
     if (!types_equal(prev->type, fty)) {
         report_conflicting_types(tc, d->name, prev->type, fty, d->span);
@@ -2258,6 +2374,89 @@ static void check_definition_signature(TypeChecker *tc, const AstDecl *d, HirFun
     if (ret->kind != HIR_TY_VOID && ret->kind != HIR_TY_ERROR && is_incomplete(ret)) {
         report_incomplete(tc, ret, d->span, "the return type needs to be complete");
     }
+}
+
+// Registers a struct or union definition and lays it out
+static void define_struct(TypeChecker *tc, const AstDecl *d) {
+    const char *kw = d->struct_decl.is_union ? "union" : "struct";
+    HirStructDef *sdef = find_struct(tc, d->name);
+    if (sdef && (sdef->is_defined || sdef->is_union != d->struct_decl.is_union)) {
+        char msg[160];
+        if (sdef->is_defined) snprintf(msg, sizeof(msg), "redefinition of `%s %s`", kw, d->name);
+        else snprintf(msg, sizeof(msg), "`%s` is declared as a %s, not a %s", d->name,
+                      sdef->is_union ? "union" : "struct", kw);
+        diag_emit(tc->diag, DIAG_ERROR, d->span, msg, "redefined here");
+        return;
+    }
+    if (!sdef) sdef = declare_struct(tc, d->name, d->struct_decl.is_union, d->span);
+    sdef->is_defined = true;
+    sdef->is_anonymous = d->struct_decl.is_anonymous;
+    sdef->span = d->span;
+    // Fields and byte offsets now, in declaration order, so that a later
+    // `typedef struct S arr[1];` sees a complete type (structs nested in a
+    // definition come before it)
+    layout_struct(tc, d, sdef);
+}
+
+// Declares the enumerators of `d` in the current scope and picks its integer type, as
+// gcc does: `unsigned int`, or `int` when a value is negative, or the 64-bit type of
+// that signedness when one does not fit. Enumerators are `int`, unless a value of the
+// enum does not fit in one; then they all have the enum's type.
+static void define_enum(TypeChecker *tc, const AstDecl *d) {
+    AstEnum *e = d->enum_def;
+    long long value = -1;
+    bool is_huge = false;       // `value` holds the bits of a number above LLONG_MAX
+    bool any_huge = false, any_negative = false, all_int = true, all_uint = true;
+    for (int i = 0; i < e->count; i++) {
+        const AstEnumerator *item = &e->items[i];
+        if (item->value) {
+            HirType *vty = NULL;
+            if (!eval_int_constant_type(tc, item->value, "enumerator value", &value, &vty)) value = 0;
+            is_huge = value < 0 && vty && vty->is_unsigned;
+        } else {
+            if (is_huge && value == -1) {
+                diag_emit(tc->diag, DIAG_ERROR, item->span, "enumerator value is too large",
+                          "does not fit in `unsigned long`");
+            }
+            if (value == INT64_MAX) is_huge = true;
+            value = (long long)((unsigned long long)value + 1);
+        }
+        bool fits_int = !is_huge && value >= INT32_MIN && value <= INT32_MAX;
+        bool fits_uint = !is_huge && value >= 0 && value <= UINT32_MAX;
+        any_huge = any_huge || is_huge;
+        any_negative = any_negative || (value < 0 && !is_huge);
+        all_int = all_int && fits_int;
+        all_uint = all_uint && fits_uint;
+
+        if (lookup_in_current_scope(tc, item->name)) {
+            char msg[160];
+            snprintf(msg, sizeof(msg), "`%s` is already defined in this scope", item->name);
+            diag_emit(tc->diag, DIAG_ERROR, item->span, msg, "redefined here");
+            continue;
+        }
+        insert_symbol(tc, (Symbol){
+            .name = item->name,
+            .kind = SYM_ENUMERATOR,
+            .type = fits_int ? tc->ty_int : fits_uint ? tc->ty_uint : is_huge ? tc->ty_ulong : tc->ty_long,
+            .enum_val = value,
+            .span = item->span
+        });
+    }
+    if (any_huge && any_negative) {
+        diag_emit(tc->diag, DIAG_ERROR, d->span, "no integer type can hold every value of this enum",
+                  "has both negative values and values above `LONG_MAX`");
+    }
+    e->resolved = any_negative ? (all_int ? tc->ty_int : tc->ty_long)
+                               : (all_uint ? tc->ty_uint : tc->ty_ulong);
+    for (int i = 0; !all_int && i < e->count; i++) {
+        Symbol *sym = lookup_in_current_scope(tc, e->items[i].name);
+        if (sym && sym->kind == SYM_ENUMERATOR) sym->type = e->resolved;
+    }
+}
+
+static void define_tag(TypeChecker *tc, const AstDecl *d) {
+    if (d->kind == DECL_ENUM) define_enum(tc, d);
+    else define_struct(tc, d);
 }
 
 HirModule *typeck_lower_ast(const AstTranslationUnit *tu, Arena *hir_arena,
@@ -2322,25 +2521,8 @@ HirModule *typeck_lower_ast(const AstTranslationUnit *tu, Arena *hir_arena,
     // Pass 1: In declaration order, register struct tags (laying each out) and typedefs
     for (int i = 0; i < tu->decl_count; i++) {
         const AstDecl *d = tu->decls[i];
-        if (d->kind == DECL_STRUCT) {
-            const char *kw = d->struct_decl.is_union ? "union" : "struct";
-            HirStructDef *sdef = find_struct(&tc, d->name);
-            if (sdef && (sdef->is_defined || sdef->is_union != d->struct_decl.is_union)) {
-                char msg[160];
-                if (sdef->is_defined) snprintf(msg, sizeof(msg), "redefinition of `%s %s`", kw, d->name);
-                else snprintf(msg, sizeof(msg), "`%s` is declared as a %s, not a %s", d->name,
-                              sdef->is_union ? "union" : "struct", kw);
-                diag_emit(diag, DIAG_ERROR, d->span, msg, "redefined here");
-                continue;
-            }
-            if (!sdef) sdef = declare_struct(&tc, d->name, d->struct_decl.is_union, d->span);
-            sdef->is_defined = true;
-            sdef->is_anonymous = d->struct_decl.is_anonymous;
-            sdef->span = d->span;
-            // Fields and byte offsets now, in declaration order, so that a later
-            // `typedef struct S arr[1];` sees a complete type (structs nested in a
-            // definition come before it)
-            layout_struct(&tc, d, sdef);
+        if (d->kind == DECL_STRUCT || d->kind == DECL_ENUM) {
+            define_tag(&tc, d);
         } else if (d->kind == DECL_TYPEDEF) {
             HirType *target = resolve_ast_type(&tc, d->typedef_target, d->span);
             // C11 allows repeating a typedef with the same type, which headers do
@@ -2437,6 +2619,11 @@ static void hir_print_expr(const HirExpr *e) {
             printf("(*"); hir_print_expr(e->unary.operand); printf("): %s", ty_buf); break;
         case HIR_EXPR_UNARY:
             printf("(%.*s", e->span.length, e->span.start); hir_print_expr(e->unary.operand); printf("): %s", ty_buf); break;
+        case HIR_EXPR_CONDITIONAL:
+            printf("("); hir_print_expr(e->conditional.cond);
+            printf(" ? "); hir_print_expr(e->conditional.then_expr);
+            printf(" : "); hir_print_expr(e->conditional.else_expr);
+            printf("): %s", ty_buf); break;
         case HIR_EXPR_BINARY:
             printf("("); hir_print_expr(e->binary.lhs);
             printf(" %.*s ", e->span.length, e->span.start);

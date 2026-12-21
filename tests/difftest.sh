@@ -31,7 +31,7 @@ for src in "$@"; do
     problem=""
 
     # gcc is the reference; it must accept the program
-    if ! "$GCC" -std=c11 -O0 -w "$src" -o "$ref" 2> "$WORK/$name.gcc.err"; then
+    if ! "$GCC" -std=c11 -O0 -w "$src" -o "$ref" -lm 2> "$WORK/$name.gcc.err"; then
         problem="gcc failed to compile it (the test program is invalid):\n$(cat "$WORK/$name.gcc.err")"
     elif ! "$CC_RUST" "$src" --no-color -o "$ours" 2> "$WORK/$name.cc_rust.err"; then
         problem="cc_rust failed to compile it:\n$(cat "$WORK/$name.cc_rust.err")"
