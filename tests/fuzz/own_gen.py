@@ -19,6 +19,12 @@ class Gen:
             "struct Box { char *p; struct Box *next; char text[8]; };",
             "char *g0, *g1;", "const char *gc;", "struct Box gb;",
             "char *make(void) { char *p = malloc(16); if (!p) exit(1); p[0] = 'a'; p[1] = 0; return p; }",
+            "void box_look(struct Box b) { if (b.p) touch(b.p); }",
+            "void box_keep(struct Box b) { struct Box c = b; gb = c; }",
+            "void box_part(struct Box b) { char *k = b.p; g1 = k; }",
+            "char *box_get(struct Box b) { return b.p; }",
+            "struct Box box_same(struct Box b) { return b; }",
+            "void box_at(struct Box *b) { if (b->p) touch(b->p); }",
         ]
         self.funcs = []  # (name, parameter count, returns a pointer)
 
@@ -84,6 +90,16 @@ class Gen:
                     f"{{ char *k = {e}; char *m = k; g0 = m; }}",
                     f"{{ struct Box b = {{ {e}, 0, \"\" }}; gb = b; }}",
                     f"{{ struct Box *q = &gb; q->p = {e}; }}"]))
+            elif k < 0.765:
+                b = f"b{r.randrange(10000)}"
+                out.append(f"struct Box {b} = {{ {self.ptr(vs)}, 0, \"\" }};")
+                for _ in range(r.randint(1, 3)):
+                    out.append(r.choice([
+                        f"box_look({b});", f"box_keep({b});", f"box_part({b});", f"box_at(&{b});",
+                        f"{{ char *k = box_get({b}); if (k) touch(k); g0 = k; }}", f"{v} = box_get({b});",
+                        f"{{ struct Box c = box_same({b}); if (c.p) touch(c.p); }}", f"gb = box_same({b});",
+                        f"{{ struct Box c = {b}; if (c.p) touch(c.p); }}", f"{{ char *k = {b}.p; if (k) touch(k); }}",
+                        f"{b}.p = {self.ptr(vs)};", f"if ({b}.p) touch({b}.p);", f"g1 = {b}.p;"]))
             elif k < 0.79:
                 w = r.choice(vs)
                 out.append(f"{{ struct Box b = {{ {w}, 0, \"\" }}; if (b.p) touch(b.p); "

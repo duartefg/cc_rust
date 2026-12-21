@@ -1436,10 +1436,18 @@ static void check_operand_read(const CheckCtx *cx, const SlotInfo *slots, MirOpe
     if (op.kind == MIR_OP_COPY) check_place_read(cx, slots, op.place, op.type, span);
 }
 
+static bool is_moved(LocalState state) {
+    return state == STATE_MOVED || state == STATE_MAYBE_MOVED;
+}
+
 // The memory that slot `owner` owned has another owner now, or was freed (`is_freed`)
 static void release_borrows(const CheckCtx *cx, SlotInfo *slots, uint32_t owner, bool is_freed) {
     for (uint32_t s = 0; s < cx->t->n_slots; s++) {
         if (slots[s].prov != PROV_HEAP_BORROW || slots[s].target_local != owner) continue;
+        if (is_freed && is_moved(slots[s].state)) {
+            slots[s].target_local = NO_SLOT;   // See slot_give_to
+            continue;
+        }
         slots[s].prov = PROV_UNKNOWN;
         if (is_freed && slots[s].state == STATE_INIT) slots[s].state = STATE_FREED;
     }
@@ -1460,6 +1468,15 @@ static void slot_move_out(const CheckCtx *cx, SlotInfo *slots, uint32_t s, Span 
         slots[s].prov = PROV_UNKNOWN;
         slots[s].move_span = span;
     }
+}
+
+// Moves the heap pointer in slot `from` to slot `to`. While it has a new owner in this
+// function, or after that one freed it, `from` stays marked as PROV_HEAP_BORROW.
+static void slot_give_to(const CheckCtx *cx, SlotInfo *slots, uint32_t from, uint32_t to, Span span) {
+    hand_over_borrows(cx, slots, from, to);
+    slot_move_out(cx, slots, from, span);
+    slots[from].prov = PROV_HEAP_BORROW;
+    slots[from].target_local = to;
 }
 
 // Moving a value out of `op`: a heap pointer, or every heap pointer field of a struct
@@ -1741,7 +1758,7 @@ static uint32_t operand_heap_owner(const CheckCtx *cx, const SlotInfo *slots, Mi
     if (op.kind != MIR_OP_COPY || !type_is_pointer(op.type) || op.place.deref) return NO_SLOT;
     uint32_t s = slot_of_place(cx->t, op.place);
     if (s == NO_SLOT) return NO_SLOT;
-    if (slots[s].prov == PROV_HEAP_BORROW) return slots[s].target_local;
+    if (slots[s].prov == PROV_HEAP_BORROW) return is_moved(slots[s].state) ? NO_SLOT : slots[s].target_local;
     return !of_borrow_only && slots[s].prov == PROV_HEAP && slots[s].state == STATE_INIT ? s : NO_SLOT;
 }
 
@@ -1756,8 +1773,14 @@ static uint32_t heap_owner(const CheckCtx *cx, const SlotInfo *slots, const MirR
             return slots[rhs->ref_place.local].target_local;
         case MIR_RV_CALL:
             for (int a = 0; a < rhs->call.arg_count; a++) {
-                uint32_t owner = operand_heap_owner(cx, slots, rhs->call.args[a], false);
-                if (owner != NO_SLOT && arg_use(cx->flows, rhs, a).returned) return owner;
+                if (!arg_use(cx->flows, rhs, a).returned) continue;
+                MirOperand arg = rhs->call.args[a];
+                uint32_t owner = operand_heap_owner(cx, slots, arg, false), lo, hi;
+                if (owner != NO_SLOT) return owner;
+                if (arg.kind != MIR_OP_COPY || !place_field_slots(cx->t, arg.place, arg.type, &lo, &hi)) continue;
+                for (uint32_t f = lo; f < hi; f++) {
+                    if (slots[f].prov == PROV_HEAP_BORROW && !is_moved(slots[f].state)) return slots[f].target_local;
+                }
             }
             return NO_SLOT;
         default: return NO_SLOT;
@@ -1775,7 +1798,9 @@ static void transfer_stmt(const CheckCtx *cx, SlotInfo *slots, const MirStmt *st
             uint32_t owner = i == 0 ? dead : t->first[dead] + i - 1;
             if (slots[owner].prov != PROV_HEAP || slots[owner].state != STATE_INIT) continue;
             for (uint32_t s = 0; s < t->n_slots; s++) {
-                if (slots[s].prov == PROV_HEAP_BORROW && slots[s].target_local == owner) slots[s].state = STATE_DANGLING;
+                if (slots[s].prov != PROV_HEAP_BORROW || slots[s].target_local != owner) continue;
+                if (is_moved(slots[s].state)) slots[s].target_local = NO_SLOT;
+                else if (slots[s].state != STATE_FREED) slots[s].state = STATE_DANGLING;
             }
         }
         // Invalidate any pointer (local or struct field) borrowing this dying stack local!
@@ -1900,8 +1925,15 @@ static void transfer_stmt(const CheckCtx *cx, SlotInfo *slots, const MirStmt *st
     if (rhs.kind == MIR_RV_REF && !rhs.ref_place.deref) {
         // The new owner may have freed what a moved pointer still points to
         uint32_t s = slot_of_place(t, rhs.ref_place);
-        if (s != NO_SLOT && (slots[s].state == STATE_MOVED || slots[s].state == STATE_MAYBE_MOVED)) {
-            check_slot_read(cx, slots, s, READ_VALUE, span);
+        if (s != NO_SLOT && is_moved(slots[s].state)) check_slot_read(cx, slots, s, READ_VALUE, span);
+        // `&box` is fine after `add(box.text);`, but not when a local got it and may free it
+        uint32_t lo, hi;
+        if (place_field_slots(t, rhs.ref_place, mir_place_type(body, rhs.ref_place), &lo, &hi)) {
+            for (uint32_t f = lo; f < hi; f++) {
+                if (is_moved(slots[f].state) && slots[f].prov == PROV_HEAP_BORROW) {
+                    check_slot_read(cx, slots, f, READ_VALUE, span);
+                }
+            }
         }
         check_escape_place(cx, slots, rhs.ref_place);
     }
@@ -1916,9 +1948,8 @@ static void transfer_stmt(const CheckCtx *cx, SlotInfo *slots, const MirStmt *st
             if (slo != dlo) {
                 for (uint32_t i = 0; i < dhi - dlo; i++) {
                     SlotInfo v = slots[slo + i];
-                    if (v.prov == PROV_HEAP) hand_over_borrows(cx, slots, slo + i, dlo + i);
+                    if (v.prov == PROV_HEAP) slot_give_to(cx, slots, slo + i, dlo + i, span);
                     else if (slots[dlo + i].prov == PROV_HEAP) release_borrows(cx, slots, dlo + i, false);
-                    slot_move_out(cx, slots, slo + i, span);
                     slots[dlo + i] = v;
                 }
             }
@@ -1957,8 +1988,7 @@ static void transfer_stmt(const CheckCtx *cx, SlotInfo *slots, const MirStmt *st
                 if (fresh.prov == PROV_HEAP) fresh.prov = PROV_UNKNOWN;
             } else if (src != dst) {
                 has_moved = fresh.prov == PROV_HEAP;
-                if (has_moved) hand_over_borrows(cx, slots, src, dst);
-                slot_move_out(cx, slots, src, span);  // Ownership moved to `dst`!
+                if (has_moved) slot_give_to(cx, slots, src, dst, span);
             }
         }
     } else if (rhs.kind == MIR_RV_CALL &&
@@ -3094,12 +3124,16 @@ static void check_global_store(const CheckCtx *cx, const SlotInfo *slots, MirBlo
 // Which parameters a function's result may point into
 // ----------------------------------------------------------------------------
 
+static bool may_hold_pointer(const HirType *ty) {
+    return ty && (ty->kind == HIR_TY_POINTER || ty->kind == HIR_TY_STRUCT);
+}
+
 // The parameters that pointer value `op` may point into; `into` has them for each local
 static uint64_t operand_flow(const uint64_t *into, MirOperand op) {
     if (op.kind != MIR_OP_COPY || !op.type) return 0;
     if (op.type->kind == HIR_TY_ARRAY) return op.place.deref ? into[op.place.local] : 0;   // `s->text`
-    if (op.type->kind != HIR_TY_POINTER || op.place.deref || op.place.field) return 0;
-    return into[op.place.local];
+    if ((op.type->kind != HIR_TY_POINTER && op.type->kind != HIR_TY_STRUCT) || op.place.deref) return 0;
+    return into[op.place.local];   // A struct counts as a whole: `box`, `box.text`
 }
 
 static uint64_t rvalue_flow(const ResultFlows *flows, const uint64_t *into, const MirRvalue *rhs) {
@@ -3189,7 +3223,7 @@ static PointerUse compute_pointer_use(const ResultFlows *flows, const MirBody *b
     for (uint32_t l = 0, param = 0; !calls && l < n && param < 64; l++) {
         if (!body->locals[l].is_param) continue;
         in[l] = (uint64_t)1 << param++;
-        if (is_exposed[l] && type_is_pointer(body->locals[l].type)) use.kept |= in[l];
+        if (is_exposed[l] && may_hold_pointer(body->locals[l].type)) use.kept |= in[l];
     }
     for (bool changed = true; changed;) {
         changed = false;
@@ -3217,7 +3251,7 @@ static PointerUse compute_pointer_use(const ResultFlows *flows, const MirBody *b
                     value = rvalue_flow(flows, cur, rhs);
                 }
                 bool is_plain = !lhs.deref && !lhs.field;
-                if (!type_is_pointer(mir_place_type(body, lhs))) value = 0;
+                if (!may_hold_pointer(mir_place_type(body, lhs))) value = 0;
                 if (!is_plain || is_exposed[lhs.local]) use.kept |= value;
                 if (is_plain) cur[lhs.local] = value;
             }
@@ -3297,6 +3331,15 @@ typedef struct {
     bool is_derived;   // The value is computed from the pointer in `slot`, not a copy that owns it
 } PointerSource;
 
+// The pointer fields of struct argument `op`
+static int struct_sources(const SlotTable *t, MirOperand op, PointerSource *out) {
+    uint32_t lo, hi;
+    int n = 0;
+    if (op.kind != MIR_OP_COPY || !place_field_slots(t, op.place, op.type, &lo, &hi)) return 0;
+    for (uint32_t f = lo; f < hi; f++) out[n++] = (PointerSource){ f, false };
+    return n;
+}
+
 static int operand_source(const SlotTable *t, MirOperand op, bool is_derived, PointerSource *out) {
     if (op.kind != MIR_OP_COPY || !op.type) return 0;
     if (op.type->kind == HIR_TY_ARRAY && op.place.deref) {   // `p->text`
@@ -3329,7 +3372,9 @@ static int pointer_sources(const ResultFlows *flows, const MirBody *body, const 
             return 1;
         case MIR_RV_CALL:
             for (int a = 0; a < rhs->call.arg_count; a++) {
-                if (arg_use(flows, rhs, a).returned) n += operand_source(t, rhs->call.args[a], true, out + n);
+                if (!arg_use(flows, rhs, a).returned) continue;
+                n += operand_source(t, rhs->call.args[a], true, out + n);
+                n += struct_sources(t, rhs->call.args[a], out + n);
             }
             return n;
         default: return 0;
@@ -3337,11 +3382,18 @@ static int pointer_sources(const ResultFlows *flows, const MirBody *body, const 
 }
 
 // The arguments that a function defined in this file may store. Others are trusted.
-static int stored_args(const ResultFlows *flows, const SlotTable *t, const MirRvalue *call, PointerSource *out) {
+// A struct result is not followed, so what may be in it counts as stored.
+static int stored_args(const ResultFlows *flows, const MirBody *body, const SlotTable *t, const MirStmt *st,
+                       PointerSource *out) {
+    const MirRvalue *call = &st->assign.rhs;
+    const HirType *result = mir_place_type(body, st->assign.lhs);
     int n = 0;
     if (call->kind != MIR_RV_CALL || !find_flow(flows, call)) return 0;
     for (int a = 0; a < call->call.arg_count; a++) {
-        if (arg_use(flows, call, a).kept) n += operand_source(t, call->call.args[a], false, out + n);
+        ArgUse use = arg_use(flows, call, a);
+        if (!use.kept && !(use.returned && result && result->kind == HIR_TY_STRUCT)) continue;
+        n += operand_source(t, call->call.args[a], false, out + n);
+        n += struct_sources(t, call->call.args[a], out + n);
     }
     return n;
 }
@@ -3392,7 +3444,7 @@ static void copy_derived(const StoreCtx *sc, uint64_t *of, uint32_t to, uint32_t
 static uint64_t derived_transfer(const StoreCtx *sc, uint64_t *of, const MirStmt *st, int first) {
     if (st->kind != MIR_STMT_ASSIGN) return 0;
     uint64_t taken = 0, value = 0;
-    int n = stored_args(sc->flows, sc->t, &st->assign.rhs, sc->sources);
+    int n = stored_args(sc->flows, sc->body, sc->t, st, sc->sources);
     for (int i = 0; i < n; i++) taken |= of[sc->sources[i].slot];
 
     uint32_t from, to;
@@ -3444,7 +3496,7 @@ static void find_store_owners(StoreCtx *sc) {
                         }
                     }
                     if (pass == 0) {
-                        int n = stored_args(sc->flows, sc->t, &st->assign.rhs, sc->sources);
+                        int n = stored_args(sc->flows, sc->body, sc->t, st, sc->sources);
                         for (int a = 0; a < n; a++) changed |= mark_slot(sc->is_stored, sc->sources[a].slot);
                     }
                     int n = pointer_sources(sc->flows, body, sc->t, st, sc->sources);
@@ -3494,10 +3546,13 @@ static void find_given_up(const ResultFlows *flows, MirBody *body, Arena *arena)
     if (!allocates) return;   // It owns nothing
 
     SlotTable table = slot_table_build(body);
-    uint32_t n = table.n_slots;
+    uint32_t n = table.n_slots, max_fields = 0;
+    for (uint32_t l = 0; l < table.n_locals; l++) {
+        if (table.count[l] > max_fields) max_fields = table.count[l];
+    }
     StoreCtx sc = {
         .flows = flows, .body = body, .t = &table,
-        .sources = malloc((size_t)max_args * sizeof(PointerSource)),
+        .sources = malloc((size_t)max_args * (1 + max_fields) * sizeof(PointerSource)),
         .is_stored = calloc(n, sizeof(bool)),
         .owner_index = malloc(n * sizeof(int32_t)),
     };
