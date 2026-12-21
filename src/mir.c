@@ -2753,11 +2753,69 @@ static bool may_be_inside(const HirType *inner, const HirType *outer, int depth)
         }
     }
     if (inner->kind == HIR_TY_STRUCT) {
-        const HirStructDef *def = inner->struct_def;
+        // A struct with the same start, as `struct sockaddr` is to `struct sockaddr_in`: its first
+        // member may be where a member at offset 0 is
+        const HirStructDef *def = inner->struct_def, *odef = outer->struct_def;
         if (!def || def->field_count == 0) return outer->kind == HIR_TY_STRUCT;
-        return outer->kind == HIR_TY_STRUCT && may_be_inside(def->fields[0].type, outer, depth + 1);
+        if (outer->kind != HIR_TY_STRUCT || !odef) return false;
+        for (int i = 0; i < odef->field_count && odef->fields[i].offset == 0; i++) {
+            if (may_be_inside(def->fields[0].type, odef->fields[i].type, depth + 1)) return true;
+        }
+        return false;
     }
     return inner->kind == outer->kind;
+}
+
+static bool is_byte_type(const HirType *ty) {
+    return ty && (ty->kind == HIR_TY_CHAR || ty->kind == HIR_TY_VOID);
+}
+
+// Whether memory of type `holder`, or memory it leads to, may keep the address of a value of
+// type `target`, going by types: what an unknown function may have stored where its result
+// points. A `void *` or `char *` member holds anything only for a `void *` or `char *`
+// argument: `list = list_prepend(list, data)` may keep `data`, but
+// `v = get_value(doc, path, &err)` does not keep the address of `err`, a `struct err`. A
+// `void` result and a struct without a body may hold anything. `seen` has the structs that
+// pointers have led to, `depth` of them.
+#define MAX_STORE_DEPTH 8
+
+static bool may_store_address_in(const HirType *holder, const HirType *target, const HirStructDef **seen, int depth) {
+    if (!holder || !target) return depth == 0;
+    switch (holder->kind) {
+        case HIR_TY_VOID:
+            return depth == 0;
+        case HIR_TY_ARRAY:
+            return may_store_address_in(holder->array.elem, target, seen, depth);
+        case HIR_TY_STRUCT: {
+            const HirStructDef *def = holder->struct_def;
+            if (!def || def->field_count == 0) return true;
+            for (int i = 0; i < def->field_count; i++) {
+                if (may_store_address_in(def->fields[i].type, target, seen, depth)) return true;
+            }
+            return false;
+        }
+        case HIR_TY_POINTER: {
+            const HirType *to = holder->pointee;
+            if (!to || to->kind == HIR_TY_FUNC) return false;
+            if (is_byte_type(to)) return is_byte_type(target);
+            if (may_be_inside(to, target, 0)) return true;
+            if (to->kind != HIR_TY_STRUCT) return may_store_address_in(to, target, seen, depth);
+            // `doc->root->next`: a struct already looked at adds nothing
+            for (int k = 0; k < depth; k++) {
+                if (seen[k] == to->struct_def) return false;
+            }
+            if (depth == MAX_STORE_DEPTH) return true;
+            seen[depth] = to->struct_def;
+            return may_store_address_in(to, target, seen, depth + 1);
+        }
+        default:
+            return false;
+    }
+}
+
+static bool may_store_address(const HirType *holder, const HirType *target) {
+    const HirStructDef *seen[MAX_STORE_DEPTH];
+    return may_store_address_in(holder, target, seen, 0);
 }
 
 static void holds_transfer(const BorrowCk *bc, uint64_t *H, const MirStmt *st, int32_t loan) {
@@ -2825,10 +2883,13 @@ static void holds_transfer(const BorrowCk *bc, uint64_t *H, const MirStmt *st, i
                 const ResultFlow *flow = find_flow(bc->flows, &rhs);
                 bool returned = arg_use(bc->flows, &rhs, a).returned;
                 bool is_held = flow && a < 64 ? (flow->reached | flow->params) >> a & 1 : returned;
-                if (!is_held || cannot_point_into(dst_ty, rhs.call.args[a].type)) continue;
-                // It may also be in memory that the result points to: `parser = new_parser(&config)`
+                is_held = is_held && !cannot_point_into(dst_ty, rhs.call.args[a].type);
+                // It may also be in memory that the result points to: `parser = new_parser(&config)`,
+                // also where the result cannot point into it: `opts = add_flag(opts, &flag)`
                 bool is_kept = arg_use(bc->flows, &rhs, a).kept || (!flow && find_borrowing_libc(&rhs) < 0);
-                bool is_captured = is_kept && (may_hold_pointer(dst_ty->pointee) || (flow && flow->is_loaded));
+                bool is_captured = is_kept && (flow ? may_hold_pointer(dst_ty->pointee) || flow->is_loaded
+                                                    : may_store_address(dst_ty->pointee, pointed_to(rhs.call.args[a].type)));
+                if (!is_held && !(is_captured && !flow)) continue;
                 bool gives[HOLD_CLASSES] = {
                     [HOLD_ANY] = true,
                     [HOLD_CERTAIN] = !is_unknown_call(bc->flows, &rhs),
@@ -5050,7 +5111,8 @@ __attribute__((noinline)) static LinkedSlots find_linked_slots(const CheckCtx *c
             }
         }
     }
-    if (out.ints == ((uint32_t)1 << out.count) - 1 || out.count < 2) out.count = 0;   // No pointer to tell about
+    uint32_t all = out.count == 32 ? UINT32_MAX : ((uint32_t)1 << out.count) - 1;
+    if (out.ints == all || out.count < 2) out.count = 0;   // No pointer to tell about
     if (out.count == 0) out.ints = 0;
     return out;
 }
