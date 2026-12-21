@@ -228,7 +228,18 @@ class Gen:
             v = r.choice(dbls)
             self.emit(f"{v} {r.choice(['+=', '-=', '*=', '/='])} {self.dbl_leaf(dbls)};")
         elif k < 0.67:
-            self.emit(f"{r.choice(ints)}{r.choice(['++', '--'])};")
+            v = r.choice(ints)
+            step = v + r.choice(["++", "--"])
+            others = [n for n in ints if n != v]
+            how = r.randint(0, 3) if others else 0
+            if how == 0:
+                self.emit(f"{step};")
+            elif how == 1:   # The value is the one before the step
+                self.emit(f"{r.choice(others)} = ({step} + {self.int_leaf(others)}) % 30011;")
+            elif how == 2:
+                self.emit(f"arr[{step} & 7] = {self.int_leaf(others)} % 30011;")
+            else:
+                self.emit(f"if ({step} {r.choice(CMP_OPS)} {self.int_leaf(others)}) {{ {r.choice(others)} = {step} % 30011; }}")
         elif k < 0.72:
             self.emit(f"arr[{r.choice(ints)} & 7] = {self.int_expr(ints, dbls, 2)} % 30011;")
             self.emit(f"{r.choice(ints)} = arr[{self.int_expr(ints, dbls, 1)} & 7];")

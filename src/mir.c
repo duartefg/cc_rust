@@ -463,6 +463,18 @@ static MirOperand lower_expr_to_operand(MirBuilder *b, const HirExpr *expr) {
                 }
 
                 MirOperand cur_val = { .kind = MIR_OP_COPY, .type = expr->type, .place = target };
+                MirOperand result = cur_val;
+                if (expr->assign.yields_old) {
+                    // `x++`: keep the old value. A pointer is only borrowed: `x` stays in charge.
+                    MirLocalId old = mir_new_temp(b, expr->type, expr->span);
+                    b->body->locals[old].is_borrow = expr->type->kind == HIR_TY_POINTER;
+                    result.place = (MirPlace){ .local = old };
+                    mir_push_stmt(b, (MirStmt){
+                        .kind = MIR_STMT_ASSIGN,
+                        .span = expr->span,
+                        .assign = { .lhs = result.place, .rhs = { .kind = MIR_RV_USE, .use = cur_val } }
+                    });
+                }
                 HirType *op_ty = rhs_op.type;
                 // The type checker gave the value the type to compute in; when the target's
                 // type differs (in kind or signedness), convert there and back
@@ -507,7 +519,7 @@ static MirOperand lower_expr_to_operand(MirBuilder *b, const HirExpr *expr) {
                             }
                         }
                     });
-                    return (MirOperand){ .kind = MIR_OP_COPY, .type = expr->type, .place = target };
+                    return result;
                 }
                 mir_push_stmt(b, (MirStmt){
                     .kind = MIR_STMT_ASSIGN,
@@ -520,6 +532,7 @@ static MirOperand lower_expr_to_operand(MirBuilder *b, const HirExpr *expr) {
                         }
                     }
                 });
+                return result;
             } else {
                 mir_push_stmt(b, (MirStmt){
                     .kind = MIR_STMT_ASSIGN,

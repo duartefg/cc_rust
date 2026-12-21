@@ -150,6 +150,7 @@ typedef struct HirExpr {
             TokenType op;
             struct HirExpr *target;
             struct HirExpr *value;
+            bool yields_old;   // `x++`: the value is the one before; else the one stored
         } assign;
 
         struct {

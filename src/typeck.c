@@ -1025,6 +1025,7 @@ static HirExpr *check_expr_kind(TypeChecker *tc, const AstExpr *expr) {
             out->assign.op = (expr->post_inc.op == TOKEN_PLUS_PLUS) ? TOKEN_PLUS_EQUAL : TOKEN_MINUS_EQUAL;
             out->assign.target = target;
             out->assign.value = one;
+            out->assign.yields_old = true;
             return out;
         }
 
@@ -1659,6 +1660,13 @@ static HirExpr *check_expr_kind(TypeChecker *tc, const AstExpr *expr) {
 // 5. STATEMENT TYPE CHECKING & LOWERING
 // ============================================================================
 
+// Checks an expression whose value is not used
+static HirExpr *check_discarded_expr(TypeChecker *tc, const AstExpr *expr) {
+    HirExpr *e = check_expr(tc, expr);
+    if (e->kind == HIR_EXPR_ASSIGN) e->assign.yields_old = false;   // `i++;` needs no copy of `i`
+    return e;
+}
+
 static HirStmt *check_stmt(TypeChecker *tc, const AstStmt *stmt) {
     HirStmt *out = ARENA_NEW(tc->arena, HirStmt);
     out->span = stmt->span;
@@ -1802,7 +1810,7 @@ static HirStmt *check_stmt(TypeChecker *tc, const AstStmt *stmt) {
                 step_hir = ARENA_NEW(tc->arena, HirStmt);
                 step_hir->kind = HIR_STMT_EXPR;
                 step_hir->span = stmt->for_stmt.step->span;
-                step_hir->expr_stmt.expr = check_expr(tc, stmt->for_stmt.step);
+                step_hir->expr_stmt.expr = check_discarded_expr(tc, stmt->for_stmt.step);
             }
 
             pop_scope(tc);
@@ -1947,7 +1955,7 @@ static HirStmt *check_stmt(TypeChecker *tc, const AstStmt *stmt) {
 
         case STMT_EXPR:
             out->kind = HIR_STMT_EXPR;
-            out->expr_stmt.expr = check_expr(tc, stmt->expr_stmt.expr);
+            out->expr_stmt.expr = check_discarded_expr(tc, stmt->expr_stmt.expr);
             return out;
 
         case STMT_TAGS:
