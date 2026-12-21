@@ -224,6 +224,28 @@ static HirType *promote(TypeChecker *tc, const HirType *t) {
     return int_type_of(tc, t->kind, t->is_unsigned);
 }
 
+static HirExpr *coerce_numeric(TypeChecker *tc, HirExpr *e, HirType *target);
+
+// The bit-field that `e` is, or whose value it has as an assignment, else NULL
+static const HirField *bit_field_of(const HirExpr *e) {
+    while (e->kind == HIR_EXPR_ASSIGN || e->kind == HIR_EXPR_COMMA) {
+        e = e->kind == HIR_EXPR_ASSIGN ? e->assign.target : e->binary.rhs;
+    }
+    return e->kind == HIR_EXPR_FIELD && e->field.field->bit_width ? e->field.field : NULL;
+}
+
+// The type that arithmetic uses for the value of `e`. A bit-field narrower than `int`
+// becomes an `int`, whatever its type, as in gcc.
+static HirType *value_type(TypeChecker *tc, const HirExpr *e) {
+    const HirField *f = bit_field_of(e);
+    if (!f || f->bit_width > 32) return e->type;
+    return f->bit_width == 32 && f->type->is_unsigned ? tc->ty_uint : tc->ty_int;
+}
+
+static HirExpr *promote_bits(TypeChecker *tc, HirExpr *e) {
+    return bit_field_of(e) ? coerce_numeric(tc, e, value_type(tc, e)) : e;
+}
+
 // C's usual arithmetic conversions (C11 6.3.1.8): double > float, then the promoted
 // integer types. Of two integers, the higher rank wins; on equal rank, unsigned wins.
 // Every `unsigned int` fits in `long`, so `long` with `unsigned int` is `long`.
@@ -1000,6 +1022,13 @@ static HirExpr *check_comma(TypeChecker *tc, const AstExpr *expr, HirExpr *out) 
     return out;
 }
 
+// `__func__`, the name of the function it is in, or one of gcc's other names for it
+static bool is_func_name(TypeChecker *tc, const AstExpr *expr) {
+    if (expr->kind != EXPR_IDENT || !tc->current_func || lookup_symbol(tc, expr->ident)) return false;
+    return strcmp(expr->ident, "__func__") == 0 || strcmp(expr->ident, "__FUNCTION__") == 0 ||
+           strcmp(expr->ident, "__PRETTY_FUNCTION__") == 0;
+}
+
 static HirExpr *check_expr_kind(TypeChecker *tc, const AstExpr *expr) {
     HirExpr *out = ARENA_NEW(tc->arena, HirExpr);
     out->span = expr->span;
@@ -1038,6 +1067,13 @@ static HirExpr *check_expr_kind(TypeChecker *tc, const AstExpr *expr) {
 
         case EXPR_IDENT: {
             Symbol *sym = lookup_symbol(tc, expr->ident);
+            if (!sym && is_func_name(tc, expr)) {
+                out->kind = HIR_EXPR_STRING_LIT;
+                out->type = make_pointer_type(tc->arena, tc->ty_char, true);
+                out->str_val = tc->current_func->name;
+                out->str_len = strlen(out->str_val);
+                return out;
+            }
             if (!sym) {
                 char msg[128];
                 snprintf(msg, sizeof(msg), "cannot find value `%s` in this scope", expr->ident);
@@ -1075,6 +1111,12 @@ static HirExpr *check_expr_kind(TypeChecker *tc, const AstExpr *expr) {
             if (is_addr) {
                 if (operand->type->kind == HIR_TY_FUNC) return decay_function(tc, operand);
                 if (!reject_long_double(tc, operand->type, expr->span, "this has type `long double`")) return out;
+                if (operand->kind == HIR_EXPR_FIELD && operand->field.field->bit_width) {
+                    char msg[160];
+                    snprintf(msg, sizeof(msg), "cannot take the address of bit-field `%s`", operand->field.field->name);
+                    diag_emit(tc->diag, DIAG_ERROR, expr->span, msg, "it may not start at a byte");
+                    return out;
+                }
                 if (!operand->is_lvalue && operand->type->kind != HIR_TY_ARRAY) {
                     diag_emit(tc->diag, DIAG_ERROR, expr->span,
                               "cannot take address of temporary rvalue expression",
@@ -1120,6 +1162,7 @@ static HirExpr *check_expr_kind(TypeChecker *tc, const AstExpr *expr) {
                     diag_emit(tc->diag, DIAG_ERROR, expr->span, msg, "operand must be an integer");
                     return out;
                 }
+                operand = promote_bits(tc, operand);
                 out->kind = HIR_EXPR_UNARY;
                 out->type = promote(tc, operand->type);
                 out->unary.op = TOKEN_TILDE;
@@ -1144,6 +1187,7 @@ static HirExpr *check_expr_kind(TypeChecker *tc, const AstExpr *expr) {
                 out->unary.operand = operand;
             } else {
                 // `-c` on a `char` is an `int`, as is `-us` on an `unsigned short`
+                operand = promote_bits(tc, operand);
                 out->type = promote(tc, operand->type);
                 out->unary.operand = coerce_numeric(tc, operand, out->type);
             }
@@ -1305,6 +1349,8 @@ static HirExpr *check_expr_kind(TypeChecker *tc, const AstExpr *expr) {
                 return out;
             }
 
+            lhs = promote_bits(tc, lhs);
+            rhs = promote_bits(tc, rhs);
             out->kind = HIR_EXPR_BINARY;
             if (op == TOKEN_AMP_AMP || op == TOKEN_PIPE_PIPE) {
                 // Each side is tested against zero in its own type
@@ -1342,6 +1388,8 @@ static HirExpr *check_expr_kind(TypeChecker *tc, const AstExpr *expr) {
             if (cond->type->kind == HIR_TY_ERROR || a->type->kind == HIR_TY_ERROR ||
                 b->type->kind == HIR_TY_ERROR) return out;
 
+            a = promote_bits(tc, a);
+            b = promote_bits(tc, b);
             HirType *aty = a->type, *bty = b->type, *common = NULL;
             if (aty->kind == HIR_TY_ARRAY) aty = make_pointer_type(tc->arena, aty->array.elem, false);
             if (bty->kind == HIR_TY_ARRAY) bty = make_pointer_type(tc->arena, bty->array.elem, false);
@@ -1439,10 +1487,12 @@ static HirExpr *check_expr_kind(TypeChecker *tc, const AstExpr *expr) {
                 // `t op= v` computes `t op v` in the common type; MIR converts back to `t`'s type.
                 // A shift is computed in `t`'s promoted type, and only the count's value
                 // matters, so the count is converted to that type.
+                val = promote_bits(tc, val);
+                HirType *target_ty = value_type(tc, target);
                 if (bin == TOKEN_LSHIFT || bin == TOKEN_RSHIFT) {
-                    val = coerce_numeric(tc, val, promote(tc, target->type));
+                    val = coerce_numeric(tc, val, promote(tc, target_ty));
                 } else if (is_numeric_type(target->type) && is_numeric_type(val->type)) {
-                    val = coerce_numeric(tc, val, arith_common_type(tc, target->type, val->type));
+                    val = coerce_numeric(tc, val, arith_common_type(tc, target_ty, val->type));
                 }
             } else if (!is_assignable(target->type, expr->assign.value, val->type)) {
                 char tbuf[128], vbuf[128], msg[320];
@@ -1525,13 +1575,6 @@ static HirExpr *check_expr_kind(TypeChecker *tc, const AstExpr *expr) {
                 matched_field = find_member(matched_field->type->struct_def, expr->member.field);
             }
 
-            if (matched_field->bit_width) {
-                char msg[160];
-                snprintf(msg, sizeof(msg), "bit-field `%s` cannot be read or written yet", matched_field->name);
-                diag_emit(tc->diag, DIAG_ERROR, expr->span, msg, "bit-field access is not supported");
-                return out;
-            }
-
             out->kind = HIR_EXPR_FIELD;
             out->type = member_type(tc, obj->type, matched_field);
             out->is_lvalue = obj->is_lvalue;
@@ -1589,6 +1632,7 @@ static HirExpr *check_expr_kind(TypeChecker *tc, const AstExpr *expr) {
                 for (int i = 0; i < expr->call.arg_count; i++) {
                     args[i] = check_expr(tc, expr->call.args[i]);
                     if (i >= param_count) {
+                        args[i] = promote_bits(tc, args[i]);
                         // Default argument promotions for `...`: float -> double, and the
                         // integer promotions (`char`, `short` -> `int`)
                         HirType *aty = args[i]->type;
@@ -1751,9 +1795,24 @@ static HirExpr *check_expr_kind(TypeChecker *tc, const AstExpr *expr) {
             }
 
             if (is_integer_type(target) && (from->kind == HIR_TY_POINTER || from->kind == HIR_TY_ARRAY)) {
-                snprintf(msg, sizeof(msg), "cannot cast `%s` to `%s`", fbuf, tbuf);
-                diag_emit(tc->diag, DIAG_ERROR, expr->span, msg,
-                          "pointers cannot be converted to integers");
+                if (target->size < 8) {
+                    snprintf(msg, sizeof(msg), "cannot cast `%s` to `%s`", fbuf, tbuf);
+                    diag_emit(tc->diag, DIAG_ERROR, expr->span, msg,
+                              "this loses half of the address: use `uintptr_t` or `long`");
+                    return out;
+                }
+                InternedStr symbol;
+                long long address;
+                if (eval_address(operand, &symbol, &address) && !symbol) {
+                    // The classic `(size_t)&((struct S *)0)->member`
+                    out->kind = HIR_EXPR_INT_LIT;
+                    out->type = target;
+                    out->int_val = address;
+                    return out;
+                }
+                out->kind = HIR_EXPR_CAST;   // The address: the pointer is only read
+                out->type = target;
+                out->unary.operand = operand;
                 return out;
             }
 
@@ -1775,8 +1834,20 @@ static HirExpr *check_expr_kind(TypeChecker *tc, const AstExpr *expr) {
                 out->type = tc->ty_ulong;   // `size_t`
                 out->int_val = (long long)operand->str_len + 1;
                 return out;
+            } else if (is_func_name(tc, operand)) {
+                out->kind = HIR_EXPR_INT_LIT;
+                out->type = tc->ty_ulong;
+                out->int_val = (long long)strlen(tc->current_func->name) + 1;
+                return out;
             } else {
-                ty = check_expr_kind(tc, operand)->type;   // A function does not decay here
+                const HirExpr *sized = check_expr_kind(tc, operand);   // A function does not decay here
+                ty = sized->type;
+                if (sized->kind == HIR_EXPR_FIELD && sized->field.field->bit_width) {
+                    char msg[160];
+                    snprintf(msg, sizeof(msg), "cannot take the size of bit-field `%s`", sized->field.field->name);
+                    diag_emit(tc->diag, DIAG_ERROR, expr->span, msg, "its size is not a number of bytes");
+                    return out;
+                }
                 if (!reject_long_double(tc, ty, operand->span, "this has type `long double`")) return out;
             }
             if (ty->kind == HIR_TY_ERROR) return out;
@@ -1963,6 +2034,14 @@ static void init_error(InitCtx *ic, Span span, const char *msg, const char *labe
     ic->ok = false;
 }
 
+static void add_init_bits(InitCtx *ic, size_t offset, const HirField *f, HirExpr *value) {
+    ARENA_VEC_PUSH(ic->tc->arena, *ic->items, HirInitItem) = (HirInitItem){
+        .offset = offset, .type = f->type, .value = value, .bit_width = f->bit_width, .bit_offset = f->bit_offset
+    };
+    size_t end = offset + (size_t)(f->bit_offset + f->bit_width + 7) / 8;
+    if (end > ic->end) ic->end = end;
+}
+
 static void add_init_item(InitCtx *ic, size_t offset, HirType *ty, HirExpr *value) {
     ARENA_VEC_PUSH(ic->tc->arena, *ic->items, HirInitItem) = (HirInitItem){
         .offset = offset, .type = ty, .value = value
@@ -1973,14 +2052,17 @@ static void add_init_item(InitCtx *ic, size_t offset, HirType *ty, HirExpr *valu
 // Drops what earlier initializers put in [lo, hi), which a later one replaces. As in gcc, a
 // string keeps its other characters (`{ .s = "abc", .s[1] = 'x' }`), but a struct value of
 // which any part is replaced is dropped altogether.
-static void clear_init_range(InitCtx *ic, size_t lo, size_t hi) {
+static void clear_init_bits(InitCtx *ic, size_t lo_bit, size_t hi_bit) {
+    size_t lo = lo_bit / 8, hi = (hi_bit + 7) / 8;
     if (lo >= ic->end) return;   // The usual case: initializers come in order
     HirInitItem *items = ic->items->data;
     size_t n = ic->items->len, kept = 0;
     HirInitItem split = {0};
     for (size_t i = 0; i < n; i++) {
         size_t a = items[i].offset, b = a + items[i].type->size;
-        if (a >= hi || b <= lo) items[kept++] = items[i];
+        size_t a_bit = a * 8 + (size_t)items[i].bit_offset;
+        size_t b_bit = items[i].bit_width ? a_bit + (size_t)items[i].bit_width : b * 8;
+        if (a_bit >= hi_bit || b_bit <= lo_bit) items[kept++] = items[i];
         else if (is_char_array(items[i].type) && (a < lo || b > hi)) split = items[i];
     }
     ic->items->len = kept;
@@ -1994,6 +2076,10 @@ static void clear_init_range(InitCtx *ic, size_t lo, size_t hi) {
         c->int_val = hir_int_normalize(c->type, (unsigned char)split.value->str_val[i]);
         add_init_item(ic, at, c->type, c);
     }
+}
+
+static void clear_init_range(InitCtx *ic, size_t lo, size_t hi) {
+    clear_init_bits(ic, lo * 8, hi * 8);
 }
 
 static HirExpr *peek_init_value(InitCtx *ic, const AstExpr *ast) {
@@ -2171,7 +2257,12 @@ static void init_list_items(InitCtx *ic, HirType *ty, size_t off, const AstExpr 
         }
         whole = whole && !deeper;
         if (is_union) set_active_member(ic, ty, off, (int)next, !whole);
-        if (whole) clear_init_range(ic, moff, moff + mty->size);
+        if (field && field->bit_width) {
+            size_t bit = moff * 8 + (size_t)field->bit_offset;
+            clear_init_bits(ic, bit, bit + (size_t)field->bit_width);
+        } else if (whole) {
+            clear_init_range(ic, moff, moff + mty->size);
+        }
 
         if (deeper && !is_aggregate(mty)) {
             format_type_name(mty, tbuf, sizeof(tbuf));
@@ -2183,12 +2274,14 @@ static void init_list_items(InitCtx *ic, HirType *ty, size_t off, const AstExpr 
                        "set its elements in memory allocated for the struct");
             (*pos)++;
         } else if (field && field->bit_width) {
-            ConstVal v;
-            const char *why = NULL;
-            const HirExpr *zero = peek_init_value(ic, value);   // What it already is
-            if (!is_integer_type(zero->type) || !eval_const(zero, &v, &why) || v.i != 0) {
-                init_error(ic, value->span, "a bit-field can only be initialized to `0` for now",
-                           "bit-fields are not supported yet");
+            value = unwrap_scalar_init(mty, value);
+            if (value->kind == EXPR_INIT_LIST) {
+                format_type_name(mty, tbuf, sizeof(tbuf));
+                snprintf(msg, sizeof(msg), "`%s` takes a single value", tbuf);
+                init_error(ic, value->span, msg, "too many initializers");
+            } else {
+                HirExpr *v = check_init_value(ic->tc, mty, value, peek_init_value(ic, value), ic->what);
+                add_init_bits(ic, moff, field, v);
             }
             (*pos)++;
         } else if (!whole) {
@@ -2439,6 +2532,7 @@ static HirStmt *check_stmt(TypeChecker *tc, const AstStmt *stmt) {
                           "expected integer expression");
             }
             // The condition is promoted, and each `case` value converted to its type
+            if (int_cond) cond = promote_bits(tc, cond);
             if (int_cond) cond = coerce_numeric(tc, cond, promote(tc, cond->type));
 
             push_scope(tc);
@@ -2974,6 +3068,10 @@ static bool eval_address(const HirExpr *e, InternedStr *symbol, long long *adden
     if (e->type->kind == HIR_TY_ARRAY) return eval_place(e, symbol, addend);
     if (e->type->kind != HIR_TY_POINTER) return false;
     switch (e->kind) {
+        case HIR_EXPR_INT_LIT:   // The null pointer: no symbol
+            *symbol = NULL;
+            *addend = e->int_val;
+            return true;
         case HIR_EXPR_FUNC:
             *symbol = e->var.link_name;
             *addend = 0;
@@ -3020,7 +3118,12 @@ static bool fold_constant(TypeChecker *tc, const HirGlobal *g, HirType *ty, size
         out->str_len = lit->str_len;
         return true;
     }
-    if (ty->kind == HIR_TY_POINTER && eval_address(value, &out->str_val, &out->int_val)) {
+    // An address, also as an integer: `uintptr_t at = (uintptr_t)&x;`
+    const HirExpr *address = value;
+    while (is_integer_type(ty) && ty->size == 8 && address->kind == HIR_EXPR_CAST &&
+           is_integer_type(address->type) && address->type->size == 8) address = address->unary.operand;
+    if ((ty->kind == HIR_TY_POINTER || is_address_type(address->type)) &&
+        eval_address(address, &out->str_val, &out->int_val) && out->str_val) {
         out->kind = HIR_INIT_ADDR;
         return true;
     }
@@ -3054,6 +3157,19 @@ static int compare_init_offsets(const void *a, const void *b) {
     return x < y ? -1 : x > y;
 }
 
+// Adds the bytes that bit-field `item` with value `v` sets
+static void fold_bits(TypeChecker *tc, const HirInitItem *item, long long v, ArenaVec *folded) {
+    unsigned long long left = (unsigned long long)v;
+    if (item->bit_width < 64) left &= (1ULL << item->bit_width) - 1;
+    size_t byte = item->offset + (size_t)item->bit_offset / 8;
+    for (int shift = item->bit_offset % 8; left; shift = 0, byte++) {
+        ARENA_VEC_PUSH(tc->arena, *folded, HirConstInit) = (HirConstInit){
+            .kind = HIR_INIT_INT, .offset = byte, .type = tc->ty_uchar, .int_val = (long long)((left << shift) & 0xff)
+        };
+        left >>= 8 - shift;
+    }
+}
+
 // Checks the initializer of `g` against its type and folds it into `g`
 static void fold_global_init(TypeChecker *tc, const AstExpr *init, bool is_unsized, HirGlobal *g) {
     HirType *ty = g->type;
@@ -3073,9 +3189,21 @@ static void fold_global_init(TypeChecker *tc, const AstExpr *init, bool is_unsiz
         HirConstInit c;
         if (!fold_constant(tc, g, all[i].type, all[i].offset, all[i].value, &c)) continue;
         if (c.kind == HIR_INIT_INT && c.int_val == 0) continue;   // Zero already
+        if (all[i].bit_width) {
+            fold_bits(tc, &all[i], c.int_val, &folded);
+            continue;
+        }
         ARENA_VEC_PUSH(tc->arena, folded, HirConstInit) = c;
     }
     if (folded.len > 1) qsort(folded.data, folded.len, sizeof(HirConstInit), compare_init_offsets);
+    // Only bit-fields can share a byte
+    HirConstInit *inits = folded.data;
+    size_t kept = 0;
+    for (size_t i = 0; i < folded.len; i++) {
+        if (kept > 0 && inits[kept - 1].offset == inits[i].offset) inits[kept - 1].int_val |= inits[i].int_val;
+        else inits[kept++] = inits[i];
+    }
+    folded.len = kept;
     g->inits = folded.data;
     g->init_count = (int)folded.len;
 }
@@ -3204,10 +3332,20 @@ static void define_static_local(TypeChecker *tc, const AstStmt *stmt, HirType *t
     ARENA_VEC_PUSH(tc->arena, tc->globals, HirGlobal) = def;
 }
 
+// Whether `d` declares a function with a typedef of a function type
+static bool declares_function(TypeChecker *tc, const AstDecl *d) {
+    if (d->kind == DECL_FUNCTION) return true;
+    if (d->kind != DECL_VAR || d->var.type->kind != TYPE_TYPEDEF_NAME) return false;
+    const HirType *ty = find_typedef(tc, d->var.type->typedef_name);
+    return ty && ty->kind == HIR_TY_FUNC;
+}
+
 // Registers function declaration `d`. A function may be declared any number of times
 // with the same type, and defined once; calls use the first declaration.
 static HirFunction *declare_function(TypeChecker *tc, const AstDecl *d) {
-    HirType *fty = resolve_ast_type(tc, d->func.type, d->span);
+    bool by_typedef = d->kind == DECL_VAR;   // `handler_fn on_signal;`
+    bool has_body = !by_typedef && d->func.body;
+    HirType *fty = resolve_ast_type(tc, by_typedef ? d->var.type : d->func.type, d->span);
     HirFunction *fn = ARENA_NEW(tc->arena, HirFunction);
     fn->name = d->name;
     fn->link_name = d->asm_name ? d->asm_name : d->name;
@@ -3220,7 +3358,7 @@ static HirFunction *declare_function(TypeChecker *tc, const AstDecl *d) {
         fn->is_variadic = fty->func.is_variadic;
         fn->params = ARENA_ARRAY(tc->arena, HirParam, (size_t)(fn->param_count + 1));
         for (int p = 0; p < fn->param_count; p++) {
-            fn->params[p].name = d->func.type->func.params[p].name;
+            fn->params[p].name = by_typedef ? NULL : d->func.type->func.params[p].name;
             fn->params[p].type = fty->func.params[p];
             fn->params[p].local_id = (uint32_t)p;
         }
@@ -3233,7 +3371,7 @@ static HirFunction *declare_function(TypeChecker *tc, const AstDecl *d) {
             .kind = SYM_FUNC,
             .type = fty,
             .func_def = fn,
-            .is_defined = d->func.body != NULL,
+            .is_defined = has_body,
             .span = fn->span
         });
         return fn;
@@ -3249,7 +3387,7 @@ static HirFunction *declare_function(TypeChecker *tc, const AstDecl *d) {
     HirFunction *first = prev->func_def;
     if (!types_equal(prev->type, fty)) {
         report_conflicting_types(tc, d->name, prev->type, fty, d->span);
-    } else if (prev->is_defined && d->func.body) {
+    } else if (prev->is_defined && has_body) {
         char msg[160];
         snprintf(msg, sizeof(msg), "redefinition of function `%s`", d->name);
         diag_emit(tc->diag, DIAG_ERROR, d->span, msg, "already defined");
@@ -3262,7 +3400,7 @@ static HirFunction *declare_function(TypeChecker *tc, const AstDecl *d) {
     first->is_static = first->is_static || fn->is_static;
     fn->link_name = first->link_name;
     fn->is_static = first->is_static;
-    prev->is_defined = prev->is_defined || d->func.body != NULL;
+    prev->is_defined = prev->is_defined || has_body;
     return fn;
 }
 
@@ -3471,8 +3609,7 @@ HirModule *typeck_lower_ast(const AstTranslationUnit *tu, Arena *hir_arena,
 
     for (int i = 0; i < tu->decl_count; i++) {
         const AstDecl *d = tu->decls[i];
-        if (d->kind != DECL_FUNCTION) continue;
-        funcs[fn_count++] = declare_function(&tc, d);
+        if (declares_function(&tc, d)) funcs[fn_count++] = declare_function(&tc, d);
     }
 
     // Pass 3: In declaration order, define global variables (each visible only to what
@@ -3480,13 +3617,20 @@ HirModule *typeck_lower_ast(const AstTranslationUnit *tu, Arena *hir_arena,
     int fn_idx = 0;
     for (int i = 0; i < tu->decl_count; i++) {
         const AstDecl *d = tu->decls[i];
-        if (d->kind == DECL_VAR) {
+        if (d->kind == DECL_VAR && !declares_function(&tc, d)) {
             check_global(&tc, d);
             continue;
         }
-        if (d->kind != DECL_FUNCTION) continue;
+        if (d->kind != DECL_FUNCTION && d->kind != DECL_VAR) continue;
 
         HirFunction *fn = funcs[fn_idx++];
+        if (d->kind == DECL_VAR) {
+            if (d->var.init) {
+                diag_emit(diag, DIAG_ERROR, d->span, "a function cannot be initialized like a variable",
+                          "declare a pointer to one instead");
+            }
+            continue;
+        }
         if (!d->func.body) continue;
         check_definition_signature(&tc, d, fn);
 
@@ -3507,6 +3651,7 @@ HirModule *typeck_lower_ast(const AstTranslationUnit *tu, Arena *hir_arena,
         fn->body = check_stmt(&tc, d->func.body);
         fn->local_count = tc.next_local_id;
         pop_scope(&tc);
+        tc.current_func = NULL;
     }
 
     pop_scope(&tc);

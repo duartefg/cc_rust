@@ -9,7 +9,7 @@
 // expect-error: cannot index into `struct Point`
 // expect-error: `int` takes a single value
 // expect-error: a flexible array member cannot be initialized
-// expect-error: a bit-field can only be initialized to `0` for now
+// expect-error: `unsigned int` takes a single value
 // expect-error: mismatched types in global initializer: expected `int`, found `struct Point`
 // expect-error: the initializer of global `calls` is not a constant
 // expect-error: conflicting types for `shared`: declared as `int[2]`, now `int[3]`
@@ -30,7 +30,7 @@ struct Point deep = { .x.y = 1 };
 struct Point indexed = { [0] = 1 };
 int twice = { 1, 2 };
 struct Text flexible = { 1, "a" };
-struct Flags bits = { 1 };
+struct Flags bits = { { 1, 2 } };
 struct Point origin;
 struct Point whole = { origin };
 int calls[] = { f() };

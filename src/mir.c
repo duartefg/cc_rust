@@ -643,13 +643,15 @@ static void lower_cond(MirBuilder *b, const HirExpr *cond, MirBlockId then_bb,
     });
 }
 
-static void push_init_store(MirBuilder *b, MirLocalId id, const HirType *whole, size_t offset, HirType *type,
-                            MirOperand value, Span span) {
+static void push_init_store(MirBuilder *b, MirLocalId id, const HirType *whole, HirField part, MirOperand value,
+                            Span span) {
     MirPlace place = { .local = id };
     if (whole->kind == HIR_TY_STRUCT || whole->kind == HIR_TY_ARRAY) {
         // A made-up field: it lets a place reach any part of the variable
         place.field = ARENA_NEW(b->arena, HirField);
-        *place.field = (HirField){ .name = "(initializer)", .type = type, .offset = offset, .span = span };
+        *place.field = part;
+        place.field->name = "(initializer)";
+        place.field->span = span;
     }
     mir_push_stmt(b, (MirStmt){
         .kind = MIR_STMT_ASSIGN,
@@ -671,7 +673,9 @@ static void lower_init_list(MirBuilder *b, const HirStmt *stmt) {
         const HirInitItem *item = &stmt->local_decl.items[i];
         const HirExpr *v = item->value;
         if (item->type->kind != HIR_TY_ARRAY) {
-            push_init_store(b, id, whole, item->offset, item->type, lower_expr_to_operand(b, v), v->span);
+            HirField part = { .type = item->type, .offset = item->offset,
+                              .bit_width = item->bit_width, .bit_offset = item->bit_offset };
+            push_init_store(b, id, whole, part, lower_expr_to_operand(b, v), v->span);
             continue;
         }
         // A string, stored in pieces of up to 8 bytes; pieces of only zeros are in place already
@@ -687,7 +691,7 @@ static void lower_init_list(MirBuilder *b, const HirStmt *stmt) {
             ty->kind = n == 8 ? HIR_TY_LONG : n == 4 ? HIR_TY_INT : n == 2 ? HIR_TY_SHORT : HIR_TY_CHAR;
             ty->size = ty->align = n;
             MirOperand piece = { .kind = MIR_OP_CONST_INT, .type = ty, .int_val = hir_int_normalize(ty, bits) };
-            push_init_store(b, id, whole, item->offset + at, ty, piece, v->span);
+            push_init_store(b, id, whole, (HirField){ .type = ty, .offset = item->offset + at }, piece, v->span);
         }
     }
 }

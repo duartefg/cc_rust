@@ -216,10 +216,74 @@ static void emit_place_addr(CodegenCtx *cg, MirPlace place) {
     }
 }
 
+// One piece of the bytes that hold a bit-field: 1, 2, 4 or 8 of them
+typedef struct {
+    size_t at, size;
+    const char *suffix, *r10, *r11;   // For instructions of this size
+} BitPiece;
+
+// The piece at byte `at` of the `bytes` that hold a bit-field. No other byte is touched, as
+// it may be past the end of the struct, or belong to another thread.
+static BitPiece bit_piece(size_t at, size_t bytes) {
+    size_t left = bytes - at;
+    if (left >= 8) return (BitPiece){ at, 8, "q", "%r10", "%r11" };
+    if (left >= 4) return (BitPiece){ at, 4, "l", "%r10d", "%r11d" };
+    if (left >= 2) return (BitPiece){ at, 2, "w", "%r10w", "%r11w" };
+    return (BitPiece){ at, 1, "b", "%r10b", "%r11b" };
+}
+
+// `by` > 0 shifts left
+static void emit_shift(FILE *out, int by, const char *reg) {
+    if (by) fprintf(out, "    %s $%d, %s\n", by > 0 ? "shlq" : "shrq", by > 0 ? by : -by, reg);
+}
+
+// Loads bit-field `f` of the struct at (%rcx) into %rax. `emit_place_addr` has added the
+// offset of its unit to %rcx already.
+static void emit_load_bits(FILE *out, const HirField *f) {
+    int first = f->bit_offset / 8, shift = f->bit_offset % 8;
+    size_t bytes = (size_t)(shift + f->bit_width + 7) / 8;
+    fprintf(out, "    xorl %%eax, %%eax\n");
+    for (size_t at = 0; at < bytes;) {
+        BitPiece p = bit_piece(at, bytes);
+        const char *load = p.size == 8 ? "movq" : p.size == 4 ? "movl" : p.size == 2 ? "movzwl" : "movzbl";
+        fprintf(out, "    %s %zu(%%rcx), %s\n", load, first + at, p.size == 8 ? "%r10" : "%r10d");
+        emit_shift(out, (int)at * 8 - shift, "%r10");
+        fprintf(out, "    orq %%r10, %%rax\n");
+        at += p.size;
+    }
+    if (f->bit_width < 64) {
+        fprintf(out, "    shlq $%d, %%rax\n", 64 - f->bit_width);
+        fprintf(out, "    %s $%d, %%rax\n", f->type->is_unsigned ? "shrq" : "sarq", 64 - f->bit_width);
+    }
+}
+
+// Stores the low bits of %rax into bit-field `f`, and leaves the bits around it alone
+static void emit_store_bits(FILE *out, const HirField *f) {
+    int first = f->bit_offset / 8, shift = f->bit_offset % 8;
+    size_t bytes = (size_t)(shift + f->bit_width + 7) / 8;
+    for (size_t at = 0; at < bytes;) {
+        BitPiece p = bit_piece(at, bytes);
+        int lo = shift > (int)at * 8 ? shift - (int)at * 8 : 0;       // The field's bits in this piece
+        int hi = shift + f->bit_width - (int)at * 8;
+        if (hi > (int)p.size * 8) hi = (int)p.size * 8;
+        unsigned long long mask = (hi - lo == 64 ? ~0ULL : (1ULL << (hi - lo)) - 1) << lo;
+        fprintf(out, "    movq %%rax, %%r10\n");
+        emit_shift(out, shift - (int)at * 8, "%r10");
+        fprintf(out, "    movabsq $%lld, %%r11\n", (long long)mask);
+        fprintf(out, "    andq %%r11, %%r10\n");
+        fprintf(out, "    notq %%r11\n");
+        fprintf(out, "    and%s %s, %zu(%%rcx)\n", p.suffix, p.r11, first + at);
+        fprintf(out, "    or%s %s, %zu(%%rcx)\n", p.suffix, p.r10, first + at);
+        at += p.size;
+    }
+}
+
 // Loads the value of `place` into %rax, extended to 64 bits by the convention above
 static void emit_load_place(CodegenCtx *cg, MirPlace place, const HirType *ty) {
     emit_place_addr(cg, place);
-    if (ty && ty->kind == HIR_TY_ARRAY) {
+    if (place.field && place.field->bit_width) {
+        emit_load_bits(cg->out, place.field);
+    } else if (ty && ty->kind == HIR_TY_ARRAY) {
         // Array-to-pointer decay: value of an array expression is its base address
         fprintf(cg->out, "    movq %%rcx, %%rax\n");
     } else {
@@ -233,7 +297,8 @@ static void emit_store_place(CodegenCtx *cg, MirPlace place, const HirType *ty) 
     fprintf(cg->out, "    movq %%rax, %%rdx\n");
     emit_place_addr(cg, place);
     fprintf(cg->out, "    movq %%rdx, %%rax\n");
-    emit_store_rax(cg->out, ty, "(%rcx)");
+    if (place.field && place.field->bit_width) emit_store_bits(cg->out, place.field);
+    else emit_store_rax(cg->out, ty, "(%rcx)");
 }
 
 // `len` characters of `str`, then a NUL if `terminate`

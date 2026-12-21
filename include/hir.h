@@ -185,6 +185,8 @@ typedef struct {
     size_t offset;
     HirType *type;        // The type of the member or element
     HirExpr *value;
+    int bit_width;        // Bit-fields: as in HirField, else 0
+    int bit_offset;
 } HirInitItem;
 
 typedef enum {
