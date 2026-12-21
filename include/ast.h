@@ -350,6 +350,7 @@ typedef struct AstDecl {
         struct {
             AstType *type;     // TYPE_FUNCTION
             AstStmt *body;     // NULL for a declaration
+            bool is_noreturn;  // `_Noreturn` or `__attribute__((noreturn))`
         } func;
 
         struct {
@@ -398,6 +399,7 @@ typedef struct {
     Token current;
     Token previous;
     bool had_error;
+    bool is_noreturn;   // The declaration being parsed has said so far that the function never returns
     bool panic_mode;
     unsigned long tokens_consumed;   // Lets error recovery loops check that they made progress
     int nesting;                     // Current recursion depth of the parser

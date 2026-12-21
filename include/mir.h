@@ -79,6 +79,7 @@ typedef struct {
             int arg_count;
             int fixed_arg_count;   // With has_varargs, args from here on went through `...`
             bool has_varargs;
+            bool is_noreturn;      // It never returns: declared so, or worked out from its body
             const HirType *result_type;
             uint64_t borrowed;     // Bit i: argument i is only borrowed, the caller still owns it
         } call;
@@ -161,6 +162,7 @@ typedef struct {
     HirType *return_type;
     int param_count;
     bool is_variadic;
+    bool is_noreturn;     // Declared never to return
 
     MirLocalDecl *locals;
     uint32_t local_count;

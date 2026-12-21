@@ -1694,6 +1694,8 @@ static HirExpr *check_expr_kind(TypeChecker *tc, const AstExpr *expr) {
             if (callee->kind == HIR_EXPR_FUNC) {   // `f(x)`, and `(*f)(x)`
                 out->call.func_name = callee->var.name;
                 out->call.link_name = callee->var.link_name;
+                const Symbol *sym = lookup_symbol(tc, callee->var.name);
+                out->call.is_noreturn = sym && sym->kind == SYM_FUNC && sym->func_def->is_noreturn;
             } else {
                 out->call.callee = callee;
                 out->call.func_name = intern_cstr(tc->interner, "");
@@ -3456,6 +3458,7 @@ static HirFunction *declare_function(TypeChecker *tc, const AstDecl *d) {
     fn->link_name = d->asm_name ? d->asm_name : d->name;
     fn->is_static = d->storage == STORAGE_STATIC;
     fn->span = d->span;
+    fn->is_noreturn = !by_typedef && d->func.is_noreturn;
     fn->return_type = tc->ty_error;
     if (fty->kind == HIR_TY_FUNC) {
         fn->return_type = fty->func.ret;
@@ -3505,6 +3508,8 @@ static HirFunction *declare_function(TypeChecker *tc, const AstDecl *d) {
     first->is_static = first->is_static || fn->is_static;
     fn->link_name = first->link_name;
     fn->is_static = first->is_static;
+    first->is_noreturn = first->is_noreturn || fn->is_noreturn;
+    fn->is_noreturn = first->is_noreturn;
     prev->is_defined = prev->is_defined || has_body;
     return fn;
 }

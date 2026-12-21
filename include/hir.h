@@ -174,6 +174,7 @@ typedef struct HirExpr {
             int arg_count;
             int fixed_arg_count;   // Args past this index were passed through `...`
             bool has_varargs;
+            bool is_noreturn;      // The function is declared never to return
         } call;
 
         struct {
@@ -283,6 +284,7 @@ typedef struct {
     HirParam *params;
     int param_count;
     bool is_variadic;     // Declared with a trailing `...`
+    bool is_noreturn;     // Declared never to return
     uint32_t local_count; // Total locals + params in function (for MIR slots)
     HirStmt *body;
     Span span;

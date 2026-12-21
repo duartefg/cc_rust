@@ -7,6 +7,12 @@
 // 1. CFG BUILDER HELPERS
 // ============================================================================
 
+// For programs that declare these themselves
+static bool is_noreturn_func(const char *name) {
+    return strcmp(name, "exit") == 0 || strcmp(name, "abort") == 0 ||
+           strcmp(name, "_Exit") == 0;
+}
+
 typedef struct {
     MirBlockId break_bb;
     MirBlockId continue_bb;   // UINT32_MAX when inside a `switch` (so `continue` targets enclosing loop!)
@@ -586,6 +592,7 @@ static MirOperand lower_expr_to_operand(MirBuilder *b, const HirExpr *expr) {
                             .arg_count = expr->call.arg_count,
                             .fixed_arg_count = expr->call.fixed_arg_count,
                             .has_varargs = expr->call.has_varargs,
+                            .is_noreturn = expr->call.is_noreturn || is_noreturn_func(expr->call.func_name),
                             .result_type = expr->type
                         }
                     }
@@ -1133,6 +1140,7 @@ MirModule *mir_lower_hir(const HirModule *hir, Arena *mir_arena,
         body->return_type = fn->return_type;
         body->param_count = fn->param_count;
         body->is_variadic = fn->is_variadic;
+        body->is_noreturn = fn->is_noreturn;
         body->span = fn->span;
 
         uint32_t init_locals = fn->local_count + 16;
@@ -1349,7 +1357,8 @@ typedef struct {
     // padding here: the struct is compared with memcmp.)
     uint32_t in_array : 1;
     uint32_t may_own : 1;    // It owned memory on one of the paths that lead here
-    uint32_t null_ptr : 30;  // 1 + the entry of `global_ptrs` it was read from, or 0
+    uint32_t is_checked : 1; // It is not null for certain, after a null check
+    uint32_t null_ptr : 29;  // 1 + the entry of `global_ptrs` it was read from, or 0
     Span move_span;          // Exact source location where ownership was moved
     Span null_span;          // Where the value may have become null
     const char *null_fn;     // Allocation function that produced it, or NULL
@@ -1383,6 +1392,13 @@ typedef struct ResultFlows {
     bool ints_become_pointers;   // The file casts integers to pointers somewhere
 } ResultFlows;
 
+// The pointers in global variables that are never null, see find_never_null
+typedef struct {
+    int *first;       // Per global: the number of its first pointer; one more at the end
+    size_t *offset;   // Per pointer: where it is in the global
+    bool *is_set;     // Per pointer: it is never null, as far as is known
+} NeverNull;
+
 typedef struct {
     const MirBody *body;
     const SlotTable *t;
@@ -1391,11 +1407,13 @@ typedef struct {
     const HirGlobal *globals;
     int global_count;
     bool *reported;          // Per slot, and per entry of `global_ptrs`: report each slot's first error only
-    const bool *never_null;  // Per global: a pointer that is never null, see find_never_null
+    const NeverNull *never_null;
     // The global pointers that `body` reads. Slot `t->n_slots + k` only tells whether number
     // `k` is known not to be null right now.
     const struct GlobalPtr *global_ptrs;
     uint32_t n_global_ptrs;
+    const bool *is_exposed;  // Per slot: the address of its variable is taken
+    bool *null_reported;     // Per slot: a null error has named it
     bool emit_errors;
 } CheckCtx;
 
@@ -1422,6 +1440,7 @@ static SlotInfo join_slot(SlotInfo a, SlotInfo b) {
             out.state = STATE_MAYBE_UNINIT;
         }
     }
+    out.is_checked = a.is_checked && b.is_checked;
     out.may_own = a.may_own || b.may_own || a.prov == PROV_HEAP || b.prov == PROV_HEAP;
     if (a.prov != b.prov) {
         // Keep the one that can dangle, if any
@@ -1477,6 +1496,10 @@ static void report_null_deref(const CheckCtx *cx, const SlotInfo *info, uint32_t
             if (*reported) return;
             *reported = true;
         }
+    }
+    if (named < cx->t->n_locals && !cx->body->locals[named].is_temp) {
+        if (cx->null_reported[named]) return;
+        cx->null_reported[named] = true;
     }
     if (info->null == NULL_IS) {
         snprintf(msg, sizeof(msg), is_call ? "call through null function pointer `%s`"
@@ -1673,9 +1696,28 @@ static bool is_alloc_func(const char *name) {
            strcmp(name, "realloc") == 0;
 }
 
-static bool is_noreturn_func(const char *name) {
-    return strcmp(name, "exit") == 0 || strcmp(name, "abort") == 0 ||
-           strcmp(name, "_Exit") == 0;
+static bool operand_mentions(MirOperand op, MirLocalId local) {
+    return op.kind == MIR_OP_COPY && op.place.local == local;
+}
+
+static bool stmt_mentions(const MirStmt *st, MirLocalId local) {
+    const MirRvalue *rhs = &st->assign.rhs;
+    if (st->assign.lhs.local == local) return true;
+    switch (rhs->kind) {
+        case MIR_RV_USE:    return operand_mentions(rhs->use, local);
+        case MIR_RV_CAST:   return operand_mentions(rhs->cast_from, local);
+        case MIR_RV_UNARY:  return operand_mentions(rhs->unary.operand, local);
+        case MIR_RV_REF:    return rhs->ref_place.local == local;
+        case MIR_RV_BINARY: return operand_mentions(rhs->binary.lhs, local) || operand_mentions(rhs->binary.rhs, local);
+        case MIR_RV_VA_START:
+        case MIR_RV_VA_ARG: return operand_mentions(rhs->va_ap, local);
+        case MIR_RV_CALL:
+            for (int a = 0; a < rhs->call.arg_count; a++) {
+                if (operand_mentions(rhs->call.args[a], local)) return true;
+            }
+            return rhs->call.is_indirect && rhs->call.callee == local;
+        default: return false;
+    }
 }
 
 static bool is_null_const(MirOperand op) {
@@ -1747,7 +1789,11 @@ static bool null_from_global(const CheckCtx *cx, const SlotInfo *slots, SlotInfo
     if (!type_is_pointer(op.type)) return false;
     const HirGlobal *global = find_global(cx, cx->body->locals[op.place.local].global);
     if (!global || is_constant_pointer(global, op)) return false;
-    if (cx->never_null[global - cx->globals]) return false;
+    size_t offset = op.place.field ? op.place.field->offset : 0;
+    const NeverNull *never = cx->never_null;
+    for (int k = never->first[global - cx->globals]; k < never->first[global - cx->globals + 1]; k++) {
+        if (never->offset[k] == offset && never->is_set[k]) return false;
+    }
     uint32_t ptr = find_global_ptr(cx, op.place);
     if (ptr == NO_SLOT || slots[ptr].null == NULL_NONNULL) return false;
     fresh->null = NULL_MAYBE;
@@ -3275,6 +3321,14 @@ static Nullness stored_null(const CheckCtx *cx, const SlotInfo *slots, const Mir
     return value.null;
 }
 
+// After `p->n`, `p` is not null: the program would have stopped
+static void mark_dereferenced(const CheckCtx *cx, SlotInfo *slots, MirPlace place, const MirStmt *st) {
+    if (!place.deref || place.local >= cx->t->n_locals || cx->is_exposed[place.local]) return;
+    if (!st->assign.lhs.deref && st->assign.lhs.local == place.local) return;   // `p = p->next`
+    SlotInfo *si = &slots[place.local];
+    if (si->state == STATE_INIT && si->null == NULL_NONNULL) si->is_checked = 1;
+}
+
 // transfer_stmt, and what `st` does to the global pointers
 static void transfer_with_globals(const CheckCtx *cx, SlotInfo *slots, const MirStmt *st) {
     uint32_t set = NO_SLOT;
@@ -3284,6 +3338,15 @@ static void transfer_with_globals(const CheckCtx *cx, SlotInfo *slots, const Mir
         if (set != NO_SLOT) value = stored_null(cx, slots, st);
     }
     transfer_stmt(cx, slots, st);
+    if (st->kind == MIR_STMT_ASSIGN) {
+        const MirRvalue *rhs = &st->assign.rhs;
+        MirOperand read = rhs->kind == MIR_RV_USE ? rhs->use : rhs->kind == MIR_RV_CAST ? rhs->cast_from
+                          : rhs->kind == MIR_RV_BINARY ? rhs->binary.lhs : (MirOperand){ .kind = MIR_OP_CONST_INT };
+        mark_dereferenced(cx, slots, st->assign.lhs, st);
+        if (read.kind == MIR_OP_COPY && read.type && read.type->kind != HIR_TY_ARRAY) {
+            mark_dereferenced(cx, slots, read.place, st);
+        }
+    }
     for (uint32_t k = 0; k < cx->n_global_ptrs; k++) {
         SlotInfo *si = &slots[cx->t->n_slots + k];
         if (si->state == STATE_BOTTOM) continue;
@@ -3346,7 +3409,7 @@ typedef struct {
 
 static bool stmt_is_noreturn(const MirStmt *st) {
     return st->kind == MIR_STMT_ASSIGN && st->assign.rhs.kind == MIR_RV_CALL &&
-           is_noreturn_func(st->assign.rhs.call.func_name);
+           st->assign.rhs.call.is_noreturn;
 }
 
 // Does any statement in [from, to) of `bb` assign slot `s` directly?
@@ -3436,9 +3499,11 @@ static int block_null_tests(const CheckCtx *cx, const MirBasicBlock *bb, NullTes
     return n;
 }
 
-// State on one edge of a null test: the pointer is non-null on one side, null on the other
-static void apply_null_tests(const CheckCtx *cx, SlotInfo *slots, const NullTest *tests, int n, bool then_edge,
+// State on one edge of a null test: the pointer is non-null on one side, null on the other.
+// Returns false if the edge is never taken.
+static bool apply_null_tests(const CheckCtx *cx, SlotInfo *slots, const NullTest *tests, int n, bool then_edge,
                              Span span) {
+    bool is_taken = true;
     for (int k = 0; k < n; k++) {
         SlotInfo *si = &slots[tests[k].slot];
         if (si->state == STATE_BOTTOM) continue;
@@ -3448,14 +3513,19 @@ static void apply_null_tests(const CheckCtx *cx, SlotInfo *slots, const NullTest
         }
         if (tests[k].nonnull_if_true == then_edge) {
             if (si->null == NULL_IS) {   // Never taken, as far as is known: `p = 0; if (p)`
+                is_taken = is_taken && cx->is_exposed[tests[k].slot];
                 *si = (SlotInfo){ .state = STATE_BOTTOM };
                 continue;
             }
             si->null = NULL_NONNULL;
+            si->is_checked = !cx->is_exposed[tests[k].slot];
             si->null_span = (Span){0};
             si->null_fn = NULL;
             si->null_ptr = 0;
             si->null_src = 0;
+        } else if (si->is_checked) {   // Never taken: `if (!p) return; if (p && p->n)`
+            is_taken = false;
+            *si = (SlotInfo){ .state = STATE_BOTTOM };
         } else {
             si->null = NULL_IS;
             si->null_span = span;
@@ -3464,6 +3534,7 @@ static void apply_null_tests(const CheckCtx *cx, SlotInfo *slots, const NullTest
             si->null_src = tests[k].slot;
         }
     }
+    return is_taken;
 }
 
 // ----------------------------------------------------------------------------
@@ -4240,7 +4311,65 @@ static bool casts_int_to_pointer(const MirBody *body) {
     return false;
 }
 
+// Whether the end of `body`, or a `return`, can be reached
+static bool can_return(const MirBody *body) {
+    bool *seen = calloc(body->block_count, sizeof(bool));
+    MirBlockId *work = malloc(body->block_count * sizeof(MirBlockId));
+    uint32_t n = 0;
+    bool found = false;
+    seen[0] = true;
+    work[n++] = 0;
+    while (n > 0 && !found) {
+        const MirBasicBlock *bb = &body->blocks[work[--n]];
+        bool ends = false;
+        for (int i = 0; i < bb->stmt_count && !ends; i++) ends = stmt_is_noreturn(&bb->stmts[i]);
+        if (ends) continue;
+        MirBlockId succs[2];
+        int count = block_succs(bb, succs), from = 0;
+        if (bb->terminator.kind == MIR_TERM_SWITCH_INT &&
+            bb->terminator.switch_int.cond.kind == MIR_OP_CONST_INT) {   // `while (1)`
+            from = bb->terminator.switch_int.cond.int_val == 0;
+            count = from + 1;
+        }
+        found = bb->terminator.kind == MIR_TERM_RETURN;
+        for (int k = from; k < count; k++) {
+            if (seen[succs[k]]) continue;
+            seen[succs[k]] = true;
+            work[n++] = succs[k];
+        }
+    }
+    free(seen);
+    free(work);
+    return found;
+}
+
+// Marks the calls of functions in this file that never return, like `die("...")`
+static void find_noreturn_calls(MirModule *mir) {
+    bool *is_known = calloc((size_t)mir->body_count + 1, sizeof(bool));
+    for (bool changed = true; changed;) {
+        changed = false;
+        for (int f = 0; f < mir->body_count; f++) {
+            const MirBody *callee = mir->bodies[f];
+            if (is_known[f] || callee->block_count == 0 || callee->blocks[0].terminator.kind == MIR_TERM_NONE ||
+                can_return(callee)) continue;
+            is_known[f] = changed = true;
+            for (int i = 0; i < mir->body_count; i++) {
+                for (uint32_t b = 0; b < mir->bodies[i]->block_count; b++) {
+                    MirBasicBlock *bb = &mir->bodies[i]->blocks[b];
+                    for (int k = 0; k < bb->stmt_count; k++) {
+                        MirRvalue *rhs = &bb->stmts[k].assign.rhs;
+                        if (bb->stmts[k].kind == MIR_STMT_ASSIGN && rhs->kind == MIR_RV_CALL &&
+                            !rhs->call.is_indirect && rhs->call.func_name == callee->name) rhs->call.is_noreturn = true;
+                    }
+                }
+            }
+        }
+    }
+    free(is_known);
+}
+
 static void infer_borrowed_args(MirModule *mir, Arena *arena) {
+    find_noreturn_calls(mir);
     ResultFlows *flows = ARENA_NEW(arena, ResultFlows);
     for (int i = 0; i < mir->body_count; i++) {
         flows->ints_become_pointers = flows->ints_become_pointers || casts_int_to_pointer(mir->bodies[i]);
@@ -4289,33 +4418,62 @@ static void infer_borrowed_args(MirModule *mir, Arena *arena) {
 // no check before it is used.
 
 // Whether temp `op` is the address of a global itself, rather than what is stored there
-static void forget_global_operand(const CheckCtx *cx, bool *never_null, MirOperand op) {
+static void forget_global(const CheckCtx *cx, const HirGlobal *g) {
+    if (!g) return;
+    int i = (int)(g - cx->globals);
+    for (int k = cx->never_null->first[i]; k < cx->never_null->first[i + 1]; k++) cx->never_null->is_set[k] = false;
+}
+
+static void forget_global_operand(const CheckCtx *cx, MirOperand op) {
     if (op.kind != MIR_OP_COPY || op.place.deref) return;
-    const HirGlobal *g = find_global(cx, cx->body->locals[op.place.local].global);
-    if (g) never_null[g - cx->globals] = false;
+    forget_global(cx, find_global(cx, cx->body->locals[op.place.local].global));
+}
+
+// Whether the address that `st` puts in a temporary only becomes a pointer to `const`, as in
+// `print(&hooks)`, so that nothing is stored through it
+static bool is_const_address(const CheckCtx *cx, const MirStmt *st) {
+    MirPlace to = st->assign.lhs;
+    if (to.deref || to.field) return false;
+    if (type_is_ptr_to_const(cx->body->locals[to.local].type)) return true;
+    if (!cx->body->locals[to.local].is_temp) return false;
+    for (uint32_t b = 0; b < cx->body->block_count; b++) {
+        const MirBasicBlock *bb = &cx->body->blocks[b];
+        for (int i = 0; i < bb->stmt_count; i++) {
+            const MirStmt *use = &bb->stmts[i];
+            if (use->kind != MIR_STMT_ASSIGN || !stmt_mentions(use, to.local)) continue;
+            if (!use->assign.lhs.deref && use->assign.lhs.local == to.local) continue;   // Set there
+            if (use->assign.rhs.kind != MIR_RV_CAST || use->assign.lhs.deref ||
+                !type_is_ptr_to_const(mir_place_type(cx->body, use->assign.lhs))) return false;
+        }
+        const MirTerminator *end = &bb->terminator;
+        if (end->kind == MIR_TERM_RETURN && end->has_return_val && end->return_val.kind == MIR_OP_COPY &&
+            end->return_val.place.local == to.local) return false;
+    }
+    return true;
 }
 
 // Drops the globals whose address `st` passes on: they may be set from anywhere
-static void forget_global_addresses(const CheckCtx *cx, bool *never_null, const MirStmt *st) {
+static void forget_global_addresses(const CheckCtx *cx, const MirStmt *st) {
     if (st->kind != MIR_STMT_ASSIGN) return;
     const MirRvalue *rhs = &st->assign.rhs;
     switch (rhs->kind) {
-        case MIR_RV_USE:   forget_global_operand(cx, never_null, rhs->use); break;
-        case MIR_RV_CAST:  forget_global_operand(cx, never_null, rhs->cast_from); break;
-        case MIR_RV_UNARY: forget_global_operand(cx, never_null, rhs->unary.operand); break;
+        case MIR_RV_USE:   forget_global_operand(cx, rhs->use); break;
+        case MIR_RV_CAST:  forget_global_operand(cx, rhs->cast_from); break;
+        case MIR_RV_UNARY: forget_global_operand(cx, rhs->unary.operand); break;
         case MIR_RV_REF:
-            forget_global_operand(cx, never_null, (MirOperand){
+            if (is_const_address(cx, st)) break;
+            forget_global_operand(cx, (MirOperand){
                 .kind = MIR_OP_COPY, .place = { .local = rhs->ref_place.local }
             });
             break;
         case MIR_RV_BINARY:
-            forget_global_operand(cx, never_null, rhs->binary.lhs);
-            forget_global_operand(cx, never_null, rhs->binary.rhs);
+            forget_global_operand(cx, rhs->binary.lhs);
+            forget_global_operand(cx, rhs->binary.rhs);
             break;
         case MIR_RV_VA_START:
-        case MIR_RV_VA_ARG: forget_global_operand(cx, never_null, rhs->va_ap); break;
+        case MIR_RV_VA_ARG: forget_global_operand(cx, rhs->va_ap); break;
         case MIR_RV_CALL:
-            for (int a = 0; a < rhs->call.arg_count; a++) forget_global_operand(cx, never_null, rhs->call.args[a]);
+            for (int a = 0; a < rhs->call.arg_count; a++) forget_global_operand(cx, rhs->call.args[a]);
             break;
         case MIR_RV_GLOBAL_ADDR:
         case MIR_RV_FUNC_ADDR:
@@ -4324,36 +4482,164 @@ static void forget_global_addresses(const CheckCtx *cx, bool *never_null, const 
     }
 }
 
-// The global in `never_null` that `st` stores to, or NULL
-static const HirGlobal *never_null_store(const CheckCtx *cx, const bool *never_null, const MirStmt *st) {
+// The global that `st` stores to, if some pointer in it may never be null, or NULL
+static const HirGlobal *never_null_store(const CheckCtx *cx, const MirStmt *st) {
     if (st->kind != MIR_STMT_ASSIGN || !st->assign.lhs.deref) return NULL;
     const HirGlobal *g = find_global(cx, cx->body->locals[st->assign.lhs.local].global);
-    return g && never_null[g - cx->globals] ? g : NULL;
+    if (!g) return NULL;
+    int i = (int)(g - cx->globals);
+    for (int k = cx->never_null->first[i]; k < cx->never_null->first[i + 1]; k++) {
+        if (cx->never_null->is_set[k]) return g;
+    }
+    return NULL;
 }
 
-// Drops the global that `st` stores to if the value may be null
-static void forget_global_store(const CheckCtx *cx, bool *never_null, const SlotInfo *slots, const MirStmt *st) {
-    const HirGlobal *g = never_null_store(cx, never_null, st);
+// Drops the pointers that `st` stores to if the value may be null
+static void forget_global_store(const CheckCtx *cx, bool *is_set, const SlotInfo *slots, const MirStmt *st) {
+    const HirGlobal *g = never_null_store(cx, st);
     if (!g || slots[0].state == STATE_BOTTOM) return;
-    if (stored_null(cx, slots, st) != NULL_NONNULL) never_null[g - cx->globals] = false;
+    const HirType *ty = mir_place_type(cx->body, st->assign.lhs);
+    size_t lo = st->assign.lhs.field ? st->assign.lhs.field->offset : 0, hi = lo + (ty ? ty->size : 0);
+    if (type_is_pointer(ty) && stored_null(cx, slots, st) == NULL_NONNULL) return;
+    int i = (int)(g - cx->globals);
+    for (int k = cx->never_null->first[i]; k < cx->never_null->first[i + 1]; k++) {
+        size_t at = cx->never_null->offset[k];
+        if (at < hi && lo < at + 8) is_set[k] = false;
+    }
 }
 
 // The same for each store in `bb`, which starts with the slots in state `in`
-static void forget_block_stores(const CheckCtx *cx, bool *never_null, const SlotInfo *in, const MirBasicBlock *bb) {
+static void forget_block_stores(const CheckCtx *cx, bool *is_set, const SlotInfo *in, const MirBasicBlock *bb) {
     uint32_t n = cx->t->n_slots + cx->n_global_ptrs;
     SlotInfo *cur = malloc(n * sizeof(SlotInfo));
     memcpy(cur, in, n * sizeof(SlotInfo));
     for (int s = 0; s < bb->stmt_count; s++) {
-        forget_global_store(cx, never_null, cur, &bb->stmts[s]);
+        forget_global_store(cx, is_set, cur, &bb->stmts[s]);
         transfer_with_globals(cx, cur, &bb->stmts[s]);
         if (stmt_is_noreturn(&bb->stmts[s])) memset(cur, 0, n * sizeof(SlotInfo));
     }
     free(cur);
 }
 
+// ----------------------------------------------------------------------------
+// Pointers that are null together
+// ----------------------------------------------------------------------------
+//
+// In `if (!head) head = tail = node; else tail->next = node;`, `tail` is not null in the
+// `else` because it is set whenever `head` is. So for each two locals that are set to null
+// somewhere, this keeps whether the second is not null if the first is not.
+
+#define MAX_LINKED 32
+
+typedef struct {
+    int count;
+    uint32_t slot[MAX_LINKED];
+} LinkedSlots;
+
+typedef struct {
+    uint32_t implies[MAX_LINKED];   // Bit `b` of entry `a`: if `a` is not null, neither is `b`
+} NullLinks;
+
+static LinkedSlots find_linked_slots(const CheckCtx *cx) {
+    LinkedSlots out = {0};
+    for (uint32_t b = 0; b < cx->body->block_count; b++) {
+        const MirBasicBlock *bb = &cx->body->blocks[b];
+        for (int i = 0; i < bb->stmt_count; i++) {
+            const MirStmt *st = &bb->stmts[i];
+            if (st->kind != MIR_STMT_ASSIGN || st->assign.lhs.deref || st->assign.lhs.field) continue;
+            uint32_t s = st->assign.lhs.local;
+            if (st->assign.rhs.kind != MIR_RV_USE || !is_null_const(st->assign.rhs.use) || out.count == MAX_LINKED ||
+                cx->body->locals[s].is_temp || !slot_is_pointer(cx->body, cx->t, s) || cx->is_exposed[s]) continue;
+            int k = 0;
+            while (k < out.count && out.slot[k] != s) k++;
+            if (k == out.count) out.slot[out.count++] = s;
+        }
+    }
+    if (out.count < 2) out.count = 0;
+    return out;
+}
+
+static int linked_index(const LinkedSlots *ls, uint32_t slot) {
+    for (int k = 0; k < ls->count; k++) {
+        if (ls->slot[k] == slot) return k;
+    }
+    return -1;
+}
+
+static bool is_surely_null(const SlotInfo *si) { return si->state == STATE_INIT && si->null == NULL_IS; }
+static bool is_surely_set(const SlotInfo *si) { return si->state != STATE_BOTTOM && si->state != STATE_UNINIT &&
+                                                       si->state != STATE_MAYBE_UNINIT && si->null == NULL_NONNULL; }
+
+// Adds what the state of the pointers themselves says
+static void links_from_state(const LinkedSlots *ls, NullLinks *links, const SlotInfo *slots) {
+    uint32_t set = 0;
+    for (int k = 0; k < ls->count; k++) set |= (uint32_t)is_surely_set(&slots[ls->slot[k]]) << k;
+    for (int k = 0; k < ls->count; k++) {
+        links->implies[k] |= is_surely_null(&slots[ls->slot[k]]) ? UINT32_MAX : set;
+    }
+}
+
+// Updates `links` for `st`, which has led to the state `after`
+static void links_transfer(const LinkedSlots *ls, NullLinks *links, const SlotTable *t, const SlotInfo *after,
+                           const MirStmt *st) {
+    if (ls->count == 0) return;
+    bool is_dead = st->kind == MIR_STMT_STORAGE_DEAD;
+    if (!is_dead && (st->kind != MIR_STMT_ASSIGN || st->assign.lhs.deref || st->assign.lhs.field)) return;
+    int x = linked_index(ls, is_dead ? st->dead_local : st->assign.lhs.local), y = -1;
+    if (x < 0) return;
+    if (!is_dead && st->assign.rhs.kind == MIR_RV_USE && st->assign.rhs.use.kind == MIR_OP_COPY &&
+        !st->assign.rhs.use.place.deref) {
+        y = linked_index(ls, slot_of_place(t, st->assign.rhs.use.place));
+    }
+    if (x == y) return;
+    uint32_t bit = (uint32_t)1 << x;
+    if (y >= 0) links->implies[x] = links->implies[y] | (uint32_t)1 << y;
+    else links->implies[x] = 0;
+    for (int a = 0; a < ls->count; a++) {
+        bool is_linked = a == y || (y >= 0 && (links->implies[a] >> y & 1));
+        if (a != x) links->implies[a] = is_linked ? links->implies[a] | bit : links->implies[a] & ~bit;
+    }
+    links->implies[x] |= bit;
+    if (!is_dead) links_from_state(ls, links, after);
+}
+
+// On the edge where `tests` say that some pointers are not null, neither are those linked to them
+static void apply_links(const LinkedSlots *ls, const NullLinks *links, SlotInfo *edge, const NullTest *tests, int n,
+                        bool then_edge) {
+    for (int k = 0; k < n; k++) {
+        int a = linked_index(ls, tests[k].slot);
+        if (a < 0 || tests[k].nonnull_if_true != then_edge) continue;
+        for (int b = 0; b < ls->count; b++) {
+            SlotInfo *si = &edge[ls->slot[b]];
+            if (!(links->implies[a] >> b & 1) || si->state == STATE_BOTTOM || si->null != NULL_MAYBE) continue;
+            si->null = NULL_NONNULL;
+            si->null_span = (Span){0};
+            si->null_fn = NULL;
+            si->null_ptr = 0;
+            si->null_src = 0;
+        }
+    }
+}
+
+// Per slot: whether the address of its variable is taken, so that it can change unseen
+static bool *find_exposed_slots(const MirBody *body, const SlotTable *t, uint32_t n_slots) {
+    bool *out = calloc(n_slots, sizeof(bool));
+    for (uint32_t b = 0; b < body->block_count; b++) {
+        const MirBasicBlock *bb = &body->blocks[b];
+        for (int i = 0; i < bb->stmt_count; i++) {
+            const MirRvalue *rhs = &bb->stmts[i].assign.rhs;
+            if (bb->stmts[i].kind != MIR_STMT_ASSIGN || rhs->kind != MIR_RV_REF || rhs->ref_place.deref) continue;
+            uint32_t l = rhs->ref_place.local;
+            out[l] = true;
+            for (uint32_t f = 0; f < t->count[l]; f++) out[t->first[l] + f] = true;
+        }
+    }
+    return out;
+}
+
 // Checks `body`. With `never_null_out`, reports nothing, and only clears the entries of the
-// globals that `body` may set to null.
-static void mir_check_body(const MirModule *mir, const MirBody *body, DiagEngine *diag, const bool *never_null,
+// global pointers that `body` may set to null.
+static void mir_check_body(const MirModule *mir, const MirBody *body, DiagEngine *diag, const NeverNull *never_null,
                            bool *never_null_out) {
     uint32_t n_blocks = body->block_count;
     if (n_blocks == 0 || body->local_count == 0) return;
@@ -4374,6 +4660,15 @@ static void mir_check_body(const MirModule *mir, const MirBody *body, DiagEngine
 
     uint32_t n_slots = table.n_slots + cx.n_global_ptrs;
     cx.reported = calloc(n_slots, sizeof(bool));
+    cx.null_reported = calloc(n_slots, sizeof(bool));
+    bool *is_exposed = find_exposed_slots(body, &table, n_slots);
+    cx.is_exposed = is_exposed;
+    LinkedSlots linked = find_linked_slots(&cx);
+    NullLinks *links_in = linked.count ? malloc(n_blocks * sizeof(NullLinks)) : NULL, links = {0};
+    if (links_in) {
+        memset(links_in, 0xff, n_blocks * sizeof(NullLinks));
+        links_in[0] = links;
+    }
     SlotInfo (*in_state)[n_slots]  = calloc(n_blocks, sizeof(*in_state));
     SlotInfo (*out_state)[n_slots] = calloc(n_blocks, sizeof(*out_state));
 
@@ -4399,8 +4694,10 @@ static void mir_check_body(const MirModule *mir, const MirBody *body, DiagEngine
             memcpy(cur, in_state[b], sizeof(cur));
 
             const MirBasicBlock *bb = &body->blocks[b];
+            if (links_in) links = links_in[b];
             for (int s = 0; s < bb->stmt_count; s++) {
                 transfer_with_globals(&cx, cur, &bb->stmts[s]);
+                links_transfer(&linked, &links, &table, cur, &bb->stmts[s]);
                 if (stmt_is_noreturn(&bb->stmts[s])) memset(cur, 0, sizeof(cur));
             }
 
@@ -4426,7 +4723,17 @@ static void mir_check_body(const MirModule *mir, const MirBody *body, DiagEngine
                 MirBlockId dst = succs[k];
                 SlotInfo edge[n_slots];
                 memcpy(edge, out_state[b], sizeof(edge));
-                if (n_tests > 0) apply_null_tests(&cx, edge, tests, n_tests, k == 0, bb->terminator.span);
+                if (n_tests > 0 && !apply_null_tests(&cx, edge, tests, n_tests, k == 0, bb->terminator.span)) continue;
+                if (links_in && edge[0].state != STATE_BOTTOM) {
+                    apply_links(&linked, &links, edge, tests, n_tests, k == 0);
+                    NullLinks to = links;
+                    links_from_state(&linked, &to, edge);
+                    for (int a = 0; a < linked.count; a++) {
+                        if (!(links_in[dst].implies[a] & ~to.implies[a])) continue;
+                        links_in[dst].implies[a] &= to.implies[a];
+                        changed = true;
+                    }
+                }
                 for (uint32_t l = 0; l < n_slots; l++) {
                     if (memcmp(&edge[l], &in_state[dst][l], sizeof(SlotInfo)) == 0) continue;   // Most of them
                     SlotInfo joined = join_slot(in_state[dst][l], edge[l]);
@@ -4444,6 +4751,9 @@ static void mir_check_body(const MirModule *mir, const MirBody *body, DiagEngine
         free(in_state);
         free(out_state);
         free(cx.reported);
+        free(cx.null_reported);
+        free(is_exposed);
+        free(links_in);
         free(global_ptrs);
         slot_table_free(&table);
         return;
@@ -4471,65 +4781,111 @@ static void mir_check_body(const MirModule *mir, const MirBody *body, DiagEngine
     free(in_state);
     free(out_state);
     free(cx.reported);
+    free(cx.null_reported);
+    free(is_exposed);
+    free(links_in);
     free(global_ptrs);
     slot_table_free(&table);
 }
 
-// Finds the global pointers that are never null: one entry per global, which the caller frees
-static bool *find_never_null(const MirModule *mir, DiagEngine *diag) {
-    int n = mir->global_count;
-    bool *never_null = calloc((size_t)n + 1, sizeof(bool));
-    bool any = false;
+// Lists the pointers in a value of type `ty` at byte `offset`, or only counts them if `out`
+// is NULL. Those in unions and arrays are left out.
+static int list_pointers(const HirType *ty, size_t offset, size_t *out) {
+    if (type_is_pointer(ty)) {
+        if (out) *out = offset;
+        return 1;
+    }
+    int n = 0;
+    if (ty->kind != HIR_TY_STRUCT || !ty->struct_def || ty->struct_def->is_union) return 0;
+    for (int i = 0; i < ty->struct_def->field_count; i++) {
+        const HirField *f = &ty->struct_def->fields[i];
+        n += list_pointers(f->type, offset + f->offset, out ? out + n : NULL);
+    }
+    return n;
+}
+
+static bool starts_set(const HirGlobal *g, size_t offset) {
+    for (int k = 0; k < g->init_count; k++) {
+        const HirConstInit *init = &g->inits[k];
+        if (init->offset == offset) return init->kind != HIR_INIT_INT || init->int_val != 0;
+    }
+    return false;
+}
+
+// Finds the pointers in `static` variables that are never null: they start out set, and
+// nothing in the file may store null in them. The caller frees the lists.
+static NeverNull find_never_null(const MirModule *mir, DiagEngine *diag) {
+    int n = mir->global_count, count = 0;
+    NeverNull never = { .first = malloc(((size_t)n + 1) * sizeof(int)) };
     for (int i = 0; i < n; i++) {
         const HirGlobal *g = &mir->globals[i];
-        never_null[i] = g->is_static && !g->is_extern && type_is_pointer(g->type) && g->init_count > 0;
-        any = any || never_null[i];
+        never.first[i] = count;
+        if (g->is_static && !g->is_extern && g->init_count > 0) count += list_pointers(g->type, 0, NULL);
     }
-    if (!any) return never_null;
+    never.first[n] = count;
+    never.offset = calloc((size_t)count + 1, sizeof(size_t));
+    never.is_set = calloc((size_t)count + 1, sizeof(bool));
+    if (count == 0) return never;
+    for (int i = 0; i < n; i++) {
+        if (never.first[i] == never.first[i + 1]) continue;
+        list_pointers(mir->globals[i].type, 0, never.offset + never.first[i]);
+        for (int k = never.first[i]; k < never.first[i + 1]; k++) {
+            never.is_set[k] = starts_set(&mir->globals[i], never.offset[k]);
+        }
+    }
 
     // `T **where = &pointer;`
+    CheckCtx all = { .globals = mir->globals, .global_count = n, .never_null = &never };
     for (int i = 0; i < n; i++) {
         const HirGlobal *g = &mir->globals[i];
         for (int k = 0; k < g->init_count; k++) {
-            if (g->inits[k].kind != HIR_INIT_ADDR) continue;
-            for (int j = 0; j < n; j++) {
-                if (mir->globals[j].link_name == g->inits[k].str_val) never_null[j] = false;
-            }
+            if (g->inits[k].kind == HIR_INIT_ADDR) forget_global(&all, find_global(&all, g->inits[k].str_val));
         }
     }
     bool *stores = calloc((size_t)mir->body_count + 1, sizeof(bool));
     for (int i = 0; i < mir->body_count; i++) {
         const MirBody *body = mir->bodies[i];
-        CheckCtx cx = { .body = body, .globals = mir->globals, .global_count = n };
+        CheckCtx cx = all;
+        cx.body = body;
         for (uint32_t b = 0; b < body->block_count; b++) {
             for (int s = 0; s < body->blocks[b].stmt_count; s++) {
                 const MirStmt *st = &body->blocks[b].stmts[s];
-                forget_global_addresses(&cx, never_null, st);
-                stores[i] = stores[i] || never_null_store(&cx, never_null, st);
+                forget_global_addresses(&cx, st);
+                stores[i] = stores[i] || never_null_store(&cx, st);
             }
         }
     }
 
     // One such pointer may be set from another, so go on until none is dropped
     for (bool changed = true; changed;) {
-        bool *before = malloc((size_t)n);
-        memcpy(before, never_null, (size_t)n);
+        NeverNull before = never;
+        before.is_set = malloc((size_t)count);
+        memcpy(before.is_set, never.is_set, (size_t)count);
         for (int i = 0; i < mir->body_count; i++) {
-            if (stores[i]) mir_check_body(mir, mir->bodies[i], diag, before, never_null);
+            if (stores[i]) mir_check_body(mir, mir->bodies[i], diag, &before, never.is_set);
         }
-        changed = memcmp(before, never_null, (size_t)n) != 0;
-        free(before);
+        changed = memcmp(before.is_set, never.is_set, (size_t)count) != 0;
+        free(before.is_set);
     }
     free(stores);
-    return never_null;
+    return never;
 }
 
 void mir_check_safety(const MirModule *mir, DiagEngine *diag) {
-    bool *never_null = find_never_null(mir, diag);
+    NeverNull never_null = find_never_null(mir, diag);
     for (int i = 0; i < mir->body_count; i++) {
-        mir_check_body(mir, mir->bodies[i], diag, never_null, NULL);
+        const MirBody *body = mir->bodies[i];
+        if (body->is_noreturn && body->block_count > 0 && body->blocks[0].terminator.kind != MIR_TERM_NONE &&
+            can_return(body)) {
+            char msg[200];
+            snprintf(msg, sizeof(msg), "`%s` is declared `noreturn`, but it may return", body->name);
+            diag_emit(diag, DIAG_ERROR, body->span, msg, "null checks that call it rely on this");
+        }
+        mir_check_body(mir, body, diag, &never_null, NULL);
     }
-    free(never_null);
+    free(never_null.first);
+    free(never_null.offset);
+    free(never_null.is_set);
 }
 
 // ============================================================================

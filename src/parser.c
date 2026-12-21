@@ -186,7 +186,7 @@ static bool is_ignored_word(Token tok) {
     if (tok.type == TOKEN_VOLATILE) return true;
     static const char *const words[] = {
         "restrict", "__restrict", "__restrict__", "__volatile__", "__extension__",
-        "inline", "__inline", "__inline__", "_Noreturn"
+        "inline", "__inline", "__inline__"
     };
     for (size_t i = 0; i < sizeof(words) / sizeof(words[0]); i++) {
         if (token_is(tok, words[i])) return true;
@@ -232,6 +232,7 @@ static void parse_attribute(Parser *p, AstAttr **attrs) {
         }
         return;
     }
+    if (token_is(name, "noreturn") || token_is(name, "__noreturn__")) p->is_noreturn = true;
     const char *unsupported = unsupported_attribute(name);
     if (unsupported) {
         char msg[96];
@@ -639,6 +640,11 @@ static void parse_decl_specs(Parser *p, DeclSpecs *specs) {
     for (;;) {
         if (match(p, TOKEN_CONST)) { is_const = true; continue; }
         if (is_ignored_word(p->current)) { advance(p); continue; }
+        if (token_is(p->current, "_Noreturn")) {
+            p->is_noreturn = true;
+            advance(p);
+            continue;
+        }
         if (is_attribute_start(p->current)) {
             parse_attributes(p, &specs->attrs);
             has_attributes = true;
@@ -770,7 +776,9 @@ static AstType *parse_declarator_suffixes(Parser *p, AstType *type) {
         advance(p);   // `(`
         ArenaVec params = {0};
         bool variadic = false;
+        bool is_noreturn = p->is_noreturn;   // Not that of a function pointer in the list
         parse_param_list(p, &params, &variadic);
+        p->is_noreturn = is_noreturn;
         consume(p, TOKEN_RPAREN, "expected `)` after function parameters", "expected `)`");
         t->kind = TYPE_FUNCTION;
         t->func.params = params.data;
@@ -1887,6 +1895,7 @@ static AstDecl *new_decl(Parser *p, AstDeclKind kind, const DeclName *name) {
 // function definition. Its declarations go to `out`.
 static void parse_external_declaration(Parser *p, ArenaVec *out) {
     DeclSpecs specs;
+    p->is_noreturn = false;
     parse_decl_specs(p, &specs);
     flush_pending(p, out);
     if (match(p, TOKEN_SEMICOLON)) {   // `struct T { ... };` or `struct T;`
@@ -1919,6 +1928,7 @@ static void parse_external_declaration(Parser *p, ArenaVec *out) {
             decl->storage = specs.storage;
             decl->asm_name = asm_name;
             decl->func.type = type;
+            decl->func.is_noreturn = p->is_noreturn;
             refuse_aligned(p, attrs, "a function");
             ARENA_VEC_PUSH(p->arena, *out, AstDecl *) = decl;
             if (first && match(p, TOKEN_LBRACE)) {
