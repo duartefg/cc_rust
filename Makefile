@@ -143,12 +143,15 @@ difftest: $(TARGET)
 	@$(TEST_DIR)/fuzz/fuzz.sh 1 $(FUZZ_CI_SEEDS)
 	@# Initializer lists: designators, left-out braces, overridden members
 	@GEN=init_gen.py WORK=$(OBJ_DIR)/fuzz_init $(TEST_DIR)/fuzz/fuzz.sh 1 $(FUZZ_CI_SEEDS)
+	@# The free() calls we insert must not break valid programs
+	@$(TEST_DIR)/fuzz/own.sh 1 $(FUZZ_CI_SEEDS)
 	@# Structs by value, between code compiled by cc_rust and by gcc
 	@$(TEST_DIR)/fuzz/abi.sh 1 $(ABI_CI_SEEDS)
 
 fuzz: $(TARGET)
 	@$(TEST_DIR)/fuzz/fuzz.sh $(SEED) $(N)
 	@GEN=init_gen.py WORK=$(OBJ_DIR)/fuzz_init $(TEST_DIR)/fuzz/fuzz.sh $(SEED) $(N)
+	@$(TEST_DIR)/fuzz/own.sh $(SEED) $(N)
 	@$(TEST_DIR)/fuzz/abi.sh $(SEED) $(N)
 
 clean:

@@ -79,6 +79,7 @@ typedef struct {
             int arg_count;
             int fixed_arg_count;   // With has_varargs, args from here on went through `...`
             bool has_varargs;
+            uint64_t borrowed;     // Bit i: argument i is only borrowed, the caller still owns it
         } call;
     };
 } MirRvalue;
@@ -167,6 +168,7 @@ typedef struct {
     int body_count;
     const HirGlobal *globals;   // Emitted as `.data` / `.bss` by the code generator
     int global_count;
+    const struct ResultFlows *flows;   // What functions do with their pointer parameters
 } MirModule;
 
 // ============================================================================

@@ -90,7 +90,9 @@ What `-std=c11` does *not* mean: the language the compiler **accepts** is a C su
   - Dangling stack pointers (`return &local`), including pointers into local arrays, however they were computed (`return buf + 1`), also by a function that returns one of its arguments: `return strcpy(buf, s)`, or a call to your own `char *skip(char *s)`. The checker looks into functions defined in the same file and knows the common libc ones; other functions are trusted
   - Global variables left with the address of a local: `current = &item;` is fine if the same function stores something else in `current` before `item` goes out of scope, on every path. Locals that live until the end of `main` are exempt, as the program ends with them
   - Use-after-free & double-free
-  - Use-after-move (`note: value moved here`); a heap pointer passed through `...` (e.g. to `printf`) is borrowed, not moved
+  - Use-after-move (`note: value moved here`)
+  - Passing a heap pointer to a function moves it only if the function may free or store it. The checker works that out for functions defined in the same file, also through the functions they call, and knows common libc ones, so after `strcpy(p, s)`, `fgets(p, n, f)` or your own `init(p)`, `p` is still yours. Arguments passed through `...` (e.g. to `printf`) and to `const T *` parameters are borrowed too. Any other function that is only declared, or called through a pointer, is assumed to take the pointer. If the function may return its argument, `p` moves only when the result is stored or returned: after `return strcpy(p, s);` the caller owns it
+  - Pointers computed from an owned one (`p + 1`, `char *end = strcpy(p, s)`) may not be used after it is freed or goes out of scope, and cannot be freed themselves
   - Automatic `free()` insertion & conditional drop flags at scope exit
   - Loops with a constant condition: `do { ... } while (0)` runs once, and `while (1)` only ends at a `break`
   - Per-field ownership: a heap pointer stored in a struct field (`s.buf`, or nested `o.in.buf`) is tracked like a local, so it is auto-freed when the struct goes out of scope, and use-after-free, double-free and use-after-move are caught on the field. Copying a struct (`b = a`), passing it by value, or returning it moves its owned fields; using the source afterwards is an error.
@@ -153,7 +155,7 @@ One input file is compiled per run. Linking uses `gcc`, so programs can call lib
 | `make` | Build `cc_rust` (with AddressSanitizer and UBSan enabled) |
 | `make test` | The full suite: runtime tests, gcc ABI interop, reject/accept safety tests, then `difftest` |
 | `make difftest` | Compare `tests/diff/*.c`, `float_test.c` and `variadic_test.c` against gcc, plus 40 random programs (seeds 1–40) and 20 random struct-passing tests |
-| `make fuzz` | Compare `N` random programs and `N` struct-passing tests (default 200) starting at seed `SEED` (default: the current time) |
+| `make fuzz` | Compare `N` random programs, and run `N` ownership and `N` struct-passing tests (default 200) starting at seed `SEED` (default: the current time) |
 | `make run` | Print `cc_rust --help` |
 | `make clean` | Remove `build/` and the binary |
 
@@ -163,6 +165,7 @@ The comparison scripts also take arguments and environment variables:
 |---|---|
 | `tests/difftest.sh [-k] FILE.c...` | `-k` keeps going after a mismatch. `CC_RUST` (default `./cc_rust`), `GCC` (default `gcc`), `WORK` (default `build/difftest`), `TIMEOUT` seconds per run (default 10) |
 | `tests/fuzz/fuzz.sh FIRST_SEED COUNT` | `GCC` (default `gcc`), `WORK` (default `build/fuzz`) |
+| `tests/fuzz/own.sh FIRST_SEED COUNT` | `WORK` (default `build/fuzz_own`) |
 | `tests/fuzz/abi.sh FIRST_SEED COUNT` | `CC_RUST` (default `./cc_rust`), `GCC` (default `gcc`), `WORK` (default `build/abi`) |
 
 ## Testing
@@ -196,6 +199,8 @@ python3 tests/fuzz/gen.py 1234        # print the program for a failing seed
 ```
 
 Failing fuzz programs are kept in `build/fuzz/fail_SEED.c`.
+
+`tests/fuzz/own.sh` checks the `free()` calls that the compiler inserts. `tests/fuzz/own_gen.py` writes random programs that pass heap pointers through functions, structs and globals. The compiler may reject them, but a program that it accepts, and that runs cleanly under AddressSanitizer when built with gcc, must not free anything twice or use freed memory when built with cc_rust.
 
 `tests/fuzz/abi.sh` checks the calling convention for structs. For each seed, `tests/fuzz/abi_gen.py` writes random struct and union types and functions that take and return them by value, with callers and callees in separate files. Every pairing of cc_rust and gcc must then print the same as gcc alone. A failing seed's files are kept in `build/abi/SEED/`.
 
@@ -313,7 +318,7 @@ error: aborting due to 1 previous error(s)
 
 ### Use after move
 
-Passing an owned pointer to a function moves it.
+Passing an owned pointer to a function moves it, unless the checker can see that the function only uses it. It cannot look into `consume`, which is only declared here.
 
 ```c
 void *malloc(int size);
