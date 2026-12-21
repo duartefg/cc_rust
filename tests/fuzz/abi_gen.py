@@ -20,6 +20,20 @@ FLOATS = ["float", "double"]
 VARIADIC = ["int", "long", "unsigned long", "double"]
 
 
+class Anonymous:
+    """An unnamed struct or union member: its members are reached without a name"""
+    def __init__(self, rng, prefix):
+        self.is_union = rng.random() < 0.5
+        self.members = [(rng.choice(INTS + FLOATS * 3), f"{prefix}_{k}") for k in range(rng.randint(1, 3))]
+
+    def declaration(self):
+        body = " ".join(f"{ty} {name};" for ty, name in self.members)
+        return f"{'union' if self.is_union else 'struct'} {{ {body} }}"
+
+    def names(self):
+        return [name for _, name in (self.members[-1:] if self.is_union else self.members)]
+
+
 class Aggregate:
     def __init__(self, rng, index, earlier):
         self.name = f"{'union' if rng.random() < 0.15 else 'struct'} T{index}"
@@ -31,6 +45,10 @@ class Aggregate:
             if earlier and roll < 0.15:
                 inner = rng.choice(earlier)
                 self.members.append((f"{inner.name} {name}", inner, name))
+                continue
+            if roll > 0.88:
+                inner = Anonymous(rng, name)
+                self.members.append((inner.declaration(), inner, name))
                 continue
             if roll < 0.18:
                 self.members.append((f"long double {name}", "long double", name))
@@ -47,9 +65,11 @@ class Aggregate:
                 self.members.append((f"{ty} {name}[{n}]", (ty, n), name))
             else:
                 self.members.append((f"{ty} {name}", ty, name))
+        self.flexible = self.name.startswith("struct") and rng.random() < 0.08
 
     def definition(self):
         body = "".join(f"    {decl};\n" for decl, _, _ in self.members)
+        body += "    int tail[];\n" if self.flexible else ""
         return f"{self.name} {{\n{body}}};\n"
 
     def leaves(self, prefix):
@@ -58,6 +78,8 @@ class Aggregate:
         for _, kind, name in members:
             if isinstance(kind, Aggregate):
                 yield from kind.leaves(f"{prefix}{name}.")
+            elif isinstance(kind, Anonymous):
+                yield from (prefix + inner for inner in kind.names())
             elif isinstance(kind, tuple):
                 for i in range(kind[1]):
                     yield f"{prefix}{name}[{i}]"

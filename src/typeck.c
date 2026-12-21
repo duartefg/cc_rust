@@ -358,7 +358,8 @@ static void format_type_name_unqual(const HirType *t, char *buf, size_t cap) {
         case HIR_TY_ARRAY: {
             char inner[128];
             format_type_name(t->array.elem, inner, sizeof(inner));
-            snprintf(buf, cap, "%s[%d]", inner, t->array.length);
+            if (t->array.length == 0) snprintf(buf, cap, "%s[]", inner);
+            else                      snprintf(buf, cap, "%s[%d]", inner, t->array.length);
             break;
         }
     }
@@ -434,6 +435,40 @@ static HirStructDef *declare_struct(TypeChecker *tc, InternedStr name, bool is_u
 
 static HirType *resolve_ast_type(TypeChecker *tc, const AstType *ast_ty, Span span);
 static long long array_length(TypeChecker *tc, const AstType *ast_ty, Span span);
+
+// The field of `def` called `name`, or the anonymous member of `def` that has it inside
+static HirField *find_member(const HirStructDef *def, InternedStr name) {
+    for (int i = 0; i < def->field_count; i++) {
+        HirField *f = &def->fields[i];
+        if (f->name ? f->name == name : find_member(f->type->struct_def, name) != NULL) return f;
+    }
+    return NULL;
+}
+
+static HirType *const_type(TypeChecker *tc, HirType *t) {
+    if (t->is_const || t->kind == HIR_TY_ERROR) return t;
+    HirType *copy = ARENA_NEW(tc->arena, HirType);
+    *copy = *t;
+    if (t->kind == HIR_TY_ARRAY) copy->array.elem = const_type(tc, t->array.elem);
+    else                         copy->is_const = true;
+    return copy;
+}
+
+// The type of `object.field`: a member of a `const` object is `const` as well
+static HirType *member_type(TypeChecker *tc, const HirType *object, const HirField *field) {
+    return object->is_const ? const_type(tc, field->type) : field->type;
+}
+
+static bool has_const_member(const HirType *t) {
+    while (t->kind == HIR_TY_ARRAY) t = t->array.elem;
+    if (t->kind != HIR_TY_STRUCT) return false;
+    for (int i = 0; i < t->struct_def->field_count; i++) {
+        const HirType *f = t->struct_def->fields[i].type;
+        while (f->kind == HIR_TY_ARRAY) f = f->array.elem;
+        if (f->is_const || has_const_member(f)) return true;
+    }
+    return false;
+}
 
 // Types whose values have no size: a struct that is not (yet) defined, or a function
 static bool is_incomplete(const HirType *t) {
@@ -1088,6 +1123,11 @@ static HirExpr *check_expr_kind(TypeChecker *tc, const AstExpr *expr) {
                           "cannot assign to `const`-qualified variable", "cannot mutate const");
                 return out;
             }
+            if (has_const_member(target->type)) {
+                diag_emit(tc->diag, DIAG_ERROR, expr->assign.target->span,
+                          "cannot assign to a struct with a `const` member", "this would overwrite it");
+                return out;
+            }
 
             if (expr->assign.op != TOKEN_EQUAL) {
                 // Compound assignment `t op= v` is valid when `t op v` is
@@ -1177,20 +1217,26 @@ static HirExpr *check_expr_kind(TypeChecker *tc, const AstExpr *expr) {
                 report_incomplete(tc, struct_ty, expr->member.object->span, "its members are not known here");
                 return out;
             }
-            HirField *matched_field = NULL;
-            for (int i = 0; i < sdef->field_count; i++) {
-                if (sdef->fields[i].name == expr->member.field) {
-                    matched_field = &sdef->fields[i];
-                    break;
-                }
-            }
-
+            HirField *matched_field = find_member(sdef, expr->member.field);
             if (!matched_field) {
                 char msg[256];
                 snprintf(msg, sizeof(msg), "no field `%s` on type `struct %s`",
                          expr->member.field, sdef->name);
                 diag_emit(tc->diag, DIAG_ERROR, expr->span, msg, "unknown field");
                 return out;
+            }
+
+            // Step into the anonymous members that hold it
+            while (!matched_field->name) {
+                HirExpr *inner = ARENA_NEW(tc->arena, HirExpr);
+                inner->kind = HIR_EXPR_FIELD;
+                inner->span = expr->span;
+                inner->type = member_type(tc, obj->type, matched_field);
+                inner->is_lvalue = obj->is_lvalue;
+                inner->field.base = obj;
+                inner->field.field = matched_field;
+                obj = inner;
+                matched_field = find_member(matched_field->type->struct_def, expr->member.field);
             }
 
             if (matched_field->bit_width) {
@@ -1201,7 +1247,7 @@ static HirExpr *check_expr_kind(TypeChecker *tc, const AstExpr *expr) {
             }
 
             out->kind = HIR_EXPR_FIELD;
-            out->type = matched_field->type;
+            out->type = member_type(tc, obj->type, matched_field);
             out->is_lvalue = obj->is_lvalue;
             out->field.base = obj;
             out->field.field = matched_field;
@@ -1446,14 +1492,15 @@ static HirExpr *check_expr_kind(TypeChecker *tc, const AstExpr *expr) {
                         report_incomplete(tc, ty, step->span, "its members are not known here");
                         return out;
                     }
-                    const HirField *field = NULL;
-                    for (int k = 0; k < ty->struct_def->field_count; k++) {
-                        if (ty->struct_def->fields[k].name == step->field) field = &ty->struct_def->fields[k];
-                    }
+                    const HirField *field = find_member(ty->struct_def, step->field);
                     if (!field) {
                         snprintf(msg, sizeof(msg), "no field `%s` on type `%s`", step->field, tbuf);
                         diag_emit(tc->diag, DIAG_ERROR, step->span, msg, "unknown field");
                         return out;
+                    }
+                    while (!field->name) {
+                        offset += (long long)field->offset;
+                        field = find_member(field->type->struct_def, step->field);
                     }
                     if (field->bit_width) {
                         snprintf(msg, sizeof(msg), "`offsetof` cannot be applied to bit-field `%s`", step->field);
@@ -1573,6 +1620,16 @@ static HirStmt *check_stmt(TypeChecker *tc, const AstStmt *stmt) {
                 diag_emit(tc->diag, DIAG_ERROR, stmt->span, msg, "redefined here");
             }
 
+            // In scope in its own initializer, as in `T *p = malloc(sizeof(*p))`
+            uint32_t id = tc->next_local_id++;
+            insert_symbol(tc, (Symbol){
+                .name = stmt->var_decl.name,
+                .kind = SYM_VAR,
+                .type = var_ty,
+                .local_id = id,
+                .span = stmt->span
+            });
+
             HirExpr *init_hir = NULL;
             if (stmt->var_decl.init) {
                 init_hir = check_expr(tc, stmt->var_decl.init);
@@ -1588,15 +1645,6 @@ static HirStmt *check_stmt(TypeChecker *tc, const AstStmt *stmt) {
                     init_hir = coerce_value(tc, init_hir, var_ty, stmt->var_decl.init->span);
                 }
             }
-
-            uint32_t id = tc->next_local_id++;
-            insert_symbol(tc, (Symbol){
-                .name = stmt->var_decl.name,
-                .kind = SYM_VAR,
-                .type = var_ty,
-                .local_id = id,
-                .span = stmt->span
-            });
 
             out->kind = HIR_STMT_LOCAL_DECL;
             out->local_decl.name = stmt->var_decl.name;
@@ -2081,6 +2129,45 @@ static int bit_field_width(TypeChecker *tc, const AstField *af, const HirType *f
     return (int)w;
 }
 
+// Reports a new member of `sdef` whose name is taken: `name`, or for an anonymous member
+// (`name` is NULL) any name inside its type `anon`, since those belong to `sdef` too
+static void check_duplicate_members(TypeChecker *tc, const HirStructDef *sdef, InternedStr name,
+                                    const HirType *anon, Span span) {
+    if (name) {
+        if (!find_member(sdef, name)) return;
+        char msg[160];
+        snprintf(msg, sizeof(msg), "duplicate member `%s`", name);
+        diag_emit(tc->diag, DIAG_ERROR, span, msg, "already declared in this struct");
+        return;
+    }
+    if (!anon || anon->kind != HIR_TY_STRUCT) return;   // An unnamed bit-field
+    for (int i = 0; i < anon->struct_def->field_count; i++) {
+        const HirField *f = &anon->struct_def->fields[i];
+        check_duplicate_members(tc, sdef, f->name, f->type, f->span);
+    }
+}
+
+// A flexible array member `T name[]`, field `f` of `d`: an array of length 0, whose
+// elements are whatever was allocated after the struct
+static HirType *flexible_array(TypeChecker *tc, const AstDecl *d, int f, bool has_others) {
+    const AstField *af = &d->struct_decl.fields[f];
+    const char *why = d->struct_decl.is_union                ? "not allowed in a union"
+                    : f + 1 < d->struct_decl.field_count     ? "it must be the last member"
+                    : !has_others                            ? "the struct needs another member before it"
+                                                             : NULL;
+    if (why) {
+        diag_emit(tc->diag, DIAG_ERROR, af->span, "an array needs a size here", why);
+        return tc->ty_error;
+    }
+    HirType *elem = resolve_ast_type(tc, af->type->array.elem, af->span);
+    if (elem->kind == HIR_TY_ERROR) return elem;
+    if (elem->kind == HIR_TY_VOID || is_incomplete(elem)) {
+        report_incomplete(tc, elem, af->span, "array elements need a complete type");
+        return tc->ty_error;
+    }
+    return make_array_type(tc->arena, elem, 0);
+}
+
 // Lays out struct or union `sdef` from its definition `d`, as gcc does on x86-64: each
 // member at the next multiple of its alignment, and each bit-field in the next bits
 // that do not cross a boundary of its type's size. Unnamed bit-fields are padding:
@@ -2095,7 +2182,12 @@ static void layout_struct(TypeChecker *tc, const AstDecl *d, HirStructDef *sdef)
 
     for (int f = 0; f < fcount; f++) {
         const AstField *af = &d->struct_decl.fields[f];
-        HirType *fty = resolve_ast_type(tc, af->type, af->span);
+        HirType *fty;
+        if (af->type->kind == TYPE_ARRAY && !af->type->array.length) {
+            fty = flexible_array(tc, d, f, n > 0);
+        } else {
+            fty = resolve_ast_type(tc, af->type, af->span);
+        }
         if (fty->kind == HIR_TY_ERROR) continue;
         if (fty->kind == HIR_TY_VOID || is_incomplete(fty)) {
             char tbuf[160], msg[256];
@@ -2105,13 +2197,8 @@ static void layout_struct(TypeChecker *tc, const AstDecl *d, HirStructDef *sdef)
             diag_emit(tc->diag, DIAG_ERROR, af->span, msg, "incomplete type");
             continue;
         }
-        for (int g = 0; g < n && af->name; g++) {
-            if (sdef->fields[g].name != af->name) continue;
-            char msg[160];
-            snprintf(msg, sizeof(msg), "duplicate member `%s`", af->name);
-            diag_emit(tc->diag, DIAG_ERROR, af->span, msg, "already declared in this struct");
-            break;
-        }
+        sdef->field_count = n;   // Those before this one
+        check_duplicate_members(tc, sdef, af->name, af->name ? NULL : fty, af->span);
 
         HirField hf = { .name = af->name, .type = fty, .span = af->span };
         if (af->bit_width) {
@@ -2645,7 +2732,7 @@ static void hir_print_expr(const HirExpr *e) {
             hir_print_expr(e->binary.rhs); printf(")"); break;
         case HIR_EXPR_FIELD:
             printf("("); hir_print_expr(e->field.base);
-            printf(".%s [offset +%zu]): %s", e->field.field->name, e->field.field->offset, ty_buf); break;
+            printf(".%s [offset +%zu]): %s", e->field.field->name ? e->field.field->name : "(anonymous)", e->field.field->offset, ty_buf); break;
         case HIR_EXPR_CALL:
             printf("%s(", e->call.func_name);
             for (int i = 0; i < e->call.arg_count; i++) {
@@ -2737,7 +2824,7 @@ void hir_print(const HirModule *mod) {
                 printf("  +%02zu: %s %s : %d (bits %d..%d)\n", fd->offset, ty_buf, fd->name,
                        fd->bit_width, fd->bit_offset, fd->bit_offset + fd->bit_width - 1);
             } else {
-                printf("  +%02zu: %s %s (size %zu)\n", fd->offset, ty_buf, fd->name, fd->type->size);
+                printf("  +%02zu: %s %s (size %zu)\n", fd->offset, ty_buf, fd->name ? fd->name : "(anonymous)", fd->type->size);
             }
         }
         printf("}\n\n");

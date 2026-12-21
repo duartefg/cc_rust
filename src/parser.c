@@ -415,8 +415,7 @@ static void parse_struct_or_union(Parser *p, AstType *type) {
         if (match(p, TOKEN_SEMICOLON)) {
             // `struct { union { ... }; };`: a C11 anonymous member
             if (fs.type->kind == TYPE_STRUCT && is_anonymous_tag(fs.type->struct_name)) {
-                parser_error_at(p, start, "anonymous struct and union members are not supported yet",
-                                "give this member a name");
+                ARENA_VEC_PUSH(p->arena, fields, AstField) = (AstField){ .type = fs.type, .span = start.span };
             } else {
                 parser_error_at(p, p->previous, "expected a member name", "expected identifier");
             }

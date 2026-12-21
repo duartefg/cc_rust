@@ -30,7 +30,7 @@ typedef enum {
 typedef struct HirType HirType;
 
 typedef struct {
-    InternedStr name;   // NULL for an unnamed bit-field
+    InternedStr name;   // NULL for an anonymous struct or union, whose members act as this struct's
     HirType *type;
     size_t offset;      // Byte offset inside the struct (a bit-field's storage unit)
     int bit_width;      // Bit-fields: their width, else 0

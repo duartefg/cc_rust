@@ -977,9 +977,10 @@ static void slot_table_add_fields(SlotTable *t, const HirType *ty, size_t base, 
     const HirStructDef *def = ty->struct_def;
     for (int i = 0; i < def->field_count; i++) {
         const HirField *f = &def->fields[i];
-        size_t len = strlen(prefix) + strlen(f->name) + 2;
+        const char *name = f->name ? f->name : "";   // An anonymous member adds no name
+        size_t len = strlen(prefix) + strlen(name) + 2;
         char *path = malloc(len);
-        snprintf(path, len, "%s.%s", prefix, f->name);
+        snprintf(path, len, "%s%s%s", prefix, f->name ? "." : "", name);
         if (f->type && f->type->kind == HIR_TY_POINTER) {
             if (t->n_slots == t->cap) {
                 t->cap *= 2;
@@ -1687,13 +1688,13 @@ static bool field_path(const HirType *ty, size_t off, const HirType *want, char 
         const HirField *f = &def->fields[i];
         size_t size = f->type ? f->type->size : 0;
         if (off < f->offset || off >= f->offset + (size ? size : 1)) continue;
-        if (f->offset == off && f->type == want) {
+        if (f->name && f->offset == off && f->type == want) {
             snprintf(buf, cap, ".%s", f->name);
             return true;
         }
         char sub[96];
         if (field_path(f->type, off - f->offset, want, sub, sizeof(sub))) {
-            snprintf(buf, cap, ".%s%s", f->name, sub);
+            snprintf(buf, cap, "%s%s%s", f->name ? "." : "", f->name ? f->name : "", sub);
             return true;
         }
     }
