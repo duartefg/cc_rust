@@ -75,6 +75,11 @@ typedef struct {
 } MacroSlot;
 
 typedef struct {
+    int pack;
+    InternedStr name;   // `#pragma pack(push, name)`, or NULL
+} PackEntry;
+
+typedef struct {
     Arena *arena;
     StringInterner *interner;
     DiagEngine *diag;
@@ -95,6 +100,8 @@ typedef struct {
     ArenaVec include_dirs;      // InternedStr: `-I` dirs, then the built-in and system dirs
     int first_system_dir;       // Where the built-in and system ones start in `include_dirs`
     ArenaVec once_files;        // InternedStr paths seen with `#pragma once`
+    int pack;                   // `#pragma pack(N)`: the largest alignment of struct members, or 0
+    ArenaVec pack_stack;        // PackEntry: what `#pragma pack(push)` saved
     ArenaVec command_line;      // char: `#define`/`#undef` lines from -D and -U
     bool started;
 
@@ -112,6 +119,9 @@ void pp_add_include_dir(Preprocessor *pp, const char *dir);
 void pp_define(Preprocessor *pp, const char *definition);
 void pp_undef(Preprocessor *pp, const char *name);
 Token pp_next_token(Preprocessor *pp);
+// The `#pragma pack` in effect for the tokens read so far: the largest alignment of struct
+// members, or 0 for none
+int pp_pack(const Preprocessor *pp);
 
 // The headers the compiler provides itself (stddef.h, stdarg.h, ...): NULL if `name` is not one
 const char *builtin_header(const char *name);

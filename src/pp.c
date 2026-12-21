@@ -613,7 +613,10 @@ static void finish_expansion(Preprocessor *pp, ArenaVec *out, Hideset *hs, const
     push_tokens(pp, toks, out->len);
 }
 
-// `_Pragma("...")`: pragmas do nothing here, so the operator is dropped
+static void pragma_pack(Preprocessor *pp, const char *args, Span span);
+static const char *skip_blanks(const char *s);
+
+// `_Pragma("...")`: only `pack` does something here; the operator is dropped
 static void expand_pragma_operator(Preprocessor *pp, const PPToken *name) {
     PPToken lparen = pp_read(pp);
     PPToken str = lparen.tok.type == TOKEN_LPAREN ? pp_read(pp) : lparen;
@@ -622,7 +625,17 @@ static void expand_pragma_operator(Preprocessor *pp, const PPToken *name) {
         if (rparen.is_sentinel || rparen.tok.type == TOKEN_EOF) push_token(pp, rparen);
         pp_error(pp, name->tok.span, "`_Pragma` takes a parenthesized string literal",
                  "expected `_Pragma(\"...\")`");
+        return;
     }
+    // `_Pragma("pack(push, 1)")`: the string without its quotes and escapes
+    ArenaVec text = {0};
+    for (int i = 1; i + 1 < str.tok.length; i++) {
+        if (str.tok.start[i] == '\\' && i + 2 < str.tok.length) i++;
+        ARENA_VEC_PUSH(pp->arena, text, char) = str.tok.start[i];
+    }
+    ARENA_VEC_PUSH(pp->arena, text, char) = '\0';
+    const char *s = skip_blanks(text.data);
+    if (strncmp(s, "pack", 4) == 0 && !isalnum((unsigned char)s[4]) && s[4] != '_') pragma_pack(pp, s + 4, name->tok.span);
 }
 
 static PPToken dynamic_token(Preprocessor *pp, const PPToken *name, TokenType type, const char *text) {
@@ -1369,6 +1382,81 @@ static void handle_line(Preprocessor *pp, Token directive, PPToken *first, bool 
     }
 }
 
+int pp_pack(const Preprocessor *pp) {
+    return pp->pack;
+}
+
+static const char *skip_blanks(const char *s) {
+    while (*s == ' ' || *s == '\t') s++;
+    return s;
+}
+
+// A word of `#pragma pack`'s arguments, or a number: its length
+static int pack_word(const char *s) {
+    int n = 0;
+    while (isalnum((unsigned char)s[n]) || s[n] == '_') n++;
+    return n;
+}
+
+// `#pragma pack(...)` with its arguments in `args`, as gcc reads them: `(N)`, `()`, `(push)`,
+// `(push, N)`, `(push, name, N)`, `(pop)` and `(pop, name)`. N is 1, 2, 4, 8 or 16.
+static void pragma_pack(Preprocessor *pp, const char *args, Span span) {
+    const char *s = skip_blanks(args), *problem = NULL;
+    if (*s != '(') {
+        pp_error(pp, span, "expected `(` after `#pragma pack`", "write `#pragma pack(N)`");
+        return;
+    }
+    s = skip_blanks(s + 1);
+    bool push = false, pop = false;
+    InternedStr name = NULL;
+    int value = -1;   // None given
+    for (int item = 0; *s && *s != ')' && !problem; item++) {
+        if (item > 0) {
+            if (*s != ',') { problem = "expected `,` or `)`"; break; }
+            s = skip_blanks(s + 1);
+        }
+        int len = pack_word(s);
+        if (len == 0) { problem = "expected a number or a name"; break; }
+        if (isdigit((unsigned char)*s)) {
+            if (value >= 0) { problem = "only one alignment can be given"; break; }
+            char *end;
+            long v = strtol(s, &end, 0);
+            if (end != s + len || (v != 1 && v != 2 && v != 4 && v != 8 && v != 16)) problem = "the alignment must be 1, 2, 4, 8 or 16";
+            value = (int)v;
+        } else if (item == 0 && len == 4 && memcmp(s, "push", 4) == 0) {
+            push = true;
+        } else if (item == 0 && len == 3 && memcmp(s, "pop", 3) == 0) {
+            pop = true;
+        } else if (item == 0 && len == 4 && memcmp(s, "show", 4) == 0) {
+            // Only prints the value in gcc
+        } else if (item == 1 && (push || pop)) {
+            name = intern_slice(pp->interner, s, (size_t)len);
+        } else {
+            problem = "expected `push`, `pop` or a number";
+        }
+        s = skip_blanks(s + len);
+    }
+    if (!problem && *s != ')') problem = "expected `)`";
+    if (!problem && pop && value >= 0) problem = "`pop` takes no alignment";
+    if (problem) {
+        pp_error(pp, span, "this `#pragma pack` is not understood", problem);
+        return;
+    }
+    if (push) {
+        ARENA_VEC_PUSH(pp->arena, pp->pack_stack, PackEntry) = (PackEntry){ pp->pack, name };
+        if (value >= 0) pp->pack = value;
+    } else if (pop) {
+        PackEntry *saved = pp->pack_stack.data;
+        size_t at = pp->pack_stack.len;
+        while (name && at > 0 && saved[at - 1].name != name) at--;   // Back to the one pushed with that name
+        if (at == 0) return;   // gcc only warns
+        pp->pack = saved[at - 1].pack;
+        pp->pack_stack.len = at - 1;
+    } else {
+        pp->pack = value > 0 ? value : 0;
+    }
+}
+
 static void handle_pragma(Preprocessor *pp, Token directive) {
     size_t n;
     PPToken *toks = read_line(pp, &n);
@@ -1376,10 +1464,14 @@ static void handle_pragma(Preprocessor *pp, Token directive) {
         ARENA_VEC_PUSH(pp->arena, pp->once_files, InternedStr) = pp->files[pp->file_top].path;
         return;
     }
-    // Packing changes struct layout, which would make it silently differ from gcc's
     if (n >= 1 && tok_is(toks[0].tok, "pack")) {
-        pp_error(pp, directive.span, "`#pragma pack` is not supported yet",
-                 "struct packing would change the layout");
+        ArenaVec text = {0};
+        for (size_t i = 1; i < n; i++) {
+            for (int c = 0; c < toks[i].tok.length; c++) ARENA_VEC_PUSH(pp->arena, text, char) = toks[i].tok.start[c];
+            ARENA_VEC_PUSH(pp->arena, text, char) = ' ';
+        }
+        ARENA_VEC_PUSH(pp->arena, text, char) = '\0';
+        pragma_pack(pp, text.data, directive.span);
     }
     // Every other pragma (`GCC diagnostic`, `GCC system_header`, ...) has no effect
 }

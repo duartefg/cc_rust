@@ -27,7 +27,8 @@ typedef enum {
     TYPE_ARRAY,
     TYPE_FUNCTION,     // `int (int, char *)`: only behind a pointer, or naming a function
     TYPE_TYPEDEF_NAME,
-    TYPE_TYPEOF        // `typeof(T)` or `typeof(expr)`
+    TYPE_TYPEOF,       // `typeof(T)` or `typeof(expr)`
+    TYPE_MODE          // `__attribute__((mode(HI)))` on a declaration: an arithmetic type of that size
 } AstTypeKind;
 
 struct AstExpr;
@@ -77,6 +78,11 @@ typedef struct AstType {
             struct AstExpr *expr;     // Never evaluated
             struct HirType *resolved; // Type of `expr`: set by the type checker on first use
         } type_of;                 // TYPE_TYPEOF
+        struct {
+            struct AstType *base;
+            int size;                 // In bytes: 1, 2, 4 or 8
+            bool is_float;            // `SF` or `DF`
+        } mode;                    // TYPE_MODE
         struct AstType *pointee;   // TYPE_POINTER
         struct {
             struct AstType *elem;
@@ -293,6 +299,7 @@ typedef struct AstStmt {
             AstExpr *init;            // May be an EXPR_INIT_LIST
             AstAttr *attrs;
             bool is_static;
+            bool is_extern;           // Declares a global variable or a function
         } var_decl;
 
         struct {
@@ -386,6 +393,7 @@ typedef struct AstDecl {
             int field_count;
             bool is_union;
             bool is_anonymous; // `struct { ... }`: `name` is made up
+            int pack;          // The `#pragma pack` at its `}`, for every member, or 0
             AstAttr *attrs;
         } struct_decl;
 
@@ -429,6 +437,7 @@ typedef struct {
     bool had_error;
     bool is_noreturn;   // The declaration being parsed has said so far that the function never returns
     bool has_volatile;  // `volatile` appeared in the declaration being parsed, or in a typedef
+    int mode;           // `mode(...)` in the attributes just read: size in bytes, -4 and -8 for SF and DF, or 0
     bool in_typedef;    // It appeared in a typedef, so any later function may use it
     bool panic_mode;
     unsigned long tokens_consumed;   // Lets error recovery loops check that they made progress

@@ -213,7 +213,7 @@ static bool is_attribute_start(Token tok) {
 // `aligned`. They are refused, not silently ignored.
 static const char *unsupported_attribute(Token name) {
     static const char *const names[] = {
-        "vector_size", "mode", "transparent_union", "ms_struct", "scalar_storage_order", "ms_abi"
+        "vector_size", "transparent_union", "ms_struct", "scalar_storage_order", "ms_abi"
     };
     for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
         char alternate[40];
@@ -224,6 +224,48 @@ static const char *unsupported_attribute(Token name) {
 }
 
 static AstExpr *parse_constant_operand(Parser *p);
+
+// `mode(HI)`: the type it is on becomes the integer or floating type of that machine mode.
+// Vector modes (`V4SF`) are not supported.
+static void parse_mode(Parser *p, Token name) {
+    if (!consume(p, TOKEN_LPAREN, "expected `(` after `mode`", "expected `(`")) return;
+    Token word = p->current;
+    if (!consume(p, TOKEN_IDENTIFIER, "expected a machine mode such as `SI`", "expected a mode")) return;
+    char mode[32];
+    int len = word.length;
+    const char *s = word.start;
+    if (len > 4 && s[0] == '_' && s[1] == '_' && s[len - 1] == '_' && s[len - 2] == '_') { s += 2; len -= 4; }
+    snprintf(mode, sizeof(mode), "%.*s", len < 31 ? len : 31, s);
+    static const struct { const char *name; int mode; } modes[] = {
+        { "QI", 1 }, { "byte", 1 }, { "HI", 2 }, { "SI", 4 }, { "DI", 8 }, { "word", 8 }, { "pointer", 8 },
+        { "unwind_word", 8 }, { "SF", -4 }, { "DF", -8 },
+    };
+    int found = 0;
+    for (size_t i = 0; i < sizeof(modes) / sizeof(modes[0]); i++) {
+        if (strcmp(mode, modes[i].name) == 0) found = modes[i].mode;
+    }
+    if (!found) {
+        char msg[96];
+        snprintf(msg, sizeof(msg), "`__attribute__((mode(%s)))` is not supported", mode);
+        parser_error_at(p, word, msg, mode[0] == 'V' ? "vector types are not supported" : "unknown or unsupported mode");
+    }
+    (void)name;
+    p->mode = found;
+    consume(p, TOKEN_RPAREN, "expected `)` after the mode", "expected `)`");
+}
+
+// `type` with the `mode` attribute read with it, if any: from `specs_mode`, or after its declarator
+static AstType *with_mode(Parser *p, AstType *type, int specs_mode) {
+    int mode = p->mode ? p->mode : specs_mode;
+    p->mode = 0;
+    if (!mode) return type;
+    AstType *t = ARENA_NEW(p->arena, AstType);
+    t->kind = TYPE_MODE;
+    t->mode.base = type;
+    t->mode.size = mode < 0 ? -mode : mode;
+    t->mode.is_float = mode < 0;
+    return t;
+}
 
 // One attribute inside `__attribute__((...))`. `packed` and `aligned` are added to
 // `attrs`; the others only give hints to gcc (`nonnull`, `format`, `nothrow`, ...).
@@ -244,6 +286,10 @@ static void parse_attribute(Parser *p, AstAttr **attrs) {
         return;
     }
     if (token_is(name, "noreturn") || token_is(name, "__noreturn__")) p->is_noreturn = true;
+    if (token_is(name, "mode") || token_is(name, "__mode__")) {
+        parse_mode(p, name);
+        return;
+    }
     const char *unsupported = unsupported_attribute(name);
     if (unsupported) {
         char msg[96];
@@ -430,6 +476,7 @@ typedef struct {
     Token storage_tok;  // The storage class or `typedef`, for diagnostics
     AstAttr *attrs;     // They apply to every name declared
     bool only_attributes;   // `__attribute__((fallthrough));` declares nothing
+    int mode;           // From a `mode` attribute among them, see Parser.mode
 } DeclSpecs;
 
 typedef enum {
@@ -522,6 +569,7 @@ static void parse_struct_or_union(Parser *p, AstType *type) {
             if (match(p, TOKEN_COLON)) width = parse_constant_operand(p);
             AstAttr *field_attrs = fs.attrs;
             parse_attributes(p, &field_attrs);
+            ftype = with_mode(p, ftype, fs.mode);
             ARENA_VEC_PUSH(p->arena, fields, AstField) = (AstField){
                 ftype, name.name, name.span, width, field_attrs
             };
@@ -529,6 +577,7 @@ static void parse_struct_or_union(Parser *p, AstType *type) {
         consume(p, TOKEN_SEMICOLON, "expected `;` after struct field", "expected `;`");
         ensure_progress(p, before);
     }
+    int pack = pp_pack(p->pp);   // In gcc, the one at the `}` counts for all members
     consume(p, TOKEN_RBRACE, is_union ? "expected `}` after union members" : "expected `}` after struct fields",
             "expected `}`");
     parse_attributes(p, &attrs);
@@ -542,6 +591,7 @@ static void parse_struct_or_union(Parser *p, AstType *type) {
     decl->struct_decl.is_union = is_union;
     decl->struct_decl.is_anonymous = anonymous;
     decl->struct_decl.attrs = attrs;
+    decl->struct_decl.pack = pack;
     ARENA_VEC_PUSH(p->arena, p->pending, AstDecl *) = decl;
 }
 
@@ -742,6 +792,8 @@ static void parse_decl_specs(Parser *p, DeclSpecs *specs) {
         type_from_words(p, &w, type);
     }
     type->is_const = is_const;
+    specs->mode = p->mode;
+    p->mode = 0;
 }
 
 static void parse_param_list(Parser *p, ArenaVec *params, bool *out_variadic) {
@@ -766,6 +818,7 @@ static void parse_param_list(Parser *p, ArenaVec *params, bool *out_variadic) {
         DeclName name = { .span = start };
         AstType *ptype = parse_declarator(p, ps.type, &name, DECLARATOR_EITHER);
         parse_attributes(p, &ps.attrs);
+        ptype = with_mode(p, ptype, ps.mode);
         refuse_aligned(p, ps.attrs, "a parameter");
         // `f(void)`: no parameters
         if (params->len == 0 && ptype->kind == TYPE_VOID && !name.name && check(p, TOKEN_RPAREN)) break;
@@ -1686,7 +1739,7 @@ static AstStmt *parse_local_declaration(Parser *p) {
     Span start_span = p->current.span;
     DeclSpecs specs;
     parse_decl_specs(p, &specs);
-    if (specs.is_typedef || specs.storage == STORAGE_EXTERN) {
+    if (specs.is_typedef) {
         char msg[128];
         snprintf(msg, sizeof(msg), "`%.*s` declarations inside functions are not supported yet",
                  specs.storage_tok.length, specs.storage_tok.start);
@@ -1702,6 +1755,7 @@ static AstStmt *parse_local_declaration(Parser *p) {
             AstType *type = parse_declarator(p, specs.type, &name, DECLARATOR_NAMED);
             AstAttr *attrs = specs.attrs;
             parse_attributes(p, &attrs);
+            type = with_mode(p, type, specs.mode);
             warn_ignored_attributes(p, attrs, true, PACKED_PLACEMENT);
             AstStmt *stmt = ARENA_NEW(p->arena, AstStmt);
             stmt->kind = STMT_VAR_DECL;
@@ -1710,6 +1764,7 @@ static AstStmt *parse_local_declaration(Parser *p) {
             stmt->var_decl.name = name.name;
             stmt->var_decl.attrs = attrs;
             stmt->var_decl.is_static = specs.storage == STORAGE_STATIC;
+            stmt->var_decl.is_extern = specs.storage == STORAGE_EXTERN;
             stmt->var_decl.init = match(p, TOKEN_EQUAL) ? parse_initializer(p) : NULL;
             if (name.name) ARENA_VEC_PUSH(p->arena, decls, AstStmt *) = stmt;
         } while (match(p, TOKEN_COMMA));
@@ -2004,6 +2059,7 @@ static void parse_external_declaration(Parser *p, ArenaVec *out) {
         InternedStr asm_name = parse_asm_label(p);
         AstAttr *attrs = specs.attrs;
         parse_attributes(p, &attrs);
+        type = with_mode(p, type, specs.mode);
         flush_pending(p, out);   // Structs defined in parameter lists
         if (!name.name) return;  // Reported by parse_declarator
 
@@ -2106,6 +2162,10 @@ static void print_type(const AstType *t) {
         case TYPE_STRUCT:       printf("%s %s", t->is_union ? "union" : "struct", t->struct_name); break;
         case TYPE_ENUM:         printf("enum %s", t->enum_def->tag ? t->enum_def->tag : "(anonymous)"); break;
         case TYPE_TYPEDEF_NAME: printf("%s", t->typedef_name); break;
+        case TYPE_MODE:
+            print_type(t->mode.base);
+            printf(" mode(%d%s)", t->mode.size, t->mode.is_float ? ", float" : "");
+            break;
         case TYPE_TYPEOF:
             printf("typeof(");
             if (t->type_of.type) print_type(t->type_of.type);
@@ -2326,7 +2386,7 @@ static void print_stmt(const AstStmt *s, int depth) {
             break;
         case STMT_VAR_DECL:
             print_indent(depth);
-            printf("VarDecl: %s", s->var_decl.is_static ? "static " : "");
+            printf("VarDecl: %s", s->var_decl.is_static ? "static " : s->var_decl.is_extern ? "extern " : "");
             print_type(s->var_decl.type);
             printf(" %s", s->var_decl.name);
             if (s->var_decl.init) {

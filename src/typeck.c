@@ -814,6 +814,25 @@ static HirType *resolve_ast_type(TypeChecker *tc, const AstType *ast_ty, Span sp
             }
             break;
 
+        case TYPE_MODE: {
+            HirType *of = resolve_ast_type(tc, ast_ty->mode.base, span);
+            if (of->kind == HIR_TY_ERROR) return of;
+            size_t size = (size_t)ast_ty->mode.size;
+            if (ast_ty->mode.is_float ? is_float_type(of) : is_integer_type(of) && of->kind != HIR_TY_BOOL) {
+                base = ast_ty->mode.is_float ? (size == 4 ? tc->ty_float : tc->ty_double)
+                     : int_type_of(tc, size == 1 ? HIR_TY_CHAR : size == 2 ? HIR_TY_SHORT : size == 4 ? HIR_TY_INT : HIR_TY_LONG,
+                                   of->is_unsigned);
+                if (of->is_const) base = const_type(tc, base);
+                return base;
+            }
+            char tbuf[128], msg[256];
+            format_type_name(of, tbuf, sizeof(tbuf));
+            snprintf(msg, sizeof(msg), "this `mode` needs %s type, not `%s`",
+                     ast_ty->mode.is_float ? "a floating" : "an integer", tbuf);
+            diag_emit(tc->diag, DIAG_ERROR, span, msg, "wrong type for the mode");
+            return tc->ty_error;
+        }
+
         case TYPE_TYPEOF:
             base = resolve_typeof(tc, ast_ty, span);
             if (base->kind == HIR_TY_ERROR) return base;
@@ -2653,6 +2672,81 @@ static Label *find_label(TypeChecker *tc, InternedStr name, Span span) {
     return &all[tc->labels.len - 1];
 }
 
+static HirFunction *declare_function(TypeChecker *tc, const AstDecl *d);
+static Symbol *find_in_scope(Scope *s, InternedStr name);
+static void report_conflicting_types(TypeChecker *tc, InternedStr name, const HirType *was,
+                                     const HirType *now, Span span);
+static bool types_equal_unsized(const HirType *a, const HirType *b);
+
+// Whether `ast` names a function type, as in `int f(int);` or `handler_fn on_exit;`
+static bool is_function_type(TypeChecker *tc, const AstType *ast, Span span) {
+    if (ast->kind == TYPE_FUNCTION) return true;
+    if (ast->kind != TYPE_TYPEDEF_NAME && ast->kind != TYPE_TYPEOF) return false;
+    return resolve_ast_type(tc, ast, span)->kind == HIR_TY_FUNC;
+}
+
+// `extern int count;` or `int f(int);` in a block: a name, in this block, for a global
+// variable or a function, which may be defined elsewhere
+static void declare_in_block(TypeChecker *tc, const AstStmt *stmt, bool is_unsized) {
+    InternedStr name = stmt->var_decl.name;
+    const AstType *ast = stmt->var_decl.type;
+    HirType *ty = is_unsized ? resolve_unsized_array(tc, ast, stmt->span) : resolve_ast_type(tc, ast, stmt->span);
+    if (ty->kind == HIR_TY_ERROR) return;
+    if (stmt->var_decl.init) {   // Still declared, so that its uses are not errors too
+        diag_emit(tc->diag, DIAG_ERROR, stmt->span, "an `extern` declaration in a block cannot have an initializer",
+                  "define the variable at file scope");
+    }
+    if (stmt->var_decl.is_static) {
+        diag_emit(tc->diag, DIAG_ERROR, stmt->span, "a function declared in a block cannot be `static`",
+                  "declare it at file scope");
+        return;
+    }
+    if (lookup_in_current_scope(tc, name)) {
+        char msg[128];
+        snprintf(msg, sizeof(msg), "redefinition of `%s` in the same scope", name);
+        diag_emit(tc->diag, DIAG_ERROR, stmt->span, msg, "redefined here");
+        return;
+    }
+    bool is_func = ty->kind == HIR_TY_FUNC;
+    Scope *file = tc->current_scope;
+    while (file->parent) file = file->parent;
+    Symbol *outer = find_in_scope(file, name);
+    if (outer && outer->kind == (is_func ? SYM_FUNC : SYM_VAR)) {
+        if (!types_equal(outer->type, ty) && (is_func || !types_equal_unsized(outer->type, ty))) {
+            report_conflicting_types(tc, name, outer->type, ty, stmt->span);
+            return;
+        }
+        Symbol same = *outer;
+        same.span = stmt->span;
+        insert_symbol(tc, same);
+        return;
+    }
+    if (outer) {
+        char msg[160];
+        snprintf(msg, sizeof(msg), "`%s` is declared at file scope as something else", name);
+        diag_emit(tc->diag, DIAG_ERROR, stmt->span, msg, "conflicting declaration");
+        return;
+    }
+    if (is_func) {   // Like a file-scope declaration, but it goes in this scope
+        AstDecl *d = ARENA_NEW(tc->arena, AstDecl);
+        d->name = name;
+        d->span = stmt->span;
+        d->storage = STORAGE_EXTERN;
+        if (ast->kind == TYPE_FUNCTION) {
+            d->kind = DECL_FUNCTION;
+            d->func.type = (AstType *)ast;
+        } else {
+            d->kind = DECL_VAR;
+            d->var.type = (AstType *)ast;
+        }
+        declare_function(tc, d);
+        return;
+    }
+    insert_symbol(tc, (Symbol){
+        .name = name, .kind = SYM_VAR, .type = ty, .is_global = true, .link_name = name, .span = stmt->span
+    });
+}
+
 static HirStmt *check_stmt(TypeChecker *tc, const AstStmt *stmt) {
     HirStmt *out = ARENA_NEW(tc->arena, HirStmt);
     out->span = stmt->span;
@@ -2676,7 +2770,14 @@ static HirStmt *check_stmt(TypeChecker *tc, const AstStmt *stmt) {
 
         case STMT_VAR_DECL: {
             const AstType *ast_ty = stmt->var_decl.type;
-            bool is_unsized = stmt->var_decl.init && ast_ty->kind == TYPE_ARRAY && !ast_ty->array.length;
+            bool is_unsized = (stmt->var_decl.init || stmt->var_decl.is_extern) && ast_ty->kind == TYPE_ARRAY &&
+                              !ast_ty->array.length;
+            if (stmt->var_decl.is_extern || is_function_type(tc, ast_ty, stmt->span)) {
+                declare_in_block(tc, stmt, is_unsized);
+                out->kind = HIR_STMT_BLOCK;   // Nothing to run
+                out->block.is_decl_group = true;
+                return out;
+            }
             HirType *var_ty = is_unsized ? resolve_unsized_array(tc, ast_ty, stmt->span)
                                          : resolve_ast_type(tc, ast_ty, stmt->span);
             var_ty = variable_type(tc, var_ty, stmt->var_decl.attrs);
@@ -3331,6 +3432,12 @@ static void layout_struct(TypeChecker *tc, const AstDecl *d, HirStructDef *sdef)
         size_t asked = largest_alignment(tc, af->attrs);
         size_t falign = packed ? 1 : fty->align;
         if (asked > falign) falign = asked;
+        // `#pragma pack(N)`: no member is aligned to more than N, even if `aligned` asks for it
+        size_t pack = (size_t)d->struct_decl.pack;
+        if (pack && falign > pack) falign = pack;
+        if (pack && asked > pack) asked = pack;
+        // Even in a packed struct, the type of a bit-field aligns the whole struct then
+        if (pack && af->bit_width && falign < (fty->align < pack ? fty->align : pack)) falign = fty->align < pack ? fty->align : pack;
 
         HirField hf = { .name = af->name, .type = fty, .span = af->span };
         if (af->bit_width) {
@@ -3341,9 +3448,12 @@ static void layout_struct(TypeChecker *tc, const AstDecl *d, HirStructDef *sdef)
                 if ((size_t)(w + 7) / 8 > largest) largest = (size_t)(w + 7) / 8;
             } else {
                 // An `aligned` typedef moves the boundaries, but not how many bytes may be spanned
-                size_t boundary = fty->align * 8;
+                // Under `#pragma pack(N)`, gcc lets a bit-field cross the boundaries of its type,
+                // and aligns its type to at most N
+                size_t boundary = (pack && fty->align > pack ? pack : fty->align) * 8;
                 if (asked) bits = align_up_sz(bits, asked * 8);
-                if (w == 0 || (!packed && (bits % boundary + (size_t)w + boundary - 1) / boundary > unit / boundary)) {
+                if (w == 0) boundary = fty->align * 8;   // `int : 0` aligns fully, whatever the pack
+                if (w == 0 || (!packed && !pack && (bits % boundary + (size_t)w + boundary - 1) / boundary > unit / boundary)) {
                     bits = align_up_sz(bits, boundary);
                 }
                 hf.offset = bits / unit * fty->size;
