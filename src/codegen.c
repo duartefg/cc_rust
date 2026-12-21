@@ -211,6 +211,7 @@ static void emit_string_bytes(FILE *out, const char *str) {
         else if (*p == '\t') fprintf(out, "\\t");
         else if (*p == '"') fprintf(out, "\\\"");
         else if (*p == '\\') fprintf(out, "\\\\");
+        else if ((unsigned char)*p < 0x20 || (unsigned char)*p >= 0x7f) fprintf(out, "\\%03o", (unsigned char)*p);
         else fputc(*p, out);
     }
     fprintf(out, "\"\n");

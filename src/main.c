@@ -16,12 +16,16 @@
 typedef struct {
     const char *input_file;
     const char *output_file;
+    bool preprocess_only; // -E
     bool emit_ast;
     bool emit_hir;
     bool emit_mir;
     bool emit_asm_only; // -S
     bool no_safety;     // --no-safety (bypass MIR borrow/safety errors)
     bool no_color;      // --no-color
+    // Preprocessor options in command-line order: "-I", "-D" or "-U", then the argument
+    const char *pp_flags[256][2];
+    int pp_flag_count;
 } CompilerOptions;
 
 static void print_usage(const char *prog) {
@@ -29,7 +33,11 @@ static void print_usage(const char *prog) {
         "Usage: %s <input.c> [options]\n\n"
         "Options:\n"
         "  -o <file>      Write output binary (or assembly with -S) to <file> (default: a.out)\n"
+        "  -E             Preprocess only; write the expanded tokens to stdout\n"
         "  -S             Compile only; emit x86_64 assembly (.s) and do not assemble/link\n"
+        "  -I <dir>       Search <dir> for #include files, before the system directories\n"
+        "  -D <name>[=v]  Define macro <name> as v (default 1)\n"
+        "  -U <name>      Undefine macro <name>\n"
         "  --emit-ast     Print parsed Abstract Syntax Tree and exit\n"
         "  --emit-hir     Print type-checked High-Level IR and exit\n"
         "  --emit-mir     Print Mid-Level IR Control Flow Graph and exit\n"
@@ -52,6 +60,25 @@ static bool parse_args(int argc, char **argv, CompilerOptions *opts) {
                 return false;
             }
             opts->output_file = argv[++i];
+        } else if (argv[i][0] == '-' && (argv[i][1] == 'I' || argv[i][1] == 'D' || argv[i][1] == 'U')) {
+            const char *flag = argv[i][1] == 'I' ? "-I" : argv[i][1] == 'D' ? "-D" : "-U";
+            const char *value = argv[i] + 2;
+            if (*value == '\0') {
+                if (i + 1 >= argc) {
+                    fprintf(stderr, "error: missing argument after `%s`\n", flag);
+                    return false;
+                }
+                value = argv[++i];
+            }
+            if (opts->pp_flag_count == (int)(sizeof(opts->pp_flags) / sizeof(opts->pp_flags[0]))) {
+                fprintf(stderr, "error: too many -I, -D and -U options\n");
+                return false;
+            }
+            opts->pp_flags[opts->pp_flag_count][0] = flag;
+            opts->pp_flags[opts->pp_flag_count][1] = value;
+            opts->pp_flag_count++;
+        } else if (strcmp(argv[i], "-E") == 0) {
+            opts->preprocess_only = true;
         } else if (strcmp(argv[i], "-S") == 0) {
             opts->emit_asm_only = true;
         } else if (strcmp(argv[i], "--emit-ast") == 0) {
@@ -106,6 +133,24 @@ static char *read_source_file(Arena *arena, const char *path) {
     return buf;
 }
 
+// -E: the tokens the parser would see. A token that starts a source line starts an
+// output line; a macro's expansion stays on the line of its call.
+static void print_preprocessed(Preprocessor *pp) {
+    bool line_empty = true;
+    for (;;) {
+        Token t = pp_next_token(pp);
+        if (t.type == TOKEN_EOF) break;
+        if (!line_empty && t.at_bol) {
+            putchar('\n');
+            line_empty = true;
+        }
+        if (!line_empty && t.has_space) putchar(' ');
+        printf("%.*s", t.length, t.start);
+        line_empty = false;
+    }
+    if (!line_empty) putchar('\n');
+}
+
 static int compile(int argc, char **argv) {
     CompilerOptions opts;
     if (!parse_args(argc, argv, &opts)) {
@@ -136,6 +181,21 @@ static int compile(int argc, char **argv) {
     // 1. Frontend: Lexing, Preprocessing & Parsing -> AST
     Preprocessor pp;
     pp_init(&pp, &ast_arena, &interner, &diag, opts.input_file, source);
+    for (int i = 0; i < opts.pp_flag_count; i++) {
+        const char *flag = opts.pp_flags[i][0], *value = opts.pp_flags[i][1];
+        if (strcmp(flag, "-I") == 0) {
+            pp_add_include_dir(&pp, value);
+        } else if (strcmp(flag, "-D") == 0) {
+            pp_define(&pp, value);
+        } else {
+            pp_undef(&pp, value);
+        }
+    }
+
+    if (opts.preprocess_only) {
+        print_preprocessed(&pp);
+        goto finish;
+    }
 
     Parser parser;
     parser_init(&parser, &pp, &ast_arena, &interner, &diag);
@@ -205,11 +265,13 @@ finish:
         fprintf(stderr, "error: aborting due to %d previous error(s)\n", diag.error_count);
     }
 
+    int status = diag.error_count > 0 ? 1 : 0;
+    diag_free(&diag);
     arena_free(&ast_arena);
     arena_free(&hir_arena);
     arena_free(&mir_arena);
     interner_free(&interner);
-    return diag.error_count > 0 ? 1 : 0;
+    return status;
 }
 
 // Every pass recurses once per level of nesting, up to PARSER_MAX_NESTING levels (an

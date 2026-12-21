@@ -48,6 +48,8 @@ typedef enum {
     TOKEN_UNSIGNED, TOKEN_VOID, TOKEN_VOLATILE, TOKEN_WHILE,
 
     // Control
+    TOKEN_OTHER,    // A character no other token starts with, like `\` or `@`: the
+                    // preprocessor can stringize it, the parser rejects it
     TOKEN_ERROR,
     TOKEN_EOF
 } TokenType;

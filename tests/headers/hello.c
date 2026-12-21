@@ -1,6 +1,6 @@
-// The usual hello world, with the system's own headers. Until the preprocessor can
-// read them, tests/headers.sh runs gcc's preprocessor first: this checks that the
-// parser and type checker accept everything those headers declare.
+// The usual hello world, with the system's own headers: compiled as it is (our
+// preprocessor reads glibc's headers) and, by tests/headers.sh, after gcc's
+// preprocessor, which takes the headers' GCC-only paths.
 #include <stdio.h>
 #include <string.h>
 

@@ -12,7 +12,7 @@ The compiler is built with `-std=c11`: standard C11, without GNU extensions. The
 - **C11 features the code depends on.** These won't compile as C99:
   - *anonymous unions* hold the per-kind payload of every AST, HIR and MIR node (`expr->binary.lhs` instead of `expr->u.binary.lhs`);
   - `_Alignof` and `max_align_t` let the arena allocator (`arena.h`) align every object correctly, so its allocations are not undefined behavior.
-- **Same language as its input.** The compiler accepts a subset of C, and is written in C, so its own source is a constant reference for the semantics it implements (struct layout, integer promotions, the varargs ABI). It is not self-hosting yet: it parses glibc's `<stdio.h>` and `<string.h>` once gcc has preprocessed them, but its own preprocessor cannot read system headers yet.
+- **Same language as its input.** The compiler accepts a subset of C, and is written in C, so its own source is a constant reference for the semantics it implements (struct layout, integer promotions, the varargs ABI). It is not self-hosting yet: it compiles programs that include glibc's `<stdio.h>`, `<stdlib.h>`, `<string.h>`, `<stdint.h>`, `<inttypes.h>` and other headers with its own preprocessor, but headers that declare an `enum` (`<ctype.h>`, `<math.h>`, `<unistd.h>`, `<signal.h>`) are not supported yet.
 
 What `-std=c11` does *not* mean: the language the compiler **accepts** is a C subset, not all of C11 (no `_Generic`, `_Atomic`, `_Alignas` or threads, for example).
 
@@ -43,7 +43,7 @@ What `-std=c11` does *not* mean: the language the compiler **accepts** is a C su
 
 | Stage | File | Input → Output | What it does |
 |---|---|---|---|
-| Preprocessor | `src/pp.c` | tokens → tokens | `#include`, `#define`, `#ifdef`; `<stdarg.h>` is built in |
+| Preprocessor | `src/pp.c` | tokens → tokens | `#include` with system search paths, macros with `#`, `##` and `...`, `#if` expressions; built-in `<stddef.h>`, `<stdarg.h>`, `<float.h>` |
 | Lexer | `src/lexer.c` | text → tokens | tracks source spans for diagnostics |
 | Parser | `src/parser.c` | tokens → AST | C declarators, Pratt expression parser, `typedef`s, `...`, `va_arg` |
 | Type checker | `src/typeck.c` | AST → HIR | types, struct layouts, numeric and `const` conversions, variadic promotion |
@@ -56,13 +56,19 @@ What `-std=c11` does *not* mean: the language the compiler **accepts** is a C su
 
 ### Stage details
 
-- **Lexer & Token-Stream Preprocessor (`lexer.c`, `pp.c`):** Handles `#include`, `#define` (object & function-like macros), `#ifdef`/`#ifndef`/`#else`/`#endif`, and tracks macro expansion `Span` origins.
+- **Lexer & Token-Stream Preprocessor (`lexer.c`, `pp.c`):** A C11 preprocessor that reads glibc's headers unmodified, and tracks macro expansion `Span` origins for diagnostics.
+  - Macros: object-like and function-like, `#` and `##` (with placemarkers for empty arguments), `...` and `__VA_ARGS__`, GNU `args...` and `, ## __VA_ARGS__`. Expansion follows the standard's rescanning rules, using hidesets (Prosser's algorithm): arguments are expanded before substitution, except next to `#` and `##`, and a macro is never expanded inside its own expansion. `tests/pp/expansion.c` checks the C11 examples and corner cases token for token against `gcc -E`.
+  - Conditionals: `#if`/`#elif` evaluate integer expressions with `intmax_t`/`uintmax_t` arithmetic, `defined`, character constants, short-circuit `&&`, `||` and `?:` (`1 || 1/0` is fine), and `__has_include`. Also `#ifdef`, `#ifndef`, `#else` and `#endif`, with errors for unterminated or unmatched ones.
+  - `#include "..."` searches the including file's directory first; then `"..."` and `<...>` search the `-I` directories, the compiler's own headers, `/usr/local/include`, `/usr/include/x86_64-linux-gnu` (where it exists) and `/usr/include`. `#include_next`, `#include MACRO` and `#pragma once` work. The compiler provides the headers that come with gcc rather than with the C library: `<stddef.h>`, `<stdarg.h>`, `<stdbool.h>`, `<float.h>`, `<iso646.h>` and `<stdnoreturn.h>` (`src/builtin_headers.c`).
+  - cc_rust does not claim to be GCC (`__GNUC__` is not defined), so glibc's headers take their plain-C paths: `__attribute__` is defined away and few GNU extensions are left. It predefines `__STDC__`, `__STDC_VERSION__` (`201112L`), `__x86_64__`, `__linux__`, `__LP64__`, the `__SIZEOF_*__` and `__*_MAX__` macros and `__CC_RUST__`, plus `__FILE__`, `__LINE__`, `__COUNTER__`, `__DATE__` and `__TIME__`.
+  - `#error`, `#warning`, `#line` (and gcc's `# 12 "file"` line markers) and `_Pragma` are supported; `#pragma` is ignored except `once` and `pack`, which is an error since it would change struct layouts.
 - **Arena Allocator & String Interner (`arena.c`):** Chunked bump-pointer memory management paired with FNV-1a string interning for $O(1)$ identifier equality.
 - **Diagnostic Engine (`diag.c`):** `rustc`-style ANSI terminal diagnostics with underlined source snippets and macro expansion traces.
-- **Recursive-Descent + Pratt Parser (`parser.c`):** Parses functions, structs, `typedef` aliases, the integer types `char`, `short`, `int` and `long` (`long long` is the same 64-bit type), each `signed` or `unsigned`, with their specifiers in any order (`unsigned long int`, `long unsigned`), fixed-size arrays (sized by any constant expression, such as `char buf[2 * sizeof(long)]`), pointers, `for`/`while`/`if`/`else`/`switch`/`case` control flow with `break`/`continue`, char literals (with `\x` hex and octal escapes), integer literals with `u`/`l`/`ul`/`ll` suffixes, explicit casts `(T)expr`, `sizeof(T)` / `sizeof expr`, global variables, and full C operator precedence, including bitwise `& | ^ ~`, shifts `<< >>`, and every compound assignment (`+= -= *= /= %= &= |= ^= <<= >>=`). Variadic functions can be declared, defined, and called (`int printf(const char *fmt, ...)`), with built-in `va_list`, `va_start`, `va_arg`, `va_end`, and `va_copy`; `#include <stdarg.h>` is accepted but not required.
+- **Recursive-Descent + Pratt Parser (`parser.c`):** Parses functions, structs, `typedef` aliases, the integer types `char`, `short`, `int` and `long` (`long long` is the same 64-bit type), each `signed` or `unsigned`, with their specifiers in any order (`unsigned long int`, `long unsigned`), fixed-size arrays (sized by any constant expression, such as `char buf[2 * sizeof(long)]`), pointers, `for`/`while`/`if`/`else`/`switch`/`case` control flow with `break`/`continue`, char and string literals with every C escape (`\x` hex and octal included), adjacent string literals joined into one (`"%" PRId64`), integer literals with `u`/`l`/`ul`/`ll` suffixes (any other suffix is an error), explicit casts `(T)expr`, `sizeof(T)` / `sizeof expr`, `offsetof` (`__builtin_offsetof`, also with nested designators like `in[1].d`), global variables, and full C operator precedence, including bitwise `& | ^ ~`, shifts `<< >>`, and every compound assignment (`+= -= *= /= %= &= |= ^= <<= >>=`). Variadic functions can be declared, defined, and called (`int printf(const char *fmt, ...)`), with built-in `va_list`, `va_start`, `va_arg`, `va_end`, and `va_copy`; `#include <stdarg.h>` is accepted but not required.
   - Declarations use C's full declarator syntax, so `int *(*fp)(char)`, `char (*row)[4]` and `void (*handlers[3])(int)` parse as in C, and one declaration can declare several names (`int a = 1, *p, buf[8];`), at file scope and in functions. Parameters can be unnamed in prototypes (`int f(int, char *);`), and array or function parameters become pointers (`char s[20]` is `char *s`). Inside functions, `static`, `extern` and `typedef` declarations are not supported yet.
   - `extern`, `static`, `union`, and struct or union definitions inside another declaration (`typedef struct { ... } T;`, `struct Outer { struct Inner { ... } in; };`, `struct T;` forward declarations). A struct that is never defined can still be pointed to; using its size or members is an error (``struct T` is an incomplete type``).
   - GNU extensions found in glibc headers: `__attribute__((...))` is skipped, except attributes that change a type's layout (`packed`, `aligned`, `vector_size`, `mode`), which are errors rather than silently ignored. `__asm__("name")` after a function declaration sets the symbol it links to, as glibc does to map `scanf` to `__isoc23_scanf`. `restrict`, `__restrict`, `inline`, `volatile` and `__extension__` are accepted; volatile accesses already go to memory, as every access does. `__builtin_va_list` is `va_list`.
+  - `long double` can be declared, with gcc's size and alignment (16 bytes), so prototypes, typedefs and struct members that use it compile. Computing a `long double` value, a variable of that type, or an `L`-suffixed floating constant is an error for now.
   - Function types can be declared, and pointers to functions stored, compared and passed, but not called yet, and a function's name cannot be used as a value. Bit-fields are laid out exactly as gcc does on x86-64 (checked against gcc on hundreds of random structs), so structs like glibc's `FILE` have the right size, but reading or writing a bit-field is an error for now.
 - **HIR & Type Checker (`typeck.c`):** Resolves struct byte layouts and alignment, array-to-pointer decay, scoped symbol tables, and type safety, and rejects non-integer operands for `%`, bitwise operators, and shifts. Pointers are truth values, as in C: `!p`, `p && q` and `p || q` are allowed. C's implicit numeric conversions (mixed integer/`float`/`double` arithmetic, assignments, arguments, and returns) become explicit cast nodes visible in `--emit-hir`.
   - Integers follow C's rules on x86-64 (LP64): `short` is 16 bits, `int` 32, `long` 64, and plain `char` is signed. The integer promotions turn `char` and `short` (signed or not) into `int`, and the usual arithmetic conversions pick the common type, so `-1 < 0u` is false, `-1 < 0UL` is false, and `-1L < 1u` is true. Shifts take the promoted left operand's type. An integer literal gets the first type its value fits in, as in C: `2147483648` is a `long`, `0xFFFFFFFF` an `unsigned int`, and `10u` an `unsigned int`. A character constant is an `int`, so `'\xff'` is -1. Unsigned arithmetic wraps; division, `%`, `>>` and comparisons are unsigned when the operand type is.
@@ -116,6 +122,10 @@ make
 |---|---|
 | `-o <file>` | Write the binary (or the assembly, with `-S`) to `<file>`. Default: `a.out` |
 | `-S` | Emit x86-64 assembly only; do not assemble or link |
+| `-E` | Preprocess only: print the expanded tokens to stdout |
+| `-I <dir>` | Search `<dir>` for `#include` files, before the system directories |
+| `-D <name>[=value]` | Define a macro (the value defaults to `1`) |
+| `-U <name>` | Undefine a macro |
 | `--emit-ast` | Print the parsed AST and exit |
 | `--emit-hir` | Print the type-checked HIR and exit |
 | `--emit-mir` | Print the MIR control-flow graph, after drop elaboration, and exit |
@@ -123,7 +133,7 @@ make
 | `--no-color` | Print diagnostics without ANSI colors |
 | `-h`, `--help` | Show the usage message |
 
-One input file is compiled per run. Linking uses `gcc`, so programs can call libc. No libc headers are bundled: declare the functions you use (for example `int printf(const char *fmt, ...);` or `void *malloc(unsigned long size);`). `#include <stdarg.h>` is accepted and built in.
+One input file is compiled per run. Linking uses `gcc`, so programs can call libc, and `#include <stdio.h>` reads the system's own C library headers (see the preprocessor above for what is supported). `va_list`, `va_start` and the rest of `<stdarg.h>` are built in, so including it is optional.
 
 ### Make targets
 
@@ -158,7 +168,7 @@ Safety checker tests are data-driven:
 
 To add a case, drop a new file into either directory.
 
-`tests/limits.py` generates programs far larger than any fixed-size table the compiler once had: 600-statement blocks, 400 functions, 150-field structs, 60 parameters, 200 `case` labels, 300 heap locals in one scope, 100 nested loops, 300 typedefs, macros with 50 parameters or arguments of 1,200 tokens, and 150 nested `#ifndef`s. Each must exit with the same status as its gcc build. The two depth limits that remain, 256 nested `#include`s or macro expansions, must be reported as errors.
+`tests/limits.py` generates programs far larger than any fixed-size table the compiler once had: 600-statement blocks, 400 functions, 150-field structs, 60 parameters, 200 `case` labels, 300 heap locals in one scope, 100 nested loops, 300 typedefs, macros with 50 parameters or arguments of 1,200 tokens, and 150 nested `#ifndef`s. Each must exit with the same status as its gcc build. The two depth limits that remain, 200 nested `#include`s and 256 nested macro expansions, must be reported as errors.
 
 Nesting is limited to 10,000 levels: parentheses, nested statements, the height of an expression (a chain like `1 + 1 + ... + 1` is as tall as it is long), and pointer levels in one type. Every pass recurses once per level, so the compiler runs on a thread with a 512 MB stack, which is reserved but only touched as deep code needs it. Deeper input is reported as ``code is nested too deeply`` instead of crashing the compiler. `tests/limits.py` compiles code nested 9,900 levels deep in each of these ways, matching gcc, and checks that 10,100 levels and 200,000 parentheses are rejected with that single error.
 
@@ -175,7 +185,7 @@ python3 tests/fuzz/gen.py 1234        # print the program for a failing seed
 
 Failing fuzz programs are kept in `build/fuzz/fail_SEED.c`.
 
-`tests/headers/*.c` include the system's own headers (`#include <stdio.h>`). `tests/headers.sh` runs them through `gcc -E -P` first, since our preprocessor cannot read system headers yet, then compares the result against gcc like the other differential tests.
+`tests/headers/*.c` include the system's own headers (`<stdio.h>`, `<stdlib.h>`, `<inttypes.h>`, ...) and are compared against gcc the same way. `tests/headers.sh` also compiles `hello.c` after `gcc -E -P`, which takes the headers' GCC-only paths (`__attribute__`, `__asm__` labels), to keep the parser able to read them. `tests/pp.sh` compares `cc_rust -E` with `gcc -E` token for token on `tests/pp/*.c`, and `tests/diff/preprocessor.c` checks macro results, `#if` arithmetic and the predefined macros at run time.
 
 ## Examples
 
@@ -183,10 +193,10 @@ Every diagnostic below is real compiler output (`--no-color`).
 
 ### Hello, world!
 
-[`examples/hello.c`](examples/hello.c). There are no libc headers, so `printf` is declared by hand:
+[`examples/hello.c`](examples/hello.c), with the system's `<stdio.h>`:
 
 ```c
-int printf(const char *fmt, ...);
+#include <stdio.h>
 
 int main() {
     printf("Hello, world!\n");

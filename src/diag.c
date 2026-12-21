@@ -1,5 +1,6 @@
 #include "diag.h"
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #define ANSI_RESET   "\033[0m"
@@ -22,11 +23,22 @@ void diag_register_source(DiagEngine *diag, InternedStr filename, const char *so
             return;
         }
     }
-    if (diag->file_count < DIAG_MAX_SOURCES) {
-        diag->files[diag->file_count].filename = filename;
-        diag->files[diag->file_count].source = source;
-        diag->file_count++;
+    if (diag->file_count == diag->file_cap) {
+        int cap = diag->file_cap ? diag->file_cap * 2 : 32;
+        SourceFile *grown = realloc(diag->files, sizeof(SourceFile) * (size_t)cap);
+        if (!grown) return;   // Diagnostics for this file will lack a source snippet
+        diag->files = grown;
+        diag->file_cap = cap;
     }
+    diag->files[diag->file_count].filename = filename;
+    diag->files[diag->file_count].source = source;
+    diag->file_count++;
+}
+
+void diag_free(DiagEngine *diag) {
+    free(diag->files);
+    diag->files = NULL;
+    diag->file_count = diag->file_cap = 0;
 }
 
 static const char *diag_find_source(const DiagEngine *diag, const char *filename) {

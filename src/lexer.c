@@ -53,6 +53,8 @@ bool lexer_skip_whitespace(Lexer *lexer) {
             case ' ':
             case '\r':
             case '\t':
+            case '\f':
+            case '\v':
                 lexer->has_space = true;
                 advance(lexer);
                 break;
@@ -215,39 +217,32 @@ static Token identifier(Lexer *lexer) {
     return make_token(lexer, identifier_type(lexer));
 }
 
+// A preprocessing number (C11 6.4.8): digits, letters, `_` and `.`, and a sign right
+// after an exponent letter. `1_x` and `0x1e+1` are each one token; the parser decides
+// whether it is a valid constant.
 static Token number(Lexer *lexer) {
-    if (lexer->start[0] == '0' && (peek(lexer) == 'x' || peek(lexer) == 'X')) {
-        advance(lexer);
-        while (isxdigit((unsigned char)peek(lexer))) advance(lexer);
-    } else if (lexer->start[0] == '0' && (peek(lexer) == 'b' || peek(lexer) == 'B')) {
-        advance(lexer);
-        while (peek(lexer) == '0' || peek(lexer) == '1') advance(lexer);
-    } else {
-        while (isdigit((unsigned char)peek(lexer))) advance(lexer);
-        if (peek(lexer) == '.' && isdigit((unsigned char)peek_next(lexer))) {
+    for (;;) {
+        char c = peek(lexer);
+        char prev = lexer->current[-1];
+        if ((c == '+' || c == '-') && (prev == 'e' || prev == 'E' || prev == 'p' || prev == 'P')) {
             advance(lexer);
-            while (isdigit((unsigned char)peek(lexer))) advance(lexer);
-        }
-        if (peek(lexer) == 'e' || peek(lexer) == 'E') {
+        } else if (isalnum((unsigned char)c) || c == '_' || c == '.') {
             advance(lexer);
-            if (peek(lexer) == '+' || peek(lexer) == '-') advance(lexer);
-            while (isdigit((unsigned char)peek(lexer))) advance(lexer);
+        } else {
+            break;
         }
-    }
-
-    while (peek(lexer) != '\0' && strchr("uUlLfF", peek(lexer))) {
-        advance(lexer);
     }
     return make_token(lexer, TOKEN_NUMBER);
 }
 
 static Token string_literal(Lexer *lexer) {
-    while (peek(lexer) != '"' && !is_at_end(lexer)) {
-        if (peek(lexer) == '\n') lexer->line++;
+    // A string ends at its line (a `\` line continuation inside it is allowed)
+    while (peek(lexer) != '"' && peek(lexer) != '\n' && !is_at_end(lexer)) {
+        if (peek(lexer) == '\\' && peek_next(lexer) == '\n') lexer->line++;
         if (peek(lexer) == '\\' && peek_next(lexer) != '\0') advance(lexer);
         advance(lexer);
     }
-    if (is_at_end(lexer)) return error_token(lexer, "Unterminated string literal.");
+    if (peek(lexer) != '"') return error_token(lexer, "Unterminated string literal.");
     advance(lexer);
     return make_token(lexer, TOKEN_STRING);
 }
@@ -295,6 +290,7 @@ Token lexer_next_token(Lexer *lexer) {
         case '\'': return char_literal(lexer);
         case '#': return make_token(lexer, match(lexer, '#') ? TOKEN_HASH_HASH : TOKEN_HASH);
         case '.':
+            if (isdigit((unsigned char)peek(lexer))) return number(lexer);
             if (peek(lexer) == '.' && peek_next(lexer) == '.') {
                 advance(lexer);
                 advance(lexer);
@@ -332,5 +328,7 @@ Token lexer_next_token(Lexer *lexer) {
             return make_token(lexer, match(lexer, '=') ? TOKEN_GT_EQUAL : TOKEN_GT);
     }
 
-    return error_token(lexer, "Unexpected character.");
+    // Any other character is a token of its own (C11 6.4p1), with UTF-8 continuation bytes
+    while (((unsigned char)c & 0xc0) == 0xc0 && ((unsigned char)peek(lexer) & 0xc0) == 0x80) advance(lexer);
+    return make_token(lexer, TOKEN_OTHER);
 }

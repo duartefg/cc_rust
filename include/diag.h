@@ -5,8 +5,6 @@
 #include "lexer.h"
 #include <stdbool.h>
 
-#define DIAG_MAX_SOURCES 128
-
 typedef enum {
     DIAG_ERROR,
     DIAG_WARNING,
@@ -19,14 +17,16 @@ typedef struct {
 } SourceFile;
 
 typedef struct {
-    SourceFile files[DIAG_MAX_SOURCES];
+    SourceFile *files;      // Every file read: the source, its headers and the built-in text
     int file_count;
+    int file_cap;
     int error_count;
     int warning_count;
     bool use_color;
 } DiagEngine;
 
 void diag_init(DiagEngine *diag, bool use_color);
+void diag_free(DiagEngine *diag);
 void diag_register_source(DiagEngine *diag, InternedStr filename, const char *source);
 void diag_emit(DiagEngine *diag, DiagLevel level, Span span,
                const char *message, const char *label);

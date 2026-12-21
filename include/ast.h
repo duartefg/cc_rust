@@ -19,6 +19,7 @@ typedef enum {
     TYPE_LONG,         // `long` and `long long`: both 64 bits on x86_64
     TYPE_FLOAT,
     TYPE_DOUBLE,
+    TYPE_LONG_DOUBLE,
     TYPE_STRUCT,       // `struct T` or `union T`
     TYPE_POINTER,
     TYPE_ARRAY,
@@ -71,8 +72,16 @@ typedef enum {
     EXPR_INDEX,       // arr[idx]
     EXPR_VA_ARG,      // va_arg(ap, T)
     EXPR_CAST,        // (T)expr
-    EXPR_SIZEOF       // sizeof(T) or sizeof expr
+    EXPR_SIZEOF,      // sizeof(T) or sizeof expr
+    EXPR_OFFSETOF     // __builtin_offsetof(T, member.designator[3])
 } AstExprKind;
+
+// One step of an offsetof member designator: `.field` or `[index]`
+typedef struct {
+    InternedStr field;             // NULL for `[index]`
+    struct AstExpr *index;
+    Span span;
+} AstOffsetofStep;
 
 // Suffix and base of an integer literal, which pick its type (C11 6.4.4.1)
 #define INT_LIT_UNSIGNED 1   // `u` / `U` suffix
@@ -144,6 +153,12 @@ typedef struct AstExpr {
             struct AstType *type;     // `sizeof(T)`; NULL for `sizeof expr`
             struct AstExpr *operand;  // `sizeof expr`, never evaluated
         } size_of;
+
+        struct {
+            struct AstType *type;
+            AstOffsetofStep *steps;   // The first is always a field
+            int step_count;
+        } offset_of;
     };
 } AstExpr;
 

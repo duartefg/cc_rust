@@ -20,6 +20,7 @@ typedef enum {
     HIR_TY_LONG,
     HIR_TY_FLOAT,
     HIR_TY_DOUBLE,
+    HIR_TY_LONG_DOUBLE, // Declarations only: no value of it can be computed yet
     HIR_TY_POINTER,
     HIR_TY_ARRAY,
     HIR_TY_STRUCT,  // A struct or a union

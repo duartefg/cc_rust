@@ -13,12 +13,18 @@
 static Token next_token(Parser *p) {
     for (;;) {
         Token tok = pp_next_token(p->pp);
-        if (tok.type != TOKEN_ERROR) return tok;
+        if (tok.type != TOKEN_ERROR && tok.type != TOKEN_OTHER) return tok;
 
         if (!p->panic_mode) {
             p->panic_mode = true;
             p->had_error = true;
-            diag_emit(p->diag, DIAG_ERROR, tok.span, tok.start, "lexical error");
+            if (tok.type == TOKEN_OTHER) {
+                char msg[64];
+                snprintf(msg, sizeof(msg), "stray `%.*s` in program", tok.length, tok.start);
+                diag_emit(p->diag, DIAG_ERROR, tok.span, msg, "unexpected character");
+            } else {
+                diag_emit(p->diag, DIAG_ERROR, tok.span, tok.start, "lexical error");
+            }
         }
     }
 }
@@ -303,10 +309,11 @@ static bool type_from_words(Parser *p, const TypeSpecWords *w, AstType *type) {
         bad = "duplicate type specifier";
     } else if (w->n_signed && w->n_unsigned) {
         bad = "a type cannot be both `signed` and `unsigned`";
-    } else if (w->n_double && w->n_long) {
-        bad = "`long double` is not supported";
+    } else if (w->n_double && w->n_long > 1) {
+        bad = "`long long double` is not a type";
     } else if (w->n_other + w->n_void + w->n_float + w->n_double > 1 ||
-               ((w->n_other || w->n_void || w->n_float || w->n_double) && (sign || ints))) {
+               ((w->n_other || w->n_void || w->n_float) && (sign || ints)) ||
+               (w->n_double && (sign || w->n_short || w->n_int || w->n_char))) {
         bad = "these type specifiers cannot be combined";
     } else if (w->n_char && (w->n_short || w->n_long || w->n_int)) {
         bad = "`char` cannot be combined with `short`, `long` or `int`";
@@ -321,7 +328,7 @@ static bool type_from_words(Parser *p, const TypeSpecWords *w, AstType *type) {
 
     if (w->n_void)        type->kind = TYPE_VOID;
     else if (w->n_float)  type->kind = TYPE_FLOAT;
-    else if (w->n_double) type->kind = TYPE_DOUBLE;
+    else if (w->n_double) type->kind = w->n_long ? TYPE_LONG_DOUBLE : TYPE_DOUBLE;
     else if (w->n_char)   type->kind = TYPE_CHAR;
     else if (w->n_short)  type->kind = TYPE_SHORT;
     else if (w->n_long)   type->kind = TYPE_LONG;   // `long long` is the same 64-bit type
@@ -747,6 +754,91 @@ static AstExpr *parse_expression(Parser *p) {
 }
 
 // The value of a character constant's token, e.g. `'a'`, `'\n'`, `'\xff'` or `'\033'`
+// A number token is a floating constant if it has a `.` or an exponent (`e`, or `p`
+// in hex)
+static bool number_is_float(Token tok) {
+    bool is_hex = tok.length > 1 && tok.start[0] == '0' && (tok.start[1] == 'x' || tok.start[1] == 'X');
+    for (int i = 0; i < tok.length; i++) {
+        char c = tok.start[i];
+        if (c == '.') return true;
+        if (!is_hex && (c == 'e' || c == 'E')) return true;
+        if (is_hex && (c == 'p' || c == 'P')) return true;
+    }
+    return false;
+}
+
+static bool copy_number(Parser *p, Token tok, char *buf, size_t cap) {
+    if ((size_t)tok.length >= cap) {
+        parser_error_at(p, tok, "numeric constant is too long", "too many characters");
+        buf[0] = '0';
+        buf[1] = '\0';
+        return false;
+    }
+    memcpy(buf, tok.start, (size_t)tok.length);
+    buf[tok.length] = '\0';
+    return true;
+}
+
+static void invalid_suffix(Parser *p, Token tok, const char *suffix, const char *kind) {
+    char msg[160];
+    snprintf(msg, sizeof(msg), "invalid suffix `%.40s` on %s constant", suffix, kind);
+    parser_error_at(p, tok, msg, "not a valid number");
+}
+
+// The value of integer constant `tok`, with its suffix as INT_LIT_* bits in `flags`
+static long long parse_int_literal(Parser *p, Token tok, int *flags) {
+    char buf[128];
+    *flags = 0;
+    if (!copy_number(p, tok, buf, sizeof(buf))) return 0;
+    bool is_bin = buf[0] == '0' && (buf[1] == 'b' || buf[1] == 'B');
+    char *end = NULL;
+    errno = 0;
+    unsigned long long v = is_bin ? strtoull(buf + 2, &end, 2) : strtoull(buf, &end, 0);
+    if ((is_bin && end == buf + 2) || ((buf[1] == 'x' || buf[1] == 'X') && end == buf + 1)) {
+        invalid_suffix(p, tok, buf + 1, "integer");   // `0x` or `0b` with no digits
+        return 0;
+    }
+    if (errno == ERANGE) {
+        parser_error_at(p, tok, "integer literal is too large", "does not fit in `unsigned long`");
+    }
+    if (buf[0] == '0' && buf[1] != '\0') *flags |= INT_LIT_NOT_DEC;
+
+    // `u`, `l`/`ll` (same case twice) in either order
+    const char *s = end;
+    bool is_unsigned = false;
+    int longs = 0;
+    for (int part = 0; part < 2; part++) {
+        if (!is_unsigned && (*s == 'u' || *s == 'U')) {
+            is_unsigned = true;
+            s++;
+        } else if (longs == 0 && (*s == 'l' || *s == 'L')) {
+            longs = s[1] == s[0] ? 2 : 1;
+            s += longs;
+        }
+    }
+    if (*s != '\0') {
+        invalid_suffix(p, tok, end, "integer");
+        return 0;
+    }
+    if (is_unsigned) *flags |= INT_LIT_UNSIGNED;
+    if (longs > 0) *flags |= INT_LIT_LONG;
+    return (long long)v;
+}
+
+static double parse_float_literal(Parser *p, Token tok) {
+    char buf[128];
+    if (!copy_number(p, tok, buf, sizeof(buf))) return 0;
+    char *end = NULL;
+    double v = strtod(buf, &end);
+    if ((end[0] == 'f' || end[0] == 'F') && end[1] == '\0') return v;
+    if ((end[0] == 'l' || end[0] == 'L') && end[1] == '\0') {
+        parser_error_at(p, tok, "`long double` constants are not supported yet", "`L` suffix");
+        return v;
+    }
+    if (end[0] != '\0') invalid_suffix(p, tok, end, "floating");
+    return v;
+}
+
 static char decode_char_token(Token tok) {
     if (tok.length >= 4 && tok.start[1] == '\\') {
         const char *e = tok.start + 2;
@@ -782,46 +874,59 @@ static char decode_char_token(Token tok) {
     return tok.length >= 3 ? tok.start[1] : '\0';
 }
 
+// Appends the characters of string literal `tok`, with its escape sequences decoded
+static void unescape_string(Parser *p, Token tok, ArenaVec *buf) {
+    const char *raw = tok.start + 1;
+    int n = tok.length - 2;
+    for (int i = 0; i < n; i++) {
+        char c = raw[i];
+        if (c == '\\' && i + 1 < n) {
+            c = raw[++i];
+            switch (c) {
+                case 'n': c = '\n'; break;
+                case 't': c = '\t'; break;
+                case 'r': c = '\r'; break;
+                case 'a': c = '\a'; break;
+                case 'b': c = '\b'; break;
+                case 'f': c = '\f'; break;
+                case 'v': c = '\v'; break;
+                case 'x': {
+                    int v = 0;
+                    while (i + 1 < n && isxdigit((unsigned char)raw[i + 1])) {
+                        char h = raw[++i];
+                        v = v * 16 + (isdigit((unsigned char)h) ? h - '0' : tolower((unsigned char)h) - 'a' + 10);
+                        v &= 0xff;
+                    }
+                    c = (char)v;
+                    break;
+                }
+                default:
+                    if (c >= '0' && c <= '7') {
+                        int v = c - '0';
+                        for (int k = 0; k < 2 && i + 1 < n && raw[i + 1] >= '0' && raw[i + 1] <= '7'; k++) {
+                            v = v * 8 + (raw[++i] - '0');
+                        }
+                        c = (char)v;
+                    }
+                    break;   // `\\`, `\"`, `\'` and `\?` stand for themselves
+            }
+        }
+        ARENA_VEC_PUSH(p->arena, *buf, char) = c;
+    }
+}
+
 static AstExpr *parse_prefix(Parser *p) {
     Token tok = p->current;
 
     if (match(p, TOKEN_NUMBER)) {
         AstExpr *expr = ARENA_NEW(p->arena, AstExpr);
         expr->span = tok.span;
-        bool is_float = false;
-        // Hex literals contain `f`/`F` as digits, never as a float suffix
-        bool is_hex = tok.length > 1 && tok.start[0] == '0' &&
-                      (tok.start[1] == 'x' || tok.start[1] == 'X');
-        for (int i = 0; !is_hex && i < tok.length; i++) {
-            if (tok.start[i] == '.' || tok.start[i] == 'f' || tok.start[i] == 'F') {
-                is_float = true;
-                break;
-            }
-        }
-        char buf[64];
-        int copy_len = tok.length < 63 ? tok.length : 63;
-        memcpy(buf, tok.start, (size_t)copy_len);
-        buf[copy_len] = '\0';
-
-        if (is_float) {
+        if (number_is_float(tok)) {
             expr->kind = EXPR_FLOAT_LIT;
-            expr->float_val = strtod(buf, NULL);
+            expr->float_val = parse_float_literal(p, tok);
         } else {
             expr->kind = EXPR_INT_LIT;
-            char *end = NULL;
-            errno = 0;
-            expr->int_val = (long long)strtoull(buf, &end, 0);
-            if (errno == ERANGE) {
-                parser_error_at(p, tok, "integer literal is too large",
-                                "does not fit in `unsigned long`");
-            }
-            if (buf[0] == '0' && buf[1] != '\0') expr->int_lit_flags |= INT_LIT_NOT_DEC;
-            int longs = 0;
-            for (; end && *end; end++) {
-                if (*end == 'u' || *end == 'U') expr->int_lit_flags |= INT_LIT_UNSIGNED;
-                else if (*end == 'l' || *end == 'L') longs++;
-            }
-            if (longs > 0) expr->int_lit_flags |= INT_LIT_LONG;
+            expr->int_val = parse_int_literal(p, tok, &expr->int_lit_flags);
         }
         return expr;
     }
@@ -839,29 +944,50 @@ static AstExpr *parse_prefix(Parser *p) {
         expr->kind = EXPR_STRING_LIT;
         expr->span = tok.span;
 
-        const char *raw = tok.start + 1;
-        int raw_len = tok.length - 2;
-        char *unescaped = arena_alloc_aligned(p->arena, (size_t)raw_len + 1, 1);
-        int out_len = 0;
-
-        for (int i = 0; i < raw_len; i++) {
-            if (raw[i] == '\\' && i + 1 < raw_len) {
-                i++;
-                switch (raw[i]) {
-                    case 'n':  unescaped[out_len++] = '\n'; break;
-                    case 't':  unescaped[out_len++] = '\t'; break;
-                    case 'r':  unescaped[out_len++] = '\r'; break;
-                    case '0':  unescaped[out_len++] = '\0'; break;
-                    case '\\': unescaped[out_len++] = '\\'; break;
-                    case '"':  unescaped[out_len++] = '"';  break;
-                    default:   unescaped[out_len++] = raw[i]; break;
-                }
-            } else {
-                unescaped[out_len++] = raw[i];
-            }
+        // Adjacent literals are one string (C11 5.1.1.2 phase 6): `"a" "b"`, and the
+        // pieces macros put together, like `"%" PRId64`
+        ArenaVec buf = {0};
+        unescape_string(p, tok, &buf);
+        while (check(p, TOKEN_STRING)) {
+            unescape_string(p, p->current, &buf);
+            advance(p);
         }
-        unescaped[out_len] = '\0';
-        expr->str_val = intern_slice(p->interner, unescaped, (size_t)out_len);
+        ARENA_VEC_PUSH(p->arena, buf, char) = '\0';
+        expr->str_val = intern_slice(p->interner, buf.data, buf.len - 1);
+        return expr;
+    }
+
+    if (tok.type == TOKEN_IDENTIFIER && token_is(tok, "__builtin_offsetof")) {
+        // `offsetof(T, m)` from <stddef.h>: a type operand, then a member designator
+        advance(p);
+        consume(p, TOKEN_LPAREN, "expected `(` after `__builtin_offsetof`", "expected `(`");
+        AstExpr *expr = ARENA_NEW(p->arena, AstExpr);
+        expr->kind = EXPR_OFFSETOF;
+        expr->span = tok.span;
+        expr->offset_of.type = parse_type(p);
+        consume(p, TOKEN_COMMA, "expected `,` after the type in `offsetof`", "expected `,`");
+        ArenaVec steps = {0};
+        for (bool first = true;; first = false) {
+            AstOffsetofStep step = { NULL, NULL, p->current.span };
+            if (first || match(p, TOKEN_DOT)) {
+                if (!check(p, TOKEN_IDENTIFIER)) {
+                    parser_error_at(p, p->current, "expected a member name in `offsetof`", "expected a name");
+                    break;
+                }
+                step.field = intern_slice(p->interner, p->current.start, (size_t)p->current.length);
+                step.span = p->current.span;
+                advance(p);
+            } else if (match(p, TOKEN_LBRACKET)) {
+                step.index = parse_expression(p);
+                consume(p, TOKEN_RBRACKET, "expected `]` in `offsetof`", "expected `]`");
+            } else {
+                break;
+            }
+            ARENA_VEC_PUSH(p->arena, steps, AstOffsetofStep) = step;
+        }
+        expr->offset_of.steps = steps.data;
+        expr->offset_of.step_count = (int)steps.len;
+        consume(p, TOKEN_RPAREN, "expected `)` after `offsetof`", "expected `)`");
         return expr;
     }
 
@@ -1259,14 +1385,12 @@ static AstStmt *parse_statement_node(Parser *p) {
 
             if (match(p, TOKEN_CASE)) {
                 bool neg = match(p, TOKEN_MINUS);
-                if (match(p, TOKEN_NUMBER)) {
-                    char buf[32];
-                    int len = p->previous.length < 31 ? p->previous.length : 31;
-                    memcpy(buf, p->previous.start, (size_t)len);
-                    buf[len] = '\0';
+                if (check(p, TOKEN_NUMBER) && !number_is_float(p->current)) {
+                    advance(p);
                     // The bits of the value; the type checker converts it to the
                     // promoted type of the `switch` condition
-                    val = (long long)strtoull(buf, NULL, 0);
+                    int flags;
+                    val = parse_int_literal(p, p->previous, &flags);
                     if (neg) val = (long long)(0ULL - (unsigned long long)val);
                 } else if (match(p, TOKEN_CHAR)) {
                     val = (signed char)decode_char_token(p->previous);
@@ -1477,6 +1601,7 @@ static void print_type(const AstType *t) {
         case TYPE_LONG:         printf("%slong", t->is_unsigned ? "unsigned " : ""); break;
         case TYPE_FLOAT:        printf("float"); break;
         case TYPE_DOUBLE:       printf("double"); break;
+        case TYPE_LONG_DOUBLE:  printf("long double"); break;
         case TYPE_STRUCT:       printf("%s %s", t->is_union ? "union" : "struct", t->struct_name); break;
         case TYPE_TYPEDEF_NAME: printf("%s", t->typedef_name); break;
         case TYPE_POINTER:      print_type(t->pointee); printf("*"); break;
@@ -1573,6 +1698,22 @@ static void print_expr(const AstExpr *e) {
             printf("sizeof(");
             if (e->size_of.type) print_type(e->size_of.type);
             else print_expr(e->size_of.operand);
+            printf(")");
+            break;
+        case EXPR_OFFSETOF:
+            printf("offsetof(");
+            print_type(e->offset_of.type);
+            printf(", ");
+            for (int i = 0; i < e->offset_of.step_count; i++) {
+                const AstOffsetofStep *step = &e->offset_of.steps[i];
+                if (step->field) {
+                    printf("%s%s", i > 0 ? "." : "", step->field);
+                } else {
+                    printf("[");
+                    print_expr(step->index);
+                    printf("]");
+                }
+            }
             printf(")");
             break;
     }
