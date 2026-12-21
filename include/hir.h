@@ -173,6 +173,14 @@ typedef struct HirExpr {
     };
 } HirExpr;
 
+// One value of an initializer list: `value` goes `offset` bytes into the variable. A string
+// that fills a `char` array has that array's type here.
+typedef struct {
+    size_t offset;
+    HirType *type;        // The type of the member or element
+    HirExpr *value;
+} HirInitItem;
+
 typedef enum {
     HIR_STMT_BLOCK,
     HIR_STMT_LOCAL_DECL,
@@ -207,7 +215,10 @@ typedef struct HirStmt {
             InternedStr name;
             uint32_t local_id;
             HirType *type;
-            HirExpr *init;
+            HirExpr *init;       // A single value, or NULL
+            bool has_init_list;  // Zero-filled, then set from `items` in order
+            HirInitItem *items;
+            int item_count;
         } local_decl;
 
         struct {
@@ -258,23 +269,31 @@ typedef struct {
 } HirFunction;
 
 typedef enum {
-    HIR_INIT_ZERO,     // No initializer: zero-filled (`.bss`)
-    HIR_INIT_INT,      // Integer, `char` or null pointer constant
+    HIR_INIT_INT,      // Integer, `char` or pointer constant
     HIR_INIT_FLOAT,    // `float` / `double` constant
     HIR_INIT_STRING,   // `char *` pointing at a string literal
-    HIR_INIT_FUNC      // Address of the function whose symbol is `str_val`
+    HIR_INIT_CHARS,    // `char` array holding a string literal
+    HIR_INIT_ADDR      // Address of a function or variable: symbol `str_val`, plus `int_val` bytes
 } HirInitKind;
+
+// A constant stored in a global before the program starts
+typedef struct {
+    HirInitKind kind;
+    size_t offset;     // Where in the global
+    HirType *type;
+    long long int_val;
+    double float_val;
+    InternedStr str_val;
+    size_t str_len;
+} HirConstInit;
 
 typedef struct {
     InternedStr name;
     HirType *type;
     bool is_extern;       // Declared only (`extern int x;`): defined elsewhere
     bool is_static;       // Internal linkage: no `.globl`
-    HirInitKind init_kind;
-    long long int_val;
-    double float_val;
-    InternedStr str_val;
-    size_t str_len;       // HIR_INIT_STRING
+    HirConstInit *inits;  // By offset, without overlaps; the bytes between them are zero
+    int init_count;       // 0: all zero (`.bss`)
     Span span;
 } HirGlobal;
 

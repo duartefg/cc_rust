@@ -1162,7 +1162,7 @@ static AstExpr *parse_prefix(Parser *p) {
         consume(p, TOKEN_COMMA, "expected `,` after the type in `offsetof`", "expected `,`");
         ArenaVec steps = {0};
         for (bool first = true;; first = false) {
-            AstOffsetofStep step = { NULL, NULL, p->current.span };
+            AstDesignator step = { NULL, NULL, p->current.span };
             if (first || match(p, TOKEN_DOT)) {
                 if (!check(p, TOKEN_IDENTIFIER)) {
                     parser_error_at(p, p->current, "expected a member name in `offsetof`", "expected a name");
@@ -1177,7 +1177,7 @@ static AstExpr *parse_prefix(Parser *p) {
             } else {
                 break;
             }
-            ARENA_VEC_PUSH(p->arena, steps, AstOffsetofStep) = step;
+            ARENA_VEC_PUSH(p->arena, steps, AstDesignator) = step;
         }
         expr->offset_of.steps = steps.data;
         expr->offset_of.step_count = (int)steps.len;
@@ -1411,6 +1411,56 @@ static AstExpr *parse_constant_operand(Parser *p) {
     return parse_expression_prec(p, PREC_ASSIGN + 1);
 }
 
+// An initializer: an expression, or a list `{ 1, .x = 2, [3] = { 4, 5 } }`
+static AstExpr *parse_initializer(Parser *p) {
+    if (!check(p, TOKEN_LBRACE)) return parse_constant_operand(p);
+    AstExpr *list = ARENA_NEW(p->arena, AstExpr);
+    list->kind = EXPR_INIT_LIST;
+    list->span = p->current.span;
+    list->depth = 1;
+    if (!enter_nesting(p)) {
+        leave_nesting(p);
+        return list;
+    }
+    advance(p);
+    ArenaVec items = {0};
+    while (!check(p, TOKEN_RBRACE) && !check(p, TOKEN_EOF)) {
+        AstInitItem item = {0};
+        ArenaVec steps = {0};
+        while (check(p, TOKEN_DOT) || check(p, TOKEN_LBRACKET)) {
+            AstDesignator step = { NULL, NULL, p->current.span };
+            if (match(p, TOKEN_DOT)) {
+                if (!check(p, TOKEN_IDENTIFIER)) {
+                    parser_error_at(p, p->current, "expected a member name after `.`", "expected a name");
+                    break;
+                }
+                step.field = intern_slice(p->interner, p->current.start, (size_t)p->current.length);
+                step.span = p->current.span;
+                advance(p);
+            } else {
+                advance(p);
+                step.index = parse_constant_operand(p);
+                consume(p, TOKEN_RBRACKET, "expected `]` after the index", "expected `]`");
+            }
+            ARENA_VEC_PUSH(p->arena, steps, AstDesignator) = step;
+        }
+        item.steps = steps.data;
+        item.step_count = (int)steps.len;
+        if (item.step_count > 0) {
+            consume(p, TOKEN_EQUAL, "expected `=` after the designator", "expected `=`");
+        }
+        item.value = parse_initializer(p);
+        list->depth = max_int(list->depth, item.value->depth + 1);
+        ARENA_VEC_PUSH(p->arena, items, AstInitItem) = item;
+        if (!match(p, TOKEN_COMMA)) break;
+    }
+    consume(p, TOKEN_RBRACE, "expected `,` or `}` in the initializer list", "expected `}`");
+    leave_nesting(p);
+    list->init_list.items = items.data;
+    list->init_list.count = (int)items.len;
+    return list;
+}
+
 // ============================================================================
 // 4. STATEMENTS & BLOCKS
 // ============================================================================
@@ -1508,7 +1558,9 @@ static AstStmt *parse_local_declaration(Parser *p) {
             stmt->var_decl.type = type;
             stmt->var_decl.name = name.name;
             stmt->var_decl.attrs = attrs;
-            stmt->var_decl.init = match(p, TOKEN_EQUAL) ? parse_expression(p) : NULL;
+            stmt->var_decl.init = !match(p, TOKEN_EQUAL)       ? NULL
+                                : check(p, TOKEN_LBRACE) ? parse_initializer(p)
+                                                         : parse_expression(p);
             if (name.name) ARENA_VEC_PUSH(p->arena, decls, AstStmt *) = stmt;
         } while (match(p, TOKEN_COMMA));
     }
@@ -1791,7 +1843,7 @@ static void parse_external_declaration(Parser *p, ArenaVec *out) {
                 parser_error_at(p, p->previous, "`__asm__` labels are only supported on functions",
                                 "remove the label");
             }
-            if (match(p, TOKEN_EQUAL)) decl->var.init = parse_constant_operand(p);
+            if (match(p, TOKEN_EQUAL)) decl->var.init = parse_initializer(p);
             ARENA_VEC_PUSH(p->arena, *out, AstDecl *) = decl;
         }
         if (!match(p, TOKEN_COMMA)) break;
@@ -1867,6 +1919,18 @@ static void print_type(const AstType *t) {
             print_type(t->func.ret);
             printf(")");
             break;
+    }
+}
+
+static void print_designator(const AstDesignator *steps, int count, bool leading_dot) {
+    for (int i = 0; i < count; i++) {
+        if (steps[i].field) {
+            printf("%s%s", i > 0 || leading_dot ? "." : "", steps[i].field);
+        } else {
+            printf("[");
+            print_expr(steps[i].index);
+            printf("]");
+        }
     }
 }
 
@@ -1957,17 +2021,19 @@ static void print_expr(const AstExpr *e) {
             printf("offsetof(");
             print_type(e->offset_of.type);
             printf(", ");
-            for (int i = 0; i < e->offset_of.step_count; i++) {
-                const AstOffsetofStep *step = &e->offset_of.steps[i];
-                if (step->field) {
-                    printf("%s%s", i > 0 ? "." : "", step->field);
-                } else {
-                    printf("[");
-                    print_expr(step->index);
-                    printf("]");
-                }
-            }
+            print_designator(e->offset_of.steps, e->offset_of.step_count, false);
             printf(")");
+            break;
+        case EXPR_INIT_LIST:
+            printf("{");
+            for (int i = 0; i < e->init_list.count; i++) {
+                const AstInitItem *item = &e->init_list.items[i];
+                if (i > 0) printf(", ");
+                print_designator(item->steps, item->step_count, true);
+                if (item->step_count > 0) printf(" = ");
+                print_expr(item->value);
+            }
+            printf("}");
             break;
     }
 }

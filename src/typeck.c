@@ -1,5 +1,6 @@
 #include "hir.h"
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 // ============================================================================
@@ -628,6 +629,23 @@ static bool check_element_alignment(TypeChecker *tc, const HirType *elem, Span s
     return false;
 }
 
+// The element type of array type `ast_ty`
+static HirType *resolve_array_element(TypeChecker *tc, const AstType *ast_ty, Span span) {
+    HirType *elem = resolve_ast_type(tc, ast_ty->array.elem, span);
+    if (elem->kind == HIR_TY_ERROR) return elem;
+    if (elem->kind == HIR_TY_VOID || is_incomplete(elem)) {
+        report_incomplete(tc, elem, span, "array elements need a complete type");
+        return tc->ty_error;
+    }
+    return check_element_alignment(tc, elem, span) ? elem : tc->ty_error;
+}
+
+// The type of `T name[] = ...`: its length is 0 until check_init_list sets it
+static HirType *resolve_unsized_array(TypeChecker *tc, const AstType *ast_ty, Span span) {
+    HirType *elem = resolve_array_element(tc, ast_ty, span);
+    return elem->kind == HIR_TY_ERROR ? elem : make_array_type(tc->arena, elem, 0);
+}
+
 static HirType *resolve_ast_type(TypeChecker *tc, const AstType *ast_ty, Span span) {
     if (!ast_ty) return tc->ty_error;
 
@@ -648,13 +666,8 @@ static HirType *resolve_ast_type(TypeChecker *tc, const AstType *ast_ty, Span sp
         }
 
         case TYPE_ARRAY: {
-            HirType *elem = resolve_ast_type(tc, ast_ty->array.elem, span);
+            HirType *elem = resolve_array_element(tc, ast_ty, span);
             if (elem->kind == HIR_TY_ERROR) return elem;
-            if (elem->kind == HIR_TY_VOID || is_incomplete(elem)) {
-                report_incomplete(tc, elem, span, "array elements need a complete type");
-                return tc->ty_error;
-            }
-            if (!check_element_alignment(tc, elem, span)) return tc->ty_error;
             long long length = array_length(tc, ast_ty, span);
             if (length <= 0) return tc->ty_error;
             return make_array_type(tc->arena, elem, (int)length);
@@ -1671,7 +1684,7 @@ static HirExpr *check_expr_kind(TypeChecker *tc, const AstExpr *expr) {
             HirType *ty = resolve_ast_type(tc, expr->offset_of.type, expr->span);
             long long offset = 0;
             for (int i = 0; i < expr->offset_of.step_count && ty->kind != HIR_TY_ERROR; i++) {
-                const AstOffsetofStep *step = &expr->offset_of.steps[i];
+                const AstDesignator *step = &expr->offset_of.steps[i];
                 char tbuf[128], msg[256];
                 format_type_name(ty, tbuf, sizeof(tbuf));
                 if (step->field) {
@@ -1720,6 +1733,11 @@ static HirExpr *check_expr_kind(TypeChecker *tc, const AstExpr *expr) {
             return out;
         }
 
+        case EXPR_INIT_LIST:
+            diag_emit(tc->diag, DIAG_ERROR, expr->span, "an initializer list is not a value",
+                      "only a variable's initializer can be a list");
+            return out;
+
         case EXPR_INDEX: {
             HirExpr *arr = check_expr(tc, expr->index.array);
             HirExpr *idx = check_expr(tc, expr->index.index);
@@ -1762,6 +1780,338 @@ static HirExpr *check_expr_kind(TypeChecker *tc, const AstExpr *expr) {
     return out;
 }
 
+// ----------------------------------------------------------------------------
+// Initializers: `T x = value;` and `T x = { ... };`
+// ----------------------------------------------------------------------------
+
+static bool is_char_array(const HirType *t) {
+    return t->kind == HIR_TY_ARRAY && t->array.elem->kind == HIR_TY_CHAR;
+}
+
+static bool is_aggregate(const HirType *t) {
+    return t->kind == HIR_TY_ARRAY || t->kind == HIR_TY_STRUCT;
+}
+
+// `int x = { 5 };` means `int x = 5;`
+static const AstExpr *unwrap_scalar_init(const HirType *ty, const AstExpr *init) {
+    while (init && init->kind == EXPR_INIT_LIST && !is_aggregate(ty) &&
+           init->init_list.count == 1 && init->init_list.items[0].step_count == 0) {
+        init = init->init_list.items[0].value;
+    }
+    return init;
+}
+
+// Whether `init` sets a variable of type `ty` piece by piece, rather than with one value
+static bool needs_init_list(const HirType *ty, const AstExpr *init) {
+    return ty->kind == HIR_TY_ARRAY || init->kind == EXPR_INIT_LIST;
+}
+
+// Checks one initializer `ast` of a place of type `ty` and converts it. `value` is the
+// checked `ast` if the caller has it already. `what` is "variable" or "global".
+static HirExpr *check_init_value(TypeChecker *tc, HirType *ty, const AstExpr *ast, HirExpr *value, const char *what) {
+    if (!value) value = check_expr(tc, ast);
+    if (is_assignable(ty, ast, value->type)) return coerce_value(tc, value, ty, ast->span);
+    char tbuf[128], ibuf[128], msg[320];
+    format_type_name(ty, tbuf, sizeof(tbuf));
+    format_type_name(value->type, ibuf, sizeof(ibuf));
+    snprintf(msg, sizeof(msg), "mismatched types in %s initializer: expected `%s`, found `%s`", what, tbuf, ibuf);
+    diag_emit(tc->diag, DIAG_ERROR, ast->span, msg, "incompatible initializer");
+    HirExpr *bad = ARENA_NEW(tc->arena, HirExpr);
+    *bad = *value;
+    bad->type = tc->ty_error;
+    return bad;
+}
+
+// The member of a union that its initializer list set last
+typedef struct {
+    size_t offset;
+    const HirStructDef *def;
+    int member;
+} ActiveMember;
+
+typedef struct {
+    TypeChecker *tc;
+    const char *what;        // "variable" or "global", for messages
+    ArenaVec *items;         // HirInitItem, without overlaps
+    size_t end;              // Where the furthest item ends
+    const HirType *unsized;  // The array whose length the list sets, or NULL
+    long long unsized_len;
+    ArenaVec active;         // ActiveMember
+    const AstExpr *peeked;   // An expression checked to see its type but not used yet
+    HirExpr *peeked_value;
+    bool ok;
+} InitCtx;
+
+static void init_error(InitCtx *ic, Span span, const char *msg, const char *label) {
+    diag_emit(ic->tc->diag, DIAG_ERROR, span, msg, label);
+    ic->ok = false;
+}
+
+static void add_init_item(InitCtx *ic, size_t offset, HirType *ty, HirExpr *value) {
+    ARENA_VEC_PUSH(ic->tc->arena, *ic->items, HirInitItem) = (HirInitItem){
+        .offset = offset, .type = ty, .value = value
+    };
+    if (offset + ty->size > ic->end) ic->end = offset + ty->size;
+}
+
+// Drops what earlier initializers put in [lo, hi), which a later one replaces. As in gcc, a
+// string keeps its other characters (`{ .s = "abc", .s[1] = 'x' }`), but a struct value of
+// which any part is replaced is dropped altogether.
+static void clear_init_range(InitCtx *ic, size_t lo, size_t hi) {
+    if (lo >= ic->end) return;   // The usual case: initializers come in order
+    HirInitItem *items = ic->items->data;
+    size_t n = ic->items->len, kept = 0;
+    HirInitItem split = {0};
+    for (size_t i = 0; i < n; i++) {
+        size_t a = items[i].offset, b = a + items[i].type->size;
+        if (a >= hi || b <= lo) items[kept++] = items[i];
+        else if (is_char_array(items[i].type) && (a < lo || b > hi)) split = items[i];
+    }
+    ic->items->len = kept;
+    for (size_t i = 0; split.value && i < split.type->size && i < split.value->str_len; i++) {
+        size_t at = split.offset + i;
+        if (at >= lo && at < hi) continue;
+        HirExpr *c = ARENA_NEW(ic->tc->arena, HirExpr);
+        c->kind = HIR_EXPR_INT_LIT;
+        c->type = split.type->array.elem;
+        c->span = split.value->span;
+        c->int_val = hir_int_normalize(c->type, (unsigned char)split.value->str_val[i]);
+        add_init_item(ic, at, c->type, c);
+    }
+}
+
+static HirExpr *peek_init_value(InitCtx *ic, const AstExpr *ast) {
+    if (ic->peeked != ast) {
+        ic->peeked = ast;
+        ic->peeked_value = check_expr(ic->tc, ast);
+    }
+    return ic->peeked_value;
+}
+
+static void init_scalar(InitCtx *ic, HirType *ty, size_t off, const AstExpr *ast) {
+    if (!reject_long_double(ic->tc, ty, ast->span, "this initializes a `long double`")) {
+        ic->ok = false;
+        return;
+    }
+    HirExpr *v = check_init_value(ic->tc, ty, ast, peek_init_value(ic, ast), ic->what);
+    add_init_item(ic, off, ty, v);
+}
+
+static void init_string(InitCtx *ic, HirType *ty, size_t off, const AstExpr *ast) {
+    HirExpr *str = check_expr(ic->tc, ast);
+    if (ty == ic->unsized) {
+        ic->unsized_len = (long long)str->str_len + 1;
+    } else if (str->str_len > (size_t)ty->array.length) {   // C allows leaving out just the NUL
+        char msg[160];
+        snprintf(msg, sizeof(msg), "this string has %zu characters, but the array has room for %d",
+                 str->str_len, ty->array.length);
+        init_error(ic, ast->span, msg, "string too long");
+        return;
+    }
+    if (ty == ic->unsized) ty = make_array_type(ic->tc->arena, ty->array.elem, (int)ic->unsized_len);
+    str->type = ty;
+    add_init_item(ic, off, ty, str);
+}
+
+static void init_list_items(InitCtx *ic, HirType *ty, size_t off, const AstExpr *list, int *pos,
+                            int used, bool braced);
+
+// The string literal `init` is, bare or in braces of its own, else NULL
+static const AstExpr *string_init(const AstExpr *init) {
+    if (init->kind == EXPR_INIT_LIST && init->init_list.count == 1 && init->init_list.items[0].step_count == 0) {
+        init = init->init_list.items[0].value;
+    }
+    return init->kind == EXPR_STRING_LIT ? init : NULL;
+}
+
+// Initializes the whole of the `ty` at `off` from `init`, which stands for all of it
+static void init_object(InitCtx *ic, HirType *ty, size_t off, const AstExpr *init) {
+    const AstExpr *str = string_init(init);
+    if (str && is_char_array(ty)) {
+        init_string(ic, ty, off, str);
+    } else if (init->kind == EXPR_INIT_LIST && is_aggregate(ty)) {
+        int pos = 0;
+        init_list_items(ic, ty, off, init, &pos, 0, true);
+    } else if (init->kind == EXPR_INIT_LIST) {
+        init = unwrap_scalar_init(ty, init);
+        if (init->kind != EXPR_INIT_LIST) {
+            init_scalar(ic, ty, off, init);
+        } else if (init->init_list.count > 0) {
+            char tbuf[128], msg[256];
+            format_type_name(ty, tbuf, sizeof(tbuf));
+            snprintf(msg, sizeof(msg), "`%s` takes a single value", tbuf);
+            init_error(ic, init->span, msg, "too many initializers");
+        }
+    } else if (ty->kind == HIR_TY_ARRAY) {
+        char tbuf[128], msg[256];
+        if (peek_init_value(ic, init)->type->kind == HIR_TY_ERROR) {
+            ic->ok = false;
+            return;
+        }
+        format_type_name(ty, tbuf, sizeof(tbuf));
+        if (ty == ic->unsized) snprintf(msg, sizeof(msg), "an array cannot be initialized from a single value");
+        else snprintf(msg, sizeof(msg), "`%s` cannot be initialized from a single value", tbuf);
+        init_error(ic, init->span, msg, is_char_array(ty) ? "expected a string or `{ ... }`" : "expected `{ ... }`");
+    } else {
+        init_scalar(ic, ty, off, init);
+    }
+}
+
+static long long init_member_count(const InitCtx *ic, const HirType *ty) {
+    if (ty == ic->unsized) return 0x7fffffff;
+    return ty->kind == HIR_TY_ARRAY ? ty->array.length : ty->struct_def->field_count;
+}
+
+static void set_active_member(InitCtx *ic, const HirType *ty, size_t off, int member, bool keep_same) {
+    ActiveMember *all = ic->active.data;
+    ActiveMember *found = NULL;
+    for (size_t i = ic->active.len; keep_same && !found && i-- > 0;) {
+        if (all[i].offset == off && all[i].def == ty->struct_def) found = &all[i];
+    }
+    if (!found || found->member != member) clear_init_range(ic, off, off + ty->size);
+    if (found) found->member = member;
+    else ARENA_VEC_PUSH(ic->tc->arena, ic->active, ActiveMember) = (ActiveMember){ off, ty->struct_def, member };
+}
+
+// The member or element of `ty` that designator `step` names, or -1 after an error. If it
+// belongs to an anonymous member, gives that one, and `*inside` is set.
+static long long designated_member(InitCtx *ic, const HirType *ty, const AstDesignator *step, bool *inside) {
+    char tbuf[128], msg[256];
+    format_type_name(ty, tbuf, sizeof(tbuf));
+    *inside = false;
+    if (step->field) {
+        const HirField *f = ty->kind == HIR_TY_STRUCT ? find_member(ty->struct_def, step->field) : NULL;
+        if (f) {
+            *inside = f->name == NULL;
+            return f - ty->struct_def->fields;
+        }
+        snprintf(msg, sizeof(msg), "no field `%s` on type `%s`", step->field, tbuf);
+        init_error(ic, step->span, msg, "unknown field");
+        return -1;
+    }
+    long long index;
+    if (ty->kind != HIR_TY_ARRAY) {
+        snprintf(msg, sizeof(msg), "cannot index into `%s`", tbuf);
+        init_error(ic, step->index->span, msg, "not an array");
+    } else if (!eval_int_constant(ic->tc, step->index, "array index", &index)) {
+        ic->ok = false;
+    } else if (index < 0 || index >= init_member_count(ic, ty)) {
+        if (ty == ic->unsized) snprintf(msg, sizeof(msg), "array index %lld is out of range", index);
+        else snprintf(msg, sizeof(msg), "array index %lld is outside of `%s`", index, tbuf);
+        init_error(ic, step->index->span, msg, "no such element");
+    } else {
+        return index;
+    }
+    return -1;
+}
+
+// Initializes the members of the struct, union or array `ty` at `off` from the items of
+// `list` from `*pos` on, as C11 6.7.9 says: in order, unless a designator picks another
+// place to go on from. With `braced`, `list` belongs to `ty`. Otherwise its braces were
+// left out (`int m[2][2] = { 1, 2, 3, 4 }`), and it takes only as many items as it needs.
+// The first `used` designators of the first item have led here already.
+static void init_list_items(InitCtx *ic, HirType *ty, size_t off, const AstExpr *list, int *pos,
+                            int used, bool braced) {
+    bool is_array = ty->kind == HIR_TY_ARRAY, is_union = !is_array && ty->struct_def->is_union;
+    long long count = init_member_count(ic, ty), next = 0;
+    char tbuf[128], msg[256];
+    for (bool first = true; *pos < list->init_list.count; first = false) {
+        const AstInitItem *item = &list->init_list.items[*pos];
+        if (!first) used = 0;
+        bool designated = item->step_count > used, inside = false;
+        if (designated) {
+            if (!first && !braced) return;   // It is for an enclosing list
+            next = designated_member(ic, ty, &item->steps[used], &inside);
+            if (next < 0) {
+                (*pos)++;
+                return;
+            }
+            if (!inside) used++;
+        } else if (!is_array) {
+            // Unnamed bit-fields are only padding
+            while (next < count && !ty->struct_def->fields[next].name &&
+                   ty->struct_def->fields[next].type->kind != HIR_TY_STRUCT) next++;
+        }
+        if (next >= count) {
+            if (!braced) return;
+            format_type_name(ty, tbuf, sizeof(tbuf));
+            snprintf(msg, sizeof(msg), "too many initializers for `%s`", tbuf);
+            init_error(ic, item->value->span, msg, "nothing left to initialize");
+            return;
+        }
+
+        const AstExpr *value = item->value;
+        const HirField *field = is_array ? NULL : &ty->struct_def->fields[next];
+        HirType *mty = is_array ? ty->array.elem : completed_type(ic->tc, field->type);
+        size_t moff = off + (is_array ? (size_t)next * mty->size : field->offset);
+        bool deeper = item->step_count > used;   // More designators, for a part of this member
+
+        // `value` sets the member as a whole, or only its first part if its braces were left out
+        bool whole = !is_aggregate(mty) || value->kind == EXPR_INIT_LIST ||
+                     (value->kind == EXPR_STRING_LIT && is_char_array(mty));
+        if (!deeper && !whole) {
+            const HirType *vty = peek_init_value(ic, value)->type;
+            whole = vty->kind == HIR_TY_ERROR || (mty->kind == HIR_TY_STRUCT && types_equal(mty, vty));
+        }
+        whole = whole && !deeper;
+        if (is_union) set_active_member(ic, ty, off, (int)next, !whole);
+        if (whole) clear_init_range(ic, moff, moff + mty->size);
+
+        if (deeper && !is_aggregate(mty)) {
+            format_type_name(mty, tbuf, sizeof(tbuf));
+            snprintf(msg, sizeof(msg), "`%s` has no members to initialize", tbuf);
+            init_error(ic, item->steps[used].span, msg, "not a struct, union or array");
+            (*pos)++;
+        } else if (mty->kind == HIR_TY_ARRAY && mty->array.length == 0) {
+            init_error(ic, value->span, "a flexible array member cannot be initialized",
+                       "set its elements in memory allocated for the struct");
+            (*pos)++;
+        } else if (field && field->bit_width) {
+            ConstVal v;
+            const char *why = NULL;
+            const HirExpr *zero = peek_init_value(ic, value);   // What it already is
+            if (!is_integer_type(zero->type) || !eval_const(zero, &v, &why) || v.i != 0) {
+                init_error(ic, value->span, "a bit-field can only be initialized to `0` for now",
+                           "bit-fields are not supported yet");
+            }
+            (*pos)++;
+        } else if (!whole) {
+            int before = *pos;
+            init_list_items(ic, mty, moff, list, pos, used, false);
+            if (*pos == before) {
+                format_type_name(mty, tbuf, sizeof(tbuf));
+                snprintf(msg, sizeof(msg), "`%s` has no members to initialize", tbuf);
+                init_error(ic, value->span, msg, "nothing to initialize");
+                (*pos)++;
+            }
+        } else {
+            init_object(ic, mty, moff, value);
+            (*pos)++;
+        }
+        if (ty == ic->unsized && next + 1 > ic->unsized_len) ic->unsized_len = next + 1;
+        next = is_union ? count : next + 1;
+    }
+}
+
+// Checks the initializer list or string `init` of a variable of type `ty`, and
+// lists what to store where. `is_unsized`: `ty` is the type of `T name[]`, and gets its
+// length here.
+static bool check_init_list(TypeChecker *tc, HirType *ty, bool is_unsized, const AstExpr *init, const char *what,
+                            ArenaVec *items) {
+    if (ty->kind == HIR_TY_ERROR) return false;
+    InitCtx ic = { .tc = tc, .what = what, .items = items, .unsized = is_unsized ? ty : NULL, .ok = true };
+    init_object(&ic, ty, 0, init);
+    if (is_unsized) {
+        if (ic.unsized_len == 0) {
+            if (ic.ok) init_error(&ic, init->span, "array size must be greater than zero", "no elements to count");
+            ic.unsized_len = 1;
+        }
+        ty->array.length = (int)ic.unsized_len;
+        ty->size = (size_t)ic.unsized_len * ty->array.elem->size;
+    }
+    return ic.ok;
+}
+
 // ============================================================================
 // 5. STATEMENT TYPE CHECKING & LOWERING
 // ============================================================================
@@ -1795,8 +2145,11 @@ static HirStmt *check_stmt(TypeChecker *tc, const AstStmt *stmt) {
         }
 
         case STMT_VAR_DECL: {
-            HirType *var_ty = variable_type(tc, resolve_ast_type(tc, stmt->var_decl.type, stmt->span),
-                                            stmt->var_decl.attrs);
+            const AstType *ast_ty = stmt->var_decl.type;
+            bool is_unsized = stmt->var_decl.init && ast_ty->kind == TYPE_ARRAY && !ast_ty->array.length;
+            HirType *var_ty = is_unsized ? resolve_unsized_array(tc, ast_ty, stmt->span)
+                                         : resolve_ast_type(tc, ast_ty, stmt->span);
+            var_ty = variable_type(tc, var_ty, stmt->var_decl.attrs);
             if (var_ty->kind == HIR_TY_VOID) {
                 diag_emit(tc->diag, DIAG_ERROR, stmt->span,
                           "variable declared with incomplete type `void`", "cannot have type `void`");
@@ -1830,20 +2183,17 @@ static HirStmt *check_stmt(TypeChecker *tc, const AstStmt *stmt) {
                 .span = stmt->span
             });
 
+            const AstExpr *init = unwrap_scalar_init(var_ty, stmt->var_decl.init);
             HirExpr *init_hir = NULL;
-            if (stmt->var_decl.init) {
-                init_hir = check_expr(tc, stmt->var_decl.init);
-                if (!is_assignable(var_ty, stmt->var_decl.init, init_hir->type)) {
-                    char tbuf[128], ibuf[128], msg[320];
-                    format_type_name(var_ty, tbuf, sizeof(tbuf));
-                    format_type_name(init_hir->type, ibuf, sizeof(ibuf));
-                    snprintf(msg, sizeof(msg),
-                             "mismatched types in variable initializer: expected `%s`, found `%s`",
-                             tbuf, ibuf);
-                    diag_emit(tc->diag, DIAG_ERROR, stmt->var_decl.init->span, msg, "incompatible initializer");
-                } else {
-                    init_hir = coerce_value(tc, init_hir, var_ty, stmt->var_decl.init->span);
+            if (init && needs_init_list(var_ty, init)) {
+                ArenaVec items = {0};
+                if (check_init_list(tc, var_ty, is_unsized, init, "variable", &items)) {
+                    out->local_decl.has_init_list = true;
+                    out->local_decl.items = items.data;
+                    out->local_decl.item_count = (int)items.len;
                 }
+            } else if (init) {
+                init_hir = check_init_value(tc, var_ty, init, NULL, "variable");
             }
 
             out->kind = HIR_STMT_LOCAL_DECL;
@@ -2353,14 +2703,7 @@ static HirType *flexible_array(TypeChecker *tc, const AstDecl *d, int f, bool ha
         diag_emit(tc->diag, DIAG_ERROR, af->span, "an array needs a size here", why);
         return tc->ty_error;
     }
-    HirType *elem = resolve_ast_type(tc, af->type->array.elem, af->span);
-    if (elem->kind == HIR_TY_ERROR) return elem;
-    if (elem->kind == HIR_TY_VOID || is_incomplete(elem)) {
-        report_incomplete(tc, elem, af->span, "array elements need a complete type");
-        return tc->ty_error;
-    }
-    if (!check_element_alignment(tc, elem, af->span)) return tc->ty_error;
-    return make_array_type(tc->arena, elem, 0);
+    return resolve_unsized_array(tc, af->type, af->span);
 }
 
 // GNU `T name[0]`: like a flexible array member, but allowed anywhere in a struct
@@ -2466,66 +2809,129 @@ static Symbol *find_in_scope(Scope *s, InternedStr name) {
     return NULL;
 }
 
-// Checks a global's initializer against its type and folds it into `g`
-static void fold_global_init(TypeChecker *tc, const AstDecl *d, HirGlobal *g) {
-    HirType *ty = g->type;
-    Span span = d->var.init->span;
-    if (ty->kind == HIR_TY_ARRAY || ty->kind == HIR_TY_STRUCT) {
-        diag_emit(tc->diag, DIAG_ERROR, span,
-                  "global arrays and structs cannot have an initializer yet",
-                  "remove it: they start zeroed");
-        return;
+static bool eval_address(const HirExpr *e, InternedStr *symbol, long long *addend);
+
+// The address of place `e`, if it is known before the program starts: part of a global
+static bool eval_place(const HirExpr *e, InternedStr *symbol, long long *addend) {
+    switch (e->kind) {
+        case HIR_EXPR_VAR:
+            *symbol = e->var.name;
+            *addend = 0;
+            return e->var.is_global;
+        case HIR_EXPR_FIELD:
+            if (!eval_place(e->field.base, symbol, addend)) return false;
+            *addend += (long long)e->field.field->offset;
+            return true;
+        case HIR_EXPR_DEREF:
+            return eval_address(e->unary.operand, symbol, addend);
+        default:
+            return false;
     }
-    HirExpr *init = check_expr(tc, d->var.init);
-    if (init->type->kind == HIR_TY_ERROR) return;
-    if (!is_assignable(ty, d->var.init, init->type)) {
-        char tbuf[128], vbuf[128], msg[320];
-        format_type_name(ty, tbuf, sizeof(tbuf));
-        format_type_name(init->type, vbuf, sizeof(vbuf));
-        snprintf(msg, sizeof(msg), "mismatched types in global initializer: expected `%s`, found `%s`",
-                 tbuf, vbuf);
-        diag_emit(tc->diag, DIAG_ERROR, span, msg, "expected due to this type");
-        return;
+}
+
+// Evaluates an address constant (C11 6.6): `f`, `&x`, `arr`, `&arr[2]`, `&s.field`, `arr + 1`
+static bool eval_address(const HirExpr *e, InternedStr *symbol, long long *addend) {
+    if (e->type->kind == HIR_TY_ARRAY) return eval_place(e, symbol, addend);
+    if (e->type->kind != HIR_TY_POINTER) return false;
+    switch (e->kind) {
+        case HIR_EXPR_FUNC:
+            *symbol = e->var.link_name;
+            *addend = 0;
+            return true;
+        case HIR_EXPR_ADDR_OF:
+            return eval_place(e->unary.operand, symbol, addend);
+        case HIR_EXPR_CAST:
+            return eval_address(e->unary.operand, symbol, addend);
+        case HIR_EXPR_BINARY: {
+            const HirExpr *base = e->binary.lhs;
+            ConstVal n;
+            const char *why = NULL;
+            if ((e->binary.op != TOKEN_PLUS && e->binary.op != TOKEN_MINUS) ||
+                !eval_address(base, symbol, addend) || !eval_const(e->binary.rhs, &n, &why)) {
+                return false;
+            }
+            size_t size = base->type->kind == HIR_TY_ARRAY ? base->type->array.elem->size : base->type->pointee->size;
+            long long bytes = (long long)((unsigned long long)n.i * size);
+            *addend += e->binary.op == TOKEN_PLUS ? bytes : -bytes;
+            return true;
+        }
+        default:
+            return false;
     }
-    init = coerce_value(tc, init, ty, span);
+}
+
+// Folds `value`, which initializes the `ty` at byte `offset` of global `name`, into `out`
+static bool fold_constant(TypeChecker *tc, InternedStr name, HirType *ty, size_t offset, const HirExpr *value,
+                          HirConstInit *out) {
+    *out = (HirConstInit){ .kind = HIR_INIT_INT, .offset = offset, .type = ty };
+    if (ty->kind == HIR_TY_ERROR || value->type->kind == HIR_TY_ERROR) return false;   // Reported
 
     // `const char *s = "..."` arrives as a pointer cast of the literal
-    const HirExpr *lit = init;
+    const HirExpr *lit = value;
     while (lit->kind == HIR_EXPR_CAST && lit->type->kind == HIR_TY_POINTER) lit = lit->unary.operand;
-    if (ty->kind == HIR_TY_POINTER && lit->kind == HIR_EXPR_STRING_LIT) {
-        g->init_kind = HIR_INIT_STRING;
-        g->str_val = lit->str_val;
-        g->str_len = lit->str_len;
-        return;
+    if (lit->kind == HIR_EXPR_STRING_LIT && !is_integer_type(ty)) {
+        out->kind = ty->kind == HIR_TY_ARRAY ? HIR_INIT_CHARS : HIR_INIT_STRING;
+        out->str_val = lit->str_val;
+        out->str_len = lit->str_len;
+        return true;
     }
-
-    if (is_func_ptr(ty) && lit->kind == HIR_EXPR_FUNC) {
-        g->init_kind = HIR_INIT_FUNC;
-        g->str_val = lit->var.link_name;
-        return;
+    if (ty->kind == HIR_TY_POINTER && eval_address(value, &out->str_val, &out->int_val)) {
+        out->kind = HIR_INIT_ADDR;
+        return true;
     }
 
     ConstVal v;
     const char *why = NULL;
-    if (!eval_const(init, &v, &why)) {
+    if (!eval_const(value, &v, &why)) {
         char msg[256];
-        snprintf(msg, sizeof(msg), "the initializer of global `%s` is not a constant", d->name);
-        diag_emit(tc->diag, DIAG_ERROR, span, msg, why);
-        return;
+        snprintf(msg, sizeof(msg), "the initializer of global `%s` is not a constant", name);
+        diag_emit(tc->diag, DIAG_ERROR, value->span, msg, why);
+        return false;
     }
     if (ty->kind == HIR_TY_POINTER && !is_func_ptr(ty) && (v.is_float || v.i != 0)) {
-        diag_emit(tc->diag, DIAG_ERROR, span,
-                  "a global pointer can only be initialized to `0` or a string literal",
+        diag_emit(tc->diag, DIAG_ERROR, value->span,
+                  "a global pointer can only be initialized to `0`, a string literal or an address",
                   "not a null pointer constant");
-        return;
+        return false;
     }
     if (is_float_type(ty)) {
-        g->init_kind = HIR_INIT_FLOAT;
-        g->float_val = const_as_float(v, init->type);
+        out->kind = HIR_INIT_FLOAT;
+        out->float_val = const_as_float(v, value->type);
     } else {
-        g->int_val = v.is_float ? (long long)v.f : v.i;
-        g->init_kind = g->int_val == 0 ? HIR_INIT_ZERO : HIR_INIT_INT;
+        out->int_val = v.is_float ? (long long)v.f : v.i;
     }
+    return true;
+}
+
+static int compare_init_offsets(const void *a, const void *b) {
+    size_t x = ((const HirConstInit *)a)->offset, y = ((const HirConstInit *)b)->offset;
+    return x < y ? -1 : x > y;
+}
+
+// Checks a global's initializer against its type and folds it into `g`
+static void fold_global_init(TypeChecker *tc, const AstDecl *d, bool is_unsized, HirGlobal *g) {
+    HirType *ty = g->type;
+    const AstExpr *init = unwrap_scalar_init(ty, d->var.init);
+    ArenaVec items = {0};
+    if (needs_init_list(ty, init)) {
+        if (!check_init_list(tc, ty, is_unsized, init, "global", &items)) return;
+    } else {
+        ARENA_VEC_PUSH(tc->arena, items, HirInitItem) = (HirInitItem){
+            .type = ty, .value = check_init_value(tc, ty, init, NULL, "global")
+        };
+    }
+
+    const HirInitItem *all = items.data;
+    ArenaVec folded = {0};
+    for (size_t i = 0; i < items.len; i++) {
+        HirConstInit c;
+        if (!fold_constant(tc, g->name, all[i].type, all[i].offset, all[i].value, &c)) continue;
+        if (c.kind == HIR_INIT_INT && c.int_val == 0) continue;   // Zero already
+        ARENA_VEC_PUSH(tc->arena, folded, HirConstInit) = c;
+    }
+    if (folded.len > 1) qsort(folded.data, folded.len, sizeof(HirConstInit), compare_init_offsets);
+    g->inits = folded.data;
+    g->init_count = (int)folded.len;
 }
 
 static HirGlobal *find_global(TypeChecker *tc, InternedStr name) {
@@ -2552,7 +2958,10 @@ static void report_conflicting_types(TypeChecker *tc, InternedStr name, const Hi
 static void check_global(TypeChecker *tc, const AstDecl *d) {
     // `extern int x = 1;` is a definition
     bool is_extern = d->storage == STORAGE_EXTERN && !d->var.init;
-    HirType *ty = variable_type(tc, resolve_ast_type(tc, d->var.type, d->span), d->var.attrs);
+    bool is_unsized = d->var.init && d->var.type->kind == TYPE_ARRAY && !d->var.type->array.length;
+    HirType *ty = is_unsized ? resolve_unsized_array(tc, d->var.type, d->span)
+                             : resolve_ast_type(tc, d->var.type, d->span);
+    ty = variable_type(tc, ty, d->var.attrs);
     if (ty->kind == HIR_TY_FUNC) {
         diag_emit(tc->diag, DIAG_ERROR, d->span,
                   "declaring a function with a typedef of a function type is not supported yet",
@@ -2569,6 +2978,10 @@ static void check_global(TypeChecker *tc, const AstDecl *d) {
         ty = tc->ty_error;
     }
 
+    HirGlobal def = {
+        .name = d->name, .type = ty, .span = d->span,
+        .is_extern = is_extern, .is_static = d->storage == STORAGE_STATIC
+    };
     Symbol *prev = find_in_scope(tc->current_scope, d->name);
     if (prev) {
         HirGlobal *g = find_global(tc, d->name);
@@ -2580,6 +2993,7 @@ static void check_global(TypeChecker *tc, const AstDecl *d) {
             diag_emit(tc->diag, DIAG_ERROR, d->span, msg, "redefined here");
             return;
         }
+        if (d->var.init && ty->kind != HIR_TY_ERROR) fold_global_init(tc, d, is_unsized, &def);
         if (!types_equal(prev->type, ty)) {
             report_conflicting_types(tc, d->name, prev->type, ty, d->span);
             return;
@@ -2595,17 +3009,13 @@ static void check_global(TypeChecker *tc, const AstDecl *d) {
         g->type = ty;
         g->span = d->span;
         prev->type = ty;
-        if (d->var.init) fold_global_init(tc, d, g);
+        g->inits = def.inits;
+        g->init_count = def.init_count;
         return;
     }
 
-    HirGlobal g = {
-        .name = d->name, .type = ty, .init_kind = HIR_INIT_ZERO, .span = d->span,
-        .is_extern = is_extern, .is_static = d->storage == STORAGE_STATIC
-    };
-    if (d->var.init && ty->kind != HIR_TY_ERROR) fold_global_init(tc, d, &g);
-
-    // Declared even when invalid, so its uses do not report it as missing
+    // Declared even when invalid, so its uses do not report it as missing, and before its
+    // initializer, which may take its address: `struct List head = { &head };`
     insert_symbol(tc, (Symbol){
         .name = d->name,
         .kind = SYM_VAR,
@@ -2614,7 +3024,8 @@ static void check_global(TypeChecker *tc, const AstDecl *d) {
         .span = d->span
     });
     if (ty->kind == HIR_TY_ERROR) return;
-    ARENA_VEC_PUSH(tc->arena, tc->globals, HirGlobal) = g;
+    if (d->var.init) fold_global_init(tc, d, is_unsized, &def);
+    ARENA_VEC_PUSH(tc->arena, tc->globals, HirGlobal) = def;
 }
 
 // Registers function declaration `d`. A function may be declared any number of times
@@ -3011,6 +3422,14 @@ static void hir_print_stmt(const HirStmt *s, int depth) {
             format_type_name(s->local_decl.type, ty_buf, sizeof(ty_buf));
             printf("LocalDecl %s#%u: %s", s->local_decl.name, s->local_decl.local_id, ty_buf);
             if (s->local_decl.init) { printf(" = "); hir_print_expr(s->local_decl.init); }
+            if (s->local_decl.has_init_list) {
+                printf(" = {");
+                for (int i = 0; i < s->local_decl.item_count; i++) {
+                    printf("%s[+%zu] ", i > 0 ? ", " : "", s->local_decl.items[i].offset);
+                    hir_print_expr(s->local_decl.items[i].value);
+                }
+                printf("}");
+            }
             printf("\n");
             break;
         }
@@ -3086,13 +3505,23 @@ void hir_print(const HirModule *mod) {
         format_type_name(g->type, ty_buf, sizeof(ty_buf));
         printf("HirGlobal `%s`: %s%s%s (size = %zu bytes) = ", g->name, g->is_static ? "static " : "",
                g->is_extern ? "extern " : "", ty_buf, g->type->size);
-        switch (g->init_kind) {
-            case HIR_INIT_ZERO:   printf(g->is_extern ? "(defined elsewhere)\n" : "zero\n"); break;
-            case HIR_INIT_INT:    printf("%lld\n", g->int_val); break;
-            case HIR_INIT_FLOAT:  printf("%g\n", g->float_val); break;
-            case HIR_INIT_STRING: printf("\"%s\"\n", g->str_val); break;
-            case HIR_INIT_FUNC:   printf("&%s\n", g->str_val); break;
+        if (g->init_count == 0) printf(g->is_extern ? "(defined elsewhere)" : "zero");
+        for (int k = 0; k < g->init_count; k++) {
+            const HirConstInit *c = &g->inits[k];
+            if (k > 0) printf(", ");
+            if (g->type->kind == HIR_TY_ARRAY || g->type->kind == HIR_TY_STRUCT) printf("[+%zu] ", c->offset);
+            switch (c->kind) {
+                case HIR_INIT_INT:    printf("%lld", c->int_val); break;
+                case HIR_INIT_FLOAT:  printf("%g", c->float_val); break;
+                case HIR_INIT_STRING:
+                case HIR_INIT_CHARS:  printf("\"%s\"", c->str_val); break;
+                case HIR_INIT_ADDR:
+                    printf("&%s", c->str_val);
+                    if (c->int_val) printf("%+lld", c->int_val);
+                    break;
+            }
         }
+        printf("\n");
     }
     if (mod->global_count > 0) printf("\n");
 

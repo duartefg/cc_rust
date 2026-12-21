@@ -30,13 +30,13 @@ typedef enum {
 typedef struct {
     MirOperandKind kind;
     HirType *type;
+    size_t str_len;       // MIR_OP_CONST_STR
     union {
         MirPlace place;
         long long int_val;
         double float_val;
         InternedStr str_val;
     };
-    size_t str_len;       // MIR_OP_CONST_STR
 } MirOperand;
 
 typedef enum {
@@ -49,7 +49,8 @@ typedef enum {
     MIR_RV_VA_START,       // Initialize the `va_list` that `va_ap` points to
     MIR_RV_VA_ARG,         // Fetch the next variadic argument (destination's type) from `va_ap`
     MIR_RV_GLOBAL_ADDR,    // Address of the global variable `global_name`
-    MIR_RV_FUNC_ADDR       // Address of the function whose symbol is `global_name`
+    MIR_RV_FUNC_ADDR,      // Address of the function whose symbol is `global_name`
+    MIR_RV_ZERO            // All bytes zero, for the start of `T x = { ... }`
 } MirRvalueKind;
 
 typedef struct {

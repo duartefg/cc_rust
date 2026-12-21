@@ -105,15 +105,23 @@ typedef enum {
     EXPR_VA_ARG,      // va_arg(ap, T)
     EXPR_CAST,        // (T)expr
     EXPR_SIZEOF,      // sizeof(T) or sizeof expr
-    EXPR_OFFSETOF     // __builtin_offsetof(T, member.designator[3])
+    EXPR_OFFSETOF,    // __builtin_offsetof(T, member.designator[3])
+    EXPR_INIT_LIST    // { 1, .x = 2, [3] = 4 }: only as (part of) a variable's initializer
 } AstExprKind;
 
-// One step of an offsetof member designator: `.field` or `[index]`
+// One step of a member designator, of `offsetof` or in an initializer: `.field` or `[index]`
 typedef struct {
     InternedStr field;             // NULL for `[index]`
     struct AstExpr *index;
     Span span;
-} AstOffsetofStep;
+} AstDesignator;
+
+// `value`, or `.a[2].b = value`
+typedef struct {
+    AstDesignator *steps;
+    int step_count;                // 0: initializes the next member or element
+    struct AstExpr *value;
+} AstInitItem;
 
 // Suffix and base of an integer literal, which pick its type (C11 6.4.4.1)
 #define INT_LIT_UNSIGNED 1   // `u` / `U` suffix
@@ -195,9 +203,14 @@ typedef struct AstExpr {
 
         struct {
             struct AstType *type;
-            AstOffsetofStep *steps;   // The first is always a field
+            AstDesignator *steps;     // The first is always a field
             int step_count;
         } offset_of;
+
+        struct {
+            AstInitItem *items;
+            int count;
+        } init_list;
     };
 } AstExpr;
 
@@ -240,7 +253,7 @@ typedef struct AstStmt {
         struct {
             AstType *type;
             InternedStr name;
-            AstExpr *init;
+            AstExpr *init;            // May be an EXPR_INIT_LIST
             AstAttr *attrs;
         } var_decl;
 
@@ -339,7 +352,7 @@ typedef struct AstDecl {
 
         struct {
             AstType *type;
-            AstExpr *init;     // Constant initializer, or NULL (zero-initialized)
+            AstExpr *init;     // Constant initializer or EXPR_INIT_LIST, or NULL (zero-initialized)
             AstAttr *attrs;
         } var;
     };

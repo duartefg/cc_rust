@@ -216,9 +216,9 @@ static void emit_store_place(CodegenCtx *cg, MirPlace place, const HirType *ty) 
     emit_store_rax(cg->out, ty, "(%rcx)");
 }
 
-// `len` characters of `str`, then a NUL
-static void emit_string_bytes(FILE *out, const char *str, size_t len) {
-    fprintf(out, "    .string \"");
+// `len` characters of `str`, then a NUL if `terminate`
+static void emit_string_bytes(FILE *out, const char *str, size_t len, bool terminate) {
+    fprintf(out, terminate ? "    .string \"" : "    .ascii \"");
     for (const char *p = str; p < str + len; p++) {
         if (*p == '\n') fprintf(out, "\\n");
         else if (*p == '\t') fprintf(out, "\\t");
@@ -259,7 +259,7 @@ static void emit_load_operand(CodegenCtx *cg, MirOperand op) {
             int str_id = cg->string_lit_count++;
             fprintf(cg->out, "    .section .rodata\n");
             fprintf(cg->out, ".LC_%s_%d:\n", cg->body->name, str_id);
-            emit_string_bytes(cg->out, op.str_val, op.str_len);
+            emit_string_bytes(cg->out, op.str_val, op.str_len, true);
             fprintf(cg->out, "    .text\n");
             fprintf(cg->out, "    leaq .LC_%s_%d(%%rip), %%rax\n", cg->body->name, str_id);
             break;
@@ -300,6 +300,22 @@ static void emit_copy_bytes(CodegenCtx *cg, size_t size) {
         fprintf(cg->out, "    movb %zu(%%rsi), %%al\n", off);
         fprintf(cg->out, "    movb %%al, %zu(%%rcx)\n", off);
     }
+}
+
+// Clears `size` bytes from the address in `%rcx` on (uses `%rax`, `%rcx`, `%rdi`)
+static void emit_zero_bytes(CodegenCtx *cg, size_t size) {
+    size_t off = 0;
+    if (size > 128) {
+        fprintf(cg->out, "    movq %%rcx, %%rdi\n");
+        fprintf(cg->out, "    movabsq $%zu, %%rcx\n", size / 8);
+        fprintf(cg->out, "    xorl %%eax, %%eax\n");
+        fprintf(cg->out, "    rep stosq\n");
+        fprintf(cg->out, "    movq %%rdi, %%rcx\n");
+        size %= 8;
+    }
+    for (; off + 8 <= size; off += 8) fprintf(cg->out, "    movq $0, %zu(%%rcx)\n", off);
+    for (; off + 4 <= size; off += 4) fprintf(cg->out, "    movl $0, %zu(%%rcx)\n", off);
+    for (; off < size; off++)         fprintf(cg->out, "    movb $0, %zu(%%rcx)\n", off);
 }
 
 // ----------------------------------------------------------------------------
@@ -550,6 +566,11 @@ static void emit_stmt(CodegenCtx *cg, MirStmt stmt) {
             }
             emit_load_operand(cg, rhs.use);
             emit_store_place(cg, lhs, lhs_ty);
+            break;
+
+        case MIR_RV_ZERO:
+            emit_place_addr(cg, lhs);
+            emit_zero_bytes(cg, lhs_ty->size);
             break;
 
         case MIR_RV_REF:
@@ -1064,56 +1085,72 @@ static void emit_function(CodegenCtx *cg, const MirBody *body) {
     free(cg->local_offsets);
 }
 
+// Emits constant `c` of global `name` and returns its size. `string_id` numbers the
+// global's string literals, which go in `.rodata`.
+static size_t emit_const_init(FILE *out, InternedStr name, const HirConstInit *c, int *string_id) {
+    const HirType *ty = c->type;
+    switch (c->kind) {
+        case HIR_INIT_INT:
+            switch (is_int(ty) ? ty->size : 8) {
+                case 1:  fprintf(out, "    .byte %lld\n", c->int_val); return 1;
+                case 2:  fprintf(out, "    .short %lld\n", c->int_val); return 2;
+                case 4:  fprintf(out, "    .long %lld\n", c->int_val); return 4;
+                default: fprintf(out, "    .quad %lld\n", c->int_val); return 8;
+            }
+        case HIR_INIT_FLOAT:
+            if (ty->kind == HIR_TY_FLOAT) {
+                float f = (float)c->float_val;
+                uint32_t bits = 0;
+                memcpy(&bits, &f, sizeof(float));
+                fprintf(out, "    .long %u\n", bits);
+                return 4;
+            } else {
+                unsigned long long bits = 0;
+                memcpy(&bits, &c->float_val, sizeof(double));
+                fprintf(out, "    .quad %llu\n", bits);
+                return 8;
+            }
+        case HIR_INIT_ADDR:
+            fprintf(out, "    .quad %s%+lld\n", c->str_val, c->int_val);
+            return 8;
+        case HIR_INIT_STRING: {
+            int id = (*string_id)++;
+            fprintf(out, "    .quad .LG_%s_%d\n", name, id);
+            fprintf(out, "    .section .rodata\n");
+            fprintf(out, ".LG_%s_%d:\n", name, id);
+            emit_string_bytes(out, c->str_val, c->str_len, true);
+            fprintf(out, "    .data\n");
+            return 8;
+        }
+        case HIR_INIT_CHARS: {
+            size_t len = c->str_len < ty->size ? c->str_len : ty->size;
+            emit_string_bytes(out, c->str_val, len, false);
+            return len;
+        }
+    }
+    return 0;
+}
+
 // A global variable: zero-filled ones go in `.bss`, the rest in `.data`
 // `extern` declarations take no space here: the linker finds them elsewhere.
 static void emit_global(FILE *out, const HirGlobal *g) {
     const HirType *ty = g->type;
     if (g->is_extern) return;
-    if (g->init_kind == HIR_INIT_ZERO) {
-        fprintf(out, "    .bss\n");
-    } else {
-        fprintf(out, "    .data\n");
-    }
+    fprintf(out, g->init_count == 0 ? "    .bss\n" : "    .data\n");
     if (!g->is_static) fprintf(out, "    .globl %s\n", g->name);
     fprintf(out, "    .align %zu\n", ty->align > 0 ? ty->align : 1);
     fprintf(out, "    .type %s, @object\n", g->name);
     fprintf(out, "    .size %s, %zu\n", g->name, ty->size);
     fprintf(out, "%s:\n", g->name);
 
-    switch (g->init_kind) {
-        case HIR_INIT_ZERO:
-            fprintf(out, "    .zero %zu\n", ty->size);
-            break;
-        case HIR_INIT_INT:
-            switch (is_int(ty) ? ty->size : 8) {
-                case 1:  fprintf(out, "    .byte %lld\n", g->int_val); break;
-                case 2:  fprintf(out, "    .short %lld\n", g->int_val); break;
-                case 4:  fprintf(out, "    .long %lld\n", g->int_val); break;
-                default: fprintf(out, "    .quad %lld\n", g->int_val); break;
-            }
-            break;
-        case HIR_INIT_FLOAT:
-            if (ty->kind == HIR_TY_FLOAT) {
-                float f = (float)g->float_val;
-                uint32_t bits = 0;
-                memcpy(&bits, &f, sizeof(float));
-                fprintf(out, "    .long %u\n", bits);
-            } else {
-                unsigned long long bits = 0;
-                memcpy(&bits, &g->float_val, sizeof(double));
-                fprintf(out, "    .quad %llu\n", bits);
-            }
-            break;
-        case HIR_INIT_FUNC:
-            fprintf(out, "    .quad %s\n", g->str_val);
-            break;
-        case HIR_INIT_STRING:
-            fprintf(out, "    .quad .LG_%s\n", g->name);
-            fprintf(out, "    .section .rodata\n");
-            fprintf(out, ".LG_%s:\n", g->name);
-            emit_string_bytes(out, g->str_val, g->str_len);
-            break;
+    size_t at = 0;
+    int string_id = 0;
+    for (int i = 0; i < g->init_count; i++) {
+        const HirConstInit *c = &g->inits[i];
+        if (c->offset > at) fprintf(out, "    .zero %zu\n", c->offset - at);
+        at = c->offset + emit_const_init(out, g->name, c, &string_id);
     }
+    if (ty->size > at) fprintf(out, "    .zero %zu\n", ty->size - at);
     fprintf(out, "    .text\n");
 }
 
