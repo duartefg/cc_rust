@@ -156,8 +156,8 @@ void parser_init(Parser *p, Preprocessor *pp, Arena *arena,
     p->interner = interner;
     p->diag = diag;
     // `va_list` is built in (see typeck), so `#include <stdarg.h>` is not required
-    ARENA_VEC_PUSH(arena, p->typedefs, InternedStr) = intern_slice(interner, "va_list", 7);
-    ARENA_VEC_PUSH(arena, p->typedefs, InternedStr) = intern_cstr(interner, "__builtin_va_list");
+    ARENA_VEC_PUSH(arena, p->typedefs, TypedefName) = (TypedefName){ intern_slice(interner, "va_list", 7), false };
+    ARENA_VEC_PUSH(arena, p->typedefs, TypedefName) = (TypedefName){ intern_cstr(interner, "__builtin_va_list"), false };
     advance(p);
 }
 
@@ -168,11 +168,24 @@ void parser_init(Parser *p, Preprocessor *pp, Arena *arena,
 static bool is_typedef_name(const Parser *p, Token tok) {
     if (tok.type != TOKEN_IDENTIFIER) return false;
     InternedStr name = intern_slice(p->interner, tok.start, (size_t)tok.length);
-    const InternedStr *names = p->typedefs.data;
-    for (size_t i = 0; i < p->typedefs.len; i++) {
-        if (names[i] == name) return true;
+    const TypedefName *names = p->typedefs.data;
+    for (size_t i = p->typedefs.len; i-- > 0;) {   // The innermost declaration counts
+        if (names[i].name == name) return !names[i].hidden;
     }
     return false;
+}
+
+// `name` is declared in the current block: as a typedef, or as something else, which hides
+// a typedef of that name until the block ends
+static void declare_ordinary_name(Parser *p, InternedStr name, bool is_typedef) {
+    if (!name) return;
+    if (!is_typedef) {
+        const TypedefName *names = p->typedefs.data;
+        size_t i = p->typedefs.len;
+        while (i > 0 && names[i - 1].name != name) i--;
+        if (i == 0 || names[i - 1].hidden) return;   // Hides nothing
+    }
+    ARENA_VEC_PUSH(p->arena, p->typedefs, TypedefName) = (TypedefName){ name, !is_typedef };
 }
 
 static bool token_is(Token tok, const char *word) {
@@ -1674,7 +1687,7 @@ static AstStmt *parse_statement(Parser *p);
 static AstStmt *parse_block(Parser *p) {
     Token lbrace = p->previous;
     ArenaVec stmts = {0};
-    size_t outer_tags = p->enum_tags.len, outer_scope = p->enum_scope;
+    size_t outer_tags = p->enum_tags.len, outer_scope = p->enum_scope, outer_names = p->typedefs.len;
     p->enum_scope = outer_tags;
 
     while (!check(p, TOKEN_RBRACE) && !check(p, TOKEN_EOF)) {
@@ -1683,6 +1696,7 @@ static AstStmt *parse_block(Parser *p) {
         ARENA_VEC_PUSH(p->arena, stmts, AstStmt *) = st;
         ensure_progress(p, before);
     }
+    p->typedefs.len = outer_names;
     p->enum_tags.len = outer_tags;
     p->enum_scope = outer_scope;
     consume(p, TOKEN_RBRACE, "unclosed block `{`", "expected `}` to close block");
@@ -1739,12 +1753,6 @@ static AstStmt *parse_local_declaration(Parser *p) {
     Span start_span = p->current.span;
     DeclSpecs specs;
     parse_decl_specs(p, &specs);
-    if (specs.is_typedef) {
-        char msg[128];
-        snprintf(msg, sizeof(msg), "`%.*s` declarations inside functions are not supported yet",
-                 specs.storage_tok.length, specs.storage_tok.start);
-        parser_error_at(p, specs.storage_tok, msg, "move this declaration to file scope");
-    }
 
     ArenaVec decls = {0};
     if (check(p, TOKEN_SEMICOLON)) {   // `struct P { ... };` declares only the struct
@@ -1756,7 +1764,15 @@ static AstStmt *parse_local_declaration(Parser *p) {
             AstAttr *attrs = specs.attrs;
             parse_attributes(p, &attrs);
             type = with_mode(p, type, specs.mode);
-            warn_ignored_attributes(p, attrs, true, PACKED_PLACEMENT);
+            if (specs.is_typedef) {
+                // One alignment counts for a type: as in gcc, one before the name wins
+                const AstAttr *before = specs.attrs;
+                while (before && before->is_packed) before = before->next;
+                if (before) attrs = specs.attrs;
+            } else {
+                warn_ignored_attributes(p, attrs, true, PACKED_PLACEMENT);
+            }
+            declare_ordinary_name(p, name.name, specs.is_typedef);   // Before its initializer, as in C
             AstStmt *stmt = ARENA_NEW(p->arena, AstStmt);
             stmt->kind = STMT_VAR_DECL;
             stmt->span = decls.len == 0 ? start_span : name.span;
@@ -1765,6 +1781,10 @@ static AstStmt *parse_local_declaration(Parser *p) {
             stmt->var_decl.attrs = attrs;
             stmt->var_decl.is_static = specs.storage == STORAGE_STATIC;
             stmt->var_decl.is_extern = specs.storage == STORAGE_EXTERN;
+            stmt->var_decl.is_typedef = specs.is_typedef;
+            if (specs.is_typedef && check(p, TOKEN_EQUAL)) {
+                parser_error_at(p, p->current, "a typedef cannot have an initializer", "remove the `= ...`");
+            }
             stmt->var_decl.init = match(p, TOKEN_EQUAL) ? parse_initializer(p) : NULL;
             if (name.name) ARENA_VEC_PUSH(p->arena, decls, AstStmt *) = stmt;
         } while (match(p, TOKEN_COMMA));
@@ -1851,6 +1871,7 @@ static AstStmt *parse_statement_node(Parser *p) {
     if (match(p, TOKEN_FOR)) {
         Span for_span = p->previous.span;
         consume(p, TOKEN_LPAREN, "expected `(` after `for`", "expected `(`");
+        size_t outer_names = p->typedefs.len;   // Names the initializer declares end with the loop
 
         AstStmt *init = NULL;
         if (!match(p, TOKEN_SEMICOLON)) {
@@ -1880,6 +1901,7 @@ static AstStmt *parse_statement_node(Parser *p) {
         consume(p, TOKEN_RPAREN, "expected `)` after `for` clauses", "expected `)`");
 
         AstStmt *body = parse_statement(p);
+        p->typedefs.len = outer_names;
 
         AstStmt *stmt = ARENA_NEW(p->arena, AstStmt);
         stmt->kind = STMT_FOR;
@@ -1899,7 +1921,7 @@ static AstStmt *parse_statement_node(Parser *p) {
         consume(p, TOKEN_LBRACE, "expected `{` to start `switch` body", "expected `{`");
 
         ArenaVec cases = {0};
-        size_t outer_tags = p->enum_tags.len, outer_scope = p->enum_scope;
+        size_t outer_tags = p->enum_tags.len, outer_scope = p->enum_scope, outer_names = p->typedefs.len;
         p->enum_scope = outer_tags;
 
         while (!check(p, TOKEN_RBRACE) && !check(p, TOKEN_EOF)) {
@@ -1937,6 +1959,7 @@ static AstStmt *parse_statement_node(Parser *p) {
             };
         }
 
+        p->typedefs.len = outer_names;
         p->enum_tags.len = outer_tags;
         p->enum_scope = outer_scope;
         consume(p, TOKEN_RBRACE, "unclosed `switch` body", "expected `}`");
@@ -2064,7 +2087,7 @@ static void parse_external_declaration(Parser *p, ArenaVec *out) {
         if (!name.name) return;  // Reported by parse_declarator
 
         if (specs.is_typedef) {
-            ARENA_VEC_PUSH(p->arena, p->typedefs, InternedStr) = name.name;
+            ARENA_VEC_PUSH(p->arena, p->typedefs, TypedefName) = (TypedefName){ name.name, false };
             AstDecl *decl = new_decl(p, DECL_TYPEDEF, &name);
             decl->type_def.target = type;
             p->in_typedef = p->in_typedef || p->has_volatile;
@@ -2084,7 +2107,11 @@ static void parse_external_declaration(Parser *p, ArenaVec *out) {
             refuse_aligned(p, attrs, "a function");
             ARENA_VEC_PUSH(p->arena, *out, AstDecl *) = decl;
             if (first && match(p, TOKEN_LBRACE)) {
+                // The parameters may hide typedefs in the body
+                size_t outer_names = p->typedefs.len;
+                for (int i = 0; i < type->func.param_count; i++) declare_ordinary_name(p, type->func.params[i].name, false);
                 decl->func.body = parse_block(p);
+                p->typedefs.len = outer_names;
                 decl->func.has_volatile = p->has_volatile;
                 return;
             }
@@ -2386,7 +2413,8 @@ static void print_stmt(const AstStmt *s, int depth) {
             break;
         case STMT_VAR_DECL:
             print_indent(depth);
-            printf("VarDecl: %s", s->var_decl.is_static ? "static " : s->var_decl.is_extern ? "extern " : "");
+            printf("VarDecl: %s", s->var_decl.is_static ? "static " : s->var_decl.is_extern ? "extern "
+                                  : s->var_decl.is_typedef ? "typedef " : "");
             print_type(s->var_decl.type);
             printf(" %s", s->var_decl.name);
             if (s->var_decl.init) {

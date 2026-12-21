@@ -300,6 +300,7 @@ typedef struct AstStmt {
             AstAttr *attrs;
             bool is_static;
             bool is_extern;           // Declares a global variable or a function
+            bool is_typedef;          // `typedef int Count;`: `type` gets the name `name`
         } var_decl;
 
         struct {
@@ -427,6 +428,13 @@ typedef struct {
 // compiler on a stack sized for it. Deeper input is a compile error, never a crash.
 #define PARSER_MAX_NESTING 10000
 
+// A name in `Parser.typedefs`: a typedef, or a variable that hides an outer typedef of
+// that name in its block
+typedef struct {
+    InternedStr name;
+    bool hidden;
+} TypedefName;
+
 typedef struct {
     Preprocessor *pp;
     Arena *arena;
@@ -445,7 +453,7 @@ typedef struct {
     int tallest;                     // Height of the tallest expression so far, see parse_type_of
     bool too_deep;                   // PARSER_MAX_NESTING was exceeded: parsing has stopped
 
-    ArenaVec typedefs;   // InternedStr names declared with `typedef`
+    ArenaVec typedefs;   // TypedefName: names declared with `typedef`, innermost last
     ArenaVec pending;    // AstDecl *: struct and enum definitions met inside a declaration
     ArenaVec enum_tags;  // AstEnum *: tagged enums in scope, innermost last
     size_t enum_scope;   // Where the current block's tags start in `enum_tags`

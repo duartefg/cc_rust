@@ -31,6 +31,7 @@ typedef struct Scope {
     Symbol *symbols;
     int count;
     int capacity;
+    size_t typedef_mark;   // Where its typedefs start in `typedefs`; they go when it ends
 } Scope;
 
 typedef struct {
@@ -500,11 +501,13 @@ static void push_scope(TypeChecker *tc) {
     s->parent = tc->current_scope;
     s->capacity = 16;
     s->symbols = ARENA_ARRAY(tc->arena, Symbol, 16);
+    s->typedef_mark = tc->typedefs.len;
     tc->current_scope = s;
 }
 
 static void pop_scope(TypeChecker *tc) {
     if (tc->current_scope) {
+        if (tc->current_scope->parent) tc->typedefs.len = tc->current_scope->typedef_mark;   // A block's typedefs
         tc->current_scope = tc->current_scope->parent;
     }
 }
@@ -691,7 +694,7 @@ static HirType *resolve_typedef(TypeChecker *tc, const AstType *ast, AstAttr *at
 // final layout. A typedef can only name earlier typedefs, so this cannot loop.
 static HirType *find_typedef(TypeChecker *tc, InternedStr alias) {
     const TypedefEntry *typedefs = tc->typedefs.data;
-    for (size_t i = 0; i < tc->typedefs.len; i++) {
+    for (size_t i = tc->typedefs.len; i-- > 0;) {   // The innermost one
         if (typedefs[i].alias != alias) continue;
         if (typedefs[i].ast && typedefs[i].target->kind != HIR_TY_ERROR) {
             return resolve_typedef(tc, typedefs[i].ast, typedefs[i].attrs,
@@ -2678,6 +2681,43 @@ static void report_conflicting_types(TypeChecker *tc, InternedStr name, const Hi
                                      const HirType *now, Span span);
 static bool types_equal_unsized(const HirType *a, const HirType *b);
 
+// The typedef named `name` that the current block declares, if any
+static const TypedefEntry *typedef_in_current_scope(TypeChecker *tc, InternedStr name) {
+    const TypedefEntry *typedefs = tc->typedefs.data;
+    for (size_t i = tc->current_scope->typedef_mark; i < tc->typedefs.len; i++) {
+        if (typedefs[i].alias == name) return &typedefs[i];
+    }
+    return NULL;
+}
+
+// `typedef struct Node Node;` in a block: the name means that type until the block ends
+static void declare_local_typedef(TypeChecker *tc, const AstStmt *stmt) {
+    InternedStr name = stmt->var_decl.name;
+    HirType *target = resolve_typedef(tc, stmt->var_decl.type, stmt->var_decl.attrs, false, stmt->span);
+    const TypedefEntry *earlier = typedef_in_current_scope(tc, name);
+    if (earlier) {   // C11 allows repeating it with the same type
+        if (!types_equal(earlier->target, target)) {
+            char msg[160];
+            snprintf(msg, sizeof(msg), "typedef `%s` is redefined with a different type", name);
+            diag_emit(tc->diag, DIAG_ERROR, stmt->span, msg, "conflicts with an earlier typedef");
+        }
+        return;
+    }
+    if (lookup_in_current_scope(tc, name)) {
+        char msg[128];
+        snprintf(msg, sizeof(msg), "redefinition of `%s` in the same scope", name);
+        diag_emit(tc->diag, DIAG_ERROR, stmt->span, msg, "redefined here");
+        return;
+    }
+    // The type is kept as resolved here, so that names in it (tags, `typeof(x)`) mean what
+    // they meant here. Only a struct still incomplete is resolved again on each use, to
+    // see it once it is defined.
+    bool incomplete = is_incomplete(target);
+    ARENA_VEC_PUSH(tc->arena, tc->typedefs, TypedefEntry) = (TypedefEntry){
+        name, target, incomplete ? stmt->var_decl.type : NULL, stmt->var_decl.attrs, incomplete, stmt->span
+    };
+}
+
 // Whether `ast` names a function type, as in `int f(int);` or `handler_fn on_exit;`
 static bool is_function_type(TypeChecker *tc, const AstType *ast, Span span) {
     if (ast->kind == TYPE_FUNCTION) return true;
@@ -2772,6 +2812,17 @@ static HirStmt *check_stmt(TypeChecker *tc, const AstStmt *stmt) {
             const AstType *ast_ty = stmt->var_decl.type;
             bool is_unsized = (stmt->var_decl.init || stmt->var_decl.is_extern) && ast_ty->kind == TYPE_ARRAY &&
                               !ast_ty->array.length;
+            if (stmt->var_decl.is_typedef) {
+                declare_local_typedef(tc, stmt);
+                out->kind = HIR_STMT_BLOCK;   // Nothing to run
+                out->block.is_decl_group = true;
+                return out;
+            }
+            if (typedef_in_current_scope(tc, stmt->var_decl.name)) {
+                char msg[128];
+                snprintf(msg, sizeof(msg), "`%s` is already a typedef in this block", stmt->var_decl.name);
+                diag_emit(tc->diag, DIAG_ERROR, stmt->span, msg, "redeclared as something else");
+            }
             if (stmt->var_decl.is_extern || is_function_type(tc, ast_ty, stmt->span)) {
                 declare_in_block(tc, stmt, is_unsized);
                 out->kind = HIR_STMT_BLOCK;   // Nothing to run
