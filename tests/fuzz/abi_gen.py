@@ -13,7 +13,7 @@ Compiling callee.c and caller.c with either compiler must give the same output.
 import random
 import sys
 
-INTS = ["char", "signed char", "unsigned char", "short", "unsigned short", "int",
+INTS = ["_Bool", "char", "signed char", "unsigned char", "short", "unsigned short", "int",
         "unsigned int", "long", "unsigned long"]
 FLOATS = ["float", "double"]
 # What the default promotions leave, so it can be read back with va_arg
@@ -71,7 +71,7 @@ class Aggregate:
                 self.members.append((f"long double {name}", "long double", name))
                 continue
             if roll < 0.28 and flavor != "float":
-                base, size = rng.choice([("int", 32), ("unsigned int", 32), ("long", 64), ("short", 16)])
+                base, size = rng.choice([("_Bool", 1), ("int", 32), ("unsigned int", 32), ("long", 64), ("short", 16)])
                 width = rng.randint(1, size)
                 self.members.append((f"{base} {name} : {width}", "bits", name))
                 continue

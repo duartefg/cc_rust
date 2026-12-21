@@ -90,6 +90,7 @@ static void synchronize(Parser *p) {
             case TOKEN_STATIC:
             case TOKEN_INT:
             case TOKEN_CHAR_KW:
+            case TOKEN_BOOL:
             case TOKEN_SHORT:
             case TOKEN_LONG:
             case TOKEN_SIGNED:
@@ -99,6 +100,7 @@ static void synchronize(Parser *p) {
             case TOKEN_DOUBLE:
             case TOKEN_IF:
             case TOKEN_WHILE:
+            case TOKEN_DO:
             case TOKEN_FOR:
             case TOKEN_SWITCH:
             case TOKEN_BREAK:
@@ -325,6 +327,7 @@ static bool is_type_start(const Parser *p) {
         case TOKEN_VOLATILE:
         case TOKEN_VOID:
         case TOKEN_CHAR_KW:
+        case TOKEN_BOOL:
         case TOKEN_SHORT:
         case TOKEN_INT:
         case TOKEN_LONG:
@@ -361,7 +364,7 @@ static bool is_decl_start(const Parser *p) {
 // The words of one type specifier, which C lets appear in any order
 // (`unsigned long int`, `long unsigned`, `int const`)
 typedef struct {
-    int n_signed, n_unsigned, n_short, n_long, n_int, n_char, n_float, n_double, n_void;
+    int n_signed, n_unsigned, n_short, n_long, n_int, n_char, n_float, n_double, n_void, n_bool;
     int n_other;        // `struct T` or a typedef name, which take no other words
     Token first;        // For diagnostics
 } TypeSpecWords;
@@ -374,14 +377,14 @@ static bool type_from_words(Parser *p, const TypeSpecWords *w, AstType *type) {
 
     const char *bad = NULL;
     if (w->n_signed > 1 || w->n_unsigned > 1 || w->n_int > 1 || w->n_char > 1 ||
-        w->n_short > 1 || w->n_long > 2 || w->n_float > 1 || w->n_double > 1 || w->n_void > 1) {
+        w->n_short > 1 || w->n_long > 2 || w->n_float > 1 || w->n_double > 1 || w->n_void > 1 || w->n_bool > 1) {
         bad = "duplicate type specifier";
     } else if (w->n_signed && w->n_unsigned) {
         bad = "a type cannot be both `signed` and `unsigned`";
     } else if (w->n_double && w->n_long > 1) {
         bad = "`long long double` is not a type";
-    } else if (w->n_other + w->n_void + w->n_float + w->n_double > 1 ||
-               ((w->n_other || w->n_void || w->n_float) && (sign || ints)) ||
+    } else if (w->n_other + w->n_void + w->n_bool + w->n_float + w->n_double > 1 ||
+               ((w->n_other || w->n_void || w->n_bool || w->n_float) && (sign || ints)) ||
                (w->n_double && (sign || w->n_short || w->n_int || w->n_char))) {
         bad = "these type specifiers cannot be combined";
     } else if (w->n_char && (w->n_short || w->n_long || w->n_int)) {
@@ -396,6 +399,7 @@ static bool type_from_words(Parser *p, const TypeSpecWords *w, AstType *type) {
     }
 
     if (w->n_void)        type->kind = TYPE_VOID;
+    else if (w->n_bool)   type->kind = TYPE_BOOL;
     else if (w->n_float)  type->kind = TYPE_FLOAT;
     else if (w->n_double) type->kind = w->n_long ? TYPE_LONG_DOUBLE : TYPE_DOUBLE;
     else if (w->n_char)   type->kind = TYPE_CHAR;
@@ -663,7 +667,8 @@ static void parse_decl_specs(Parser *p, DeclSpecs *specs) {
                    : t == TOKEN_SHORT ? &w.n_short   : t == TOKEN_LONG ? &w.n_long
                    : t == TOKEN_INT ? &w.n_int       : t == TOKEN_CHAR_KW ? &w.n_char
                    : t == TOKEN_FLOAT ? &w.n_float   : t == TOKEN_DOUBLE ? &w.n_double
-                   : t == TOKEN_VOID ? &w.n_void     : NULL;
+                   : t == TOKEN_VOID ? &w.n_void     : t == TOKEN_BOOL ? &w.n_bool
+                   : NULL;
         if (count) {
             if (words == 0) w.first = p->current;
             advance(p);
@@ -868,6 +873,7 @@ static AstType *parse_type(Parser *p) {
 
 typedef enum {
     PREC_NONE = 0,
+    PREC_COMMA,       // ,
     PREC_ASSIGN,      // = += -= *= /= %= &= |= ^= <<= >>=
     PREC_CONDITIONAL, // ?:
     PREC_OR,          // ||
@@ -880,12 +886,14 @@ typedef enum {
     PREC_SHIFT,       // << >>
     PREC_TERM,        // + -
     PREC_FACTOR,      // * / %
-    PREC_UNARY,       // ! ~ - * &
+    PREC_UNARY,       // ! ~ - * & ++ --
     PREC_POSTFIX      // () [] . -> ++ --
 } Precedence;
 
 static Precedence get_infix_precedence(TokenType type) {
     switch (type) {
+        case TOKEN_COMMA:
+            return PREC_COMMA;
         case TOKEN_EQUAL:
         case TOKEN_PLUS_EQUAL:
         case TOKEN_MINUS_EQUAL:
@@ -942,7 +950,13 @@ static Precedence get_infix_precedence(TokenType type) {
 
 static AstExpr *parse_expression_prec(Parser *p, Precedence min_prec);
 
+// A full expression, which the comma operator may join from several
 static AstExpr *parse_expression(Parser *p) {
+    return parse_expression_prec(p, PREC_COMMA);
+}
+
+// An expression where a comma means something else: an argument, an initializer
+static AstExpr *parse_assignment(Parser *p) {
     return parse_expression_prec(p, PREC_ASSIGN);
 }
 
@@ -1252,6 +1266,16 @@ static AstExpr *parse_prefix(Parser *p) {
         return expr;
     }
 
+    if (match(p, TOKEN_PLUS_PLUS) || match(p, TOKEN_MINUS_MINUS)) {
+        AstExpr *expr = ARENA_NEW(p->arena, AstExpr);
+        expr->kind = EXPR_INC_DEC;
+        expr->span = tok.span;
+        expr->inc_dec.op = tok.type;
+        expr->inc_dec.target = parse_expression_prec(p, PREC_UNARY);
+        expr->inc_dec.is_prefix = true;
+        return expr;
+    }
+
     parser_error_at(p, tok, "expected expression", "unexpected token");
     advance(p);
     AstExpr *err = ARENA_NEW(p->arena, AstExpr);
@@ -1265,10 +1289,10 @@ static AstExpr *parse_infix(Parser *p, AstExpr *lhs) {
 
     if (op.type == TOKEN_PLUS_PLUS || op.type == TOKEN_MINUS_MINUS) {
         AstExpr *expr = ARENA_NEW(p->arena, AstExpr);
-        expr->kind = EXPR_POST_INC;
+        expr->kind = EXPR_INC_DEC;
         expr->span = op.span;
-        expr->post_inc.op = op.type;
-        expr->post_inc.target = lhs;
+        expr->inc_dec.op = op.type;
+        expr->inc_dec.target = lhs;
         return expr;
     }
 
@@ -1276,7 +1300,7 @@ static AstExpr *parse_infix(Parser *p, AstExpr *lhs) {
         ArenaVec args = {0};
         if (!check(p, TOKEN_RPAREN)) {
             do {
-                AstExpr *arg = parse_expression(p);
+                AstExpr *arg = parse_assignment(p);
                 ARENA_VEC_PUSH(p->arena, args, AstExpr *) = arg;
             } while (match(p, TOKEN_COMMA));
         }
@@ -1361,7 +1385,7 @@ static AstExpr *finish_expr(Parser *p, AstExpr *e) {
     int h = 0;
     switch (e->kind) {
         case EXPR_UNARY:   h = expr_height(e->unary.operand); break;
-        case EXPR_POST_INC: h = expr_height(e->post_inc.target); break;
+        case EXPR_INC_DEC: h = expr_height(e->inc_dec.target); break;
         case EXPR_BINARY:  h = max_int(expr_height(e->binary.lhs), expr_height(e->binary.rhs)); break;
         case EXPR_CONDITIONAL:
             h = max_int(expr_height(e->conditional.cond),
@@ -1413,7 +1437,7 @@ static AstExpr *parse_constant_operand(Parser *p) {
 
 // An initializer: an expression, or a list `{ 1, .x = 2, [3] = { 4, 5 } }`
 static AstExpr *parse_initializer(Parser *p) {
-    if (!check(p, TOKEN_LBRACE)) return parse_constant_operand(p);
+    if (!check(p, TOKEN_LBRACE)) return parse_assignment(p);
     AstExpr *list = ARENA_NEW(p->arena, AstExpr);
     list->kind = EXPR_INIT_LIST;
     list->span = p->current.span;
@@ -1535,7 +1559,7 @@ static AstStmt *parse_local_declaration(Parser *p) {
     Span start_span = p->current.span;
     DeclSpecs specs;
     parse_decl_specs(p, &specs);
-    if (specs.is_typedef || specs.storage != STORAGE_NONE) {
+    if (specs.is_typedef || specs.storage == STORAGE_EXTERN) {
         char msg[128];
         snprintf(msg, sizeof(msg), "`%.*s` declarations inside functions are not supported yet",
                  specs.storage_tok.length, specs.storage_tok.start);
@@ -1558,9 +1582,8 @@ static AstStmt *parse_local_declaration(Parser *p) {
             stmt->var_decl.type = type;
             stmt->var_decl.name = name.name;
             stmt->var_decl.attrs = attrs;
-            stmt->var_decl.init = !match(p, TOKEN_EQUAL)       ? NULL
-                                : check(p, TOKEN_LBRACE) ? parse_initializer(p)
-                                                         : parse_expression(p);
+            stmt->var_decl.is_static = specs.storage == STORAGE_STATIC;
+            stmt->var_decl.init = match(p, TOKEN_EQUAL) ? parse_initializer(p) : NULL;
             if (name.name) ARENA_VEC_PUSH(p->arena, decls, AstStmt *) = stmt;
         } while (match(p, TOKEN_COMMA));
     }
@@ -1579,6 +1602,13 @@ static AstStmt *parse_local_declaration(Parser *p) {
 static AstStmt *parse_statement_node(Parser *p) {
     if (match(p, TOKEN_LBRACE)) {
         return parse_block(p);
+    }
+
+    if (match(p, TOKEN_SEMICOLON)) {   // `while (*++p);`: nothing to do
+        AstStmt *stmt = ARENA_NEW(p->arena, AstStmt);
+        stmt->kind = STMT_BLOCK;
+        stmt->span = p->previous.span;
+        return stmt;
     }
 
     if (is_decl_start(p)) return parse_local_declaration(p);
@@ -1614,6 +1644,24 @@ static AstStmt *parse_statement_node(Parser *p) {
         stmt->span = while_span;
         stmt->while_stmt.cond = cond;
         stmt->while_stmt.body = body;
+        return stmt;
+    }
+
+    if (match(p, TOKEN_DO)) {
+        Span do_span = p->previous.span;
+        AstStmt *body = parse_statement(p);
+        consume(p, TOKEN_WHILE, "expected `while` after the body of `do`", "expected `while`");
+        consume(p, TOKEN_LPAREN, "expected `(` after `while`", "expected `(`");
+        AstExpr *cond = parse_expression(p);
+        consume(p, TOKEN_RPAREN, "expected `)` after `while` condition", "expected `)`");
+        consume(p, TOKEN_SEMICOLON, "expected `;` after `do ... while (...)`", "expected `;`");
+
+        AstStmt *stmt = ARENA_NEW(p->arena, AstStmt);
+        stmt->kind = STMT_WHILE;
+        stmt->span = do_span;
+        stmt->while_stmt.cond = cond;
+        stmt->while_stmt.body = body;
+        stmt->while_stmt.is_do = true;
         return stmt;
     }
 
@@ -1890,6 +1938,7 @@ static void print_type(const AstType *t) {
     if (t->is_const) printf("const ");
     switch (t->kind) {
         case TYPE_VOID:         printf("void"); break;
+        case TYPE_BOOL:         printf("_Bool"); break;
         case TYPE_CHAR:         printf("%schar", t->is_unsigned ? "unsigned " : ""); break;
         case TYPE_SHORT:        printf("%sshort", t->is_unsigned ? "unsigned " : ""); break;
         case TYPE_INT:          printf("%sint", t->is_unsigned ? "unsigned " : ""); break;
@@ -1950,11 +1999,13 @@ static void print_expr(const AstExpr *e) {
             print_expr(e->unary.operand);
             printf(")");
             break;
-        case EXPR_POST_INC:
-            printf("(");
-            print_expr(e->post_inc.target);
-            printf("%s)", e->post_inc.op == TOKEN_PLUS_PLUS ? "++" : "--");
+        case EXPR_INC_DEC: {
+            const char *op = e->inc_dec.op == TOKEN_PLUS_PLUS ? "++" : "--";
+            printf("(%s", e->inc_dec.is_prefix ? op : "");
+            print_expr(e->inc_dec.target);
+            printf("%s)", e->inc_dec.is_prefix ? "" : op);
             break;
+        }
         case EXPR_BINARY:
             printf("(");
             print_expr(e->binary.lhs);
@@ -2088,7 +2139,7 @@ static void print_stmt(const AstStmt *s, int depth) {
             break;
         case STMT_VAR_DECL:
             print_indent(depth);
-            printf("VarDecl: ");
+            printf("VarDecl: %s", s->var_decl.is_static ? "static " : "");
             print_type(s->var_decl.type);
             printf(" %s", s->var_decl.name);
             if (s->var_decl.init) {
@@ -2107,7 +2158,7 @@ static void print_stmt(const AstStmt *s, int depth) {
             }
             break;
         case STMT_WHILE:
-            print_indent(depth); printf("While (");
+            print_indent(depth); printf(s->while_stmt.is_do ? "DoWhile (" : "While (");
             print_expr(s->while_stmt.cond); printf(")\n");
             print_stmt(s->while_stmt.body, depth + 1);
             break;

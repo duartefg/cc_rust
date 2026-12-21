@@ -13,6 +13,7 @@
 
 typedef enum {
     TYPE_VOID,
+    TYPE_BOOL,         // `_Bool`
     TYPE_CHAR,         // `char` and `signed char` (signed on x86_64); `unsigned char` sets is_unsigned
     TYPE_SHORT,
     TYPE_INT,
@@ -95,8 +96,8 @@ typedef enum {
     EXPR_STRING_LIT,
     EXPR_IDENT,
     EXPR_UNARY,
-    EXPR_POST_INC,    // i++ or i--
-    EXPR_BINARY,
+    EXPR_INC_DEC,     // ++i, i++, --i or i--
+    EXPR_BINARY,      // Also the comma operator
     EXPR_CONDITIONAL, // cond ? then_expr : else_expr
     EXPR_ASSIGN,
     EXPR_CALL,
@@ -149,10 +150,11 @@ typedef struct AstExpr {
         struct {
             TokenType op;      // TOKEN_PLUS_PLUS or TOKEN_MINUS_MINUS
             struct AstExpr *target;
-        } post_inc;
+            bool is_prefix;    // `++i`: the value is the new one
+        } inc_dec;
 
         struct {
-            TokenType op;      // +, -, *, /, ==, !=, <, <=, >, >=, &&, ||
+            TokenType op;      // +, -, *, /, ==, !=, <, <=, >, >=, &&, ||, TOKEN_COMMA
             struct AstExpr *lhs;
             struct AstExpr *rhs;
         } binary;
@@ -255,6 +257,7 @@ typedef struct AstStmt {
             InternedStr name;
             AstExpr *init;            // May be an EXPR_INIT_LIST
             AstAttr *attrs;
+            bool is_static;
         } var_decl;
 
         struct {
@@ -266,6 +269,7 @@ typedef struct AstStmt {
         struct {
             AstExpr *cond;
             struct AstStmt *body;
+            bool is_do;               // `do body while (cond);`
         } while_stmt;
 
         struct {

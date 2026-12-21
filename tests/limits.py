@@ -139,6 +139,16 @@ def deep_assign():
     return "int main() {\n    int a;\n    %s3;\n    return a;\n}\n" % ("a = " * DEEP)
 
 
+def deep_do():
+    n = 100
+    return ("int main() {\n    int x = 0;\n%s x++; %s\n    return x;\n}\n"
+            % ("do { " * n, "} while (x < 0); " * n))
+
+
+def deep_comma():
+    return "int main() {\n    int x = 0;\n    return (%s);\n}\n" % ", ".join("x++" for _ in range(DEEP))
+
+
 CASES = [
     ("long_block", long_block),
     ("many_functions", many_functions),
@@ -160,6 +170,8 @@ CASES = [
     ("deep_blocks", deep_blocks),
     ("deep_ifs", deep_ifs),
     ("deep_assign", deep_assign),
+    ("deep_do", deep_do),
+    ("deep_comma", deep_comma),
 ]
 
 

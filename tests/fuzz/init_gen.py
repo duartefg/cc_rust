@@ -10,9 +10,9 @@ earlier values. The program prints every scalar in every variable.
 import random
 import sys
 
-SCALARS = ["int", "char", "short", "long", "unsigned", "unsigned char", "double", "float", "char *"]
+SCALARS = ["int", "char", "short", "long", "unsigned", "unsigned char", "double", "float", "_Bool", "char *"]
 FORMATS = {"int": "%d", "char": "%d", "short": "%d", "long": "%ld", "unsigned": "%u",
-           "unsigned char": "%d", "double": "%g", "float": "%g", "char *": "%s"}
+           "unsigned char": "%d", "_Bool": "%d", "double": "%g", "float": "%g", "char *": "%s"}
 
 
 class Array:

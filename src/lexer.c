@@ -209,6 +209,7 @@ static TokenType identifier_type(Lexer *lexer) {
             break;
         case 'w': return check_keyword(lexer, 1, 4, "hile", TOKEN_WHILE);
         case '_':
+            if (check_keyword(lexer, 0, 5, "_Bool", TOKEN_BOOL) == TOKEN_BOOL) return TOKEN_BOOL;
             // GNU spellings that work even in a strict C89 mode; the kernel's headers use them
             if (check_keyword(lexer, 0, 10, "__signed__", TOKEN_SIGNED) == TOKEN_SIGNED ||
                 check_keyword(lexer, 0, 8, "__signed", TOKEN_SIGNED) == TOKEN_SIGNED) {

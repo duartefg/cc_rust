@@ -140,7 +140,7 @@ typedef struct {
     bool is_param;
     bool is_temp;
     bool is_borrow;   // Temp holding a pointer only to dereference it (`*s.p`): never owns
-    InternedStr global; // Temp holding the address of this global variable, else NULL
+    InternedStr global; // Temp holding the address of the global with this symbol, else NULL
     Span span;
 } MirLocalDecl;
 

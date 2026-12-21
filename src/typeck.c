@@ -20,7 +20,8 @@ typedef struct {
     uint32_t local_id;
     HirFunction *func_def; // For SYM_FUNC: its first declaration, which calls use
     bool is_defined;       // SYM_FUNC: a definition (with a body) was seen
-    bool is_global;        // SYM_VAR declared at file scope
+    bool is_global;        // SYM_VAR declared at file scope, or a `static` local
+    InternedStr link_name; // Of a global variable: its symbol
     long long enum_val;    // SYM_ENUMERATOR: the value's bits
     Span span;
 } Symbol;
@@ -49,6 +50,7 @@ typedef struct {
     // Builtin singleton types
     HirType *ty_error;
     HirType *ty_void;
+    HirType *ty_bool;
     HirType *ty_char;
     HirType *ty_uchar;
     HirType *ty_short;
@@ -78,6 +80,7 @@ typedef struct {
     uint32_t next_local_id;
     int loop_depth;
     int switch_depth;
+    int static_count;    // `static` locals so far, to name their symbols
 } TypeChecker;
 
 // The value of a constant expression
@@ -178,6 +181,11 @@ static bool is_float_type(const HirType *t) {
     return t->kind == HIR_TY_FLOAT || t->kind == HIR_TY_DOUBLE;
 }
 
+// A pointer, or an array, which becomes one
+static bool is_address_type(const HirType *t) {
+    return t->kind == HIR_TY_POINTER || t->kind == HIR_TY_ARRAY;
+}
+
 static bool is_numeric_type(const HirType *t) {
     return is_integer_type(t) || is_float_type(t);
 }
@@ -190,6 +198,7 @@ static bool same_arith_type(const HirType *a, const HirType *b) {
 // The integer type of `kind` and signedness
 static HirType *int_type_of(TypeChecker *tc, HirTypeKind kind, bool is_unsigned) {
     switch (kind) {
+        case HIR_TY_BOOL:  return tc->ty_bool;
         case HIR_TY_CHAR:  return is_unsigned ? tc->ty_uchar : tc->ty_char;
         case HIR_TY_SHORT: return is_unsigned ? tc->ty_ushort : tc->ty_short;
         case HIR_TY_INT:   return is_unsigned ? tc->ty_uint : tc->ty_int;
@@ -205,7 +214,7 @@ static HirType *promote(TypeChecker *tc, const HirType *t) {
         if (t->kind == HIR_TY_DOUBLE) return tc->ty_double;
         return (HirType *)t;
     }
-    if (t->kind == HIR_TY_CHAR || t->kind == HIR_TY_SHORT) return tc->ty_int;
+    if (t->kind == HIR_TY_BOOL || t->kind == HIR_TY_CHAR || t->kind == HIR_TY_SHORT) return tc->ty_int;
     return int_type_of(tc, t->kind, t->is_unsigned);
 }
 
@@ -264,9 +273,23 @@ static bool is_ptr_to_const(const HirType *t) {
 // Converts a checked value to the type of the place it is stored into: numeric
 // conversions, plus `T *` -> `const T *` (a shared borrow, marked for the MIR borrow
 // checker). Turning `const T *` back into `T *` would let a shared borrow write, so
-// it is rejected.
+// it is rejected. A pointer becomes a `_Bool` by comparing it with null.
 static HirExpr *coerce_value(TypeChecker *tc, HirExpr *e, HirType *target, Span span) {
     if (!e || !target) return e;
+    if (target->kind == HIR_TY_BOOL && e->type && is_address_type(e->type)) {
+        HirExpr *null = ARENA_NEW(tc->arena, HirExpr);
+        null->kind = HIR_EXPR_INT_LIT;
+        null->span = e->span;
+        null->type = tc->ty_int;
+        HirExpr *test = ARENA_NEW(tc->arena, HirExpr);
+        test->kind = HIR_EXPR_BINARY;
+        test->span = e->span;
+        test->type = tc->ty_int;
+        test->binary.op = TOKEN_BANG_EQUAL;
+        test->binary.lhs = e;
+        test->binary.rhs = null;
+        e = test;
+    }
     if (target->kind == HIR_TY_POINTER && e->type && e->type->kind == HIR_TY_POINTER) {
         if (is_ptr_to_const(e->type) && !is_ptr_to_const(target)) {
             char tbuf[128], vbuf[128], msg[320];
@@ -347,6 +370,7 @@ static void format_type_name_unqual(const HirType *t, char *buf, size_t cap) {
     switch (t->kind) {
         case HIR_TY_ERROR:  snprintf(buf, cap, "<error>"); break;
         case HIR_TY_VOID:   snprintf(buf, cap, "void"); break;
+        case HIR_TY_BOOL:   snprintf(buf, cap, "_Bool"); break;
         case HIR_TY_CHAR:   snprintf(buf, cap, "%schar", t->is_unsigned ? "unsigned " : ""); break;
         case HIR_TY_SHORT:  snprintf(buf, cap, "%sshort", t->is_unsigned ? "unsigned " : ""); break;
         case HIR_TY_INT:    snprintf(buf, cap, "%sint", t->is_unsigned ? "unsigned " : ""); break;
@@ -652,6 +676,7 @@ static HirType *resolve_ast_type(TypeChecker *tc, const AstType *ast_ty, Span sp
     HirType *base = tc->ty_error;
     switch (ast_ty->kind) {
         case TYPE_VOID:   base = tc->ty_void; break;
+        case TYPE_BOOL:   base = tc->ty_bool; break;
         case TYPE_CHAR:   base = int_type_of(tc, HIR_TY_CHAR, ast_ty->is_unsigned); break;
         case TYPE_SHORT:  base = int_type_of(tc, HIR_TY_SHORT, ast_ty->is_unsigned); break;
         case TYPE_INT:    base = int_type_of(tc, HIR_TY_INT, ast_ty->is_unsigned); break;
@@ -778,6 +803,9 @@ static bool is_assignable(const HirType *target, const AstExpr *rhs_ast, const H
 
     // Numeric widening/coercion (int <-> float/double/char)
     if (is_numeric_type(target) && is_numeric_type(rhs_ty)) return true;
+
+    // `_Bool ok = p;`: whether `p` is not null
+    if (target->kind == HIR_TY_BOOL && is_address_type(rhs_ty)) return true;
 
     if (target->kind == HIR_TY_POINTER) {
         if (is_null_constant(rhs_ast)) return true;
@@ -931,6 +959,41 @@ static HirExpr *check_expr(TypeChecker *tc, const AstExpr *expr) {
     return out;
 }
 
+// Checks an expression whose value is not used
+static HirExpr *check_discarded_expr(TypeChecker *tc, const AstExpr *expr) {
+    HirExpr *e = check_expr(tc, expr);
+    HirExpr *last = e;
+    while (last->kind == HIR_EXPR_COMMA) last = last->binary.rhs;   // `i++, j++`
+    if (last->kind == HIR_EXPR_ASSIGN) last->assign.is_unused = true;   // `i++;` needs no copy of `i`
+    return e;
+}
+
+// `a, b`: evaluates `a`, then `b`, whose value it gives
+static HirExpr *check_comma(TypeChecker *tc, const AstExpr *expr, HirExpr *out) {
+    HirExpr *lhs = check_discarded_expr(tc, expr->binary.lhs);
+    HirExpr *rhs = check_expr(tc, expr->binary.rhs);
+    if (lhs->type->kind == HIR_TY_ERROR || rhs->type->kind == HIR_TY_ERROR) return out;
+    if (rhs->type->kind == HIR_TY_ARRAY) {   // Becomes a pointer, as in any expression
+        HirExpr *cast = ARENA_NEW(tc->arena, HirExpr);
+        cast->kind = HIR_EXPR_CAST;
+        cast->span = rhs->span;
+        cast->type = make_pointer_type(tc->arena, rhs->type->array.elem, false);
+        cast->unary.operand = rhs;
+        rhs = cast;
+    }
+    out->kind = HIR_EXPR_COMMA;
+    out->type = rhs->type;
+    if (out->type->is_const) {   // The result is a value, not the `const` object
+        out->type = ARENA_NEW(tc->arena, HirType);
+        *out->type = *rhs->type;
+        out->type->is_const = false;
+    }
+    out->binary.op = TOKEN_COMMA;
+    out->binary.lhs = lhs;
+    out->binary.rhs = rhs;
+    return out;
+}
+
 static HirExpr *check_expr_kind(TypeChecker *tc, const AstExpr *expr) {
     HirExpr *out = ARENA_NEW(tc->arena, HirExpr);
     out->span = expr->span;
@@ -993,6 +1056,7 @@ static HirExpr *check_expr_kind(TypeChecker *tc, const AstExpr *expr) {
             out->is_lvalue = (sym->kind == SYM_VAR && sym->type->kind != HIR_TY_ARRAY);
             out->var.name = sym->name;
             out->var.local_id = sym->local_id;
+            out->var.link_name = sym->link_name;
             out->var.is_global = sym->is_global;
             return out;
         }
@@ -1080,16 +1144,16 @@ static HirExpr *check_expr_kind(TypeChecker *tc, const AstExpr *expr) {
             return out;
         }
 
-        case EXPR_POST_INC: {
-            HirExpr *target = check_expr(tc, expr->post_inc.target);
+        case EXPR_INC_DEC: {
+            HirExpr *target = check_expr(tc, expr->inc_dec.target);
             if (target->type->kind == HIR_TY_ERROR) return out;
             if (!target->is_lvalue) {
-                diag_emit(tc->diag, DIAG_ERROR, expr->post_inc.target->span,
+                diag_emit(tc->diag, DIAG_ERROR, expr->inc_dec.target->span,
                           "cannot increment/decrement non-lvalue expression", "invalid target");
                 return out;
             }
             if (target->type->is_const) {
-                diag_emit(tc->diag, DIAG_ERROR, expr->post_inc.target->span,
+                diag_emit(tc->diag, DIAG_ERROR, expr->inc_dec.target->span,
                           "cannot assign to `const`-qualified variable", "cannot mutate const");
                 return out;
             }
@@ -1107,19 +1171,21 @@ static HirExpr *check_expr_kind(TypeChecker *tc, const AstExpr *expr) {
             one->type = tc->ty_int;
             one->span = expr->span;
             one->int_val = 1;
-            one = coerce_numeric(tc, one, target->type);
+            // A `_Bool` is stepped as an `int`, then converted back: `b++` always gives 1
+            if (target->type->kind != HIR_TY_BOOL) one = coerce_numeric(tc, one, target->type);
 
             out->kind = HIR_EXPR_ASSIGN;
             out->type = target->type;
-            out->assign.op = (expr->post_inc.op == TOKEN_PLUS_PLUS) ? TOKEN_PLUS_EQUAL : TOKEN_MINUS_EQUAL;
+            out->assign.op = (expr->inc_dec.op == TOKEN_PLUS_PLUS) ? TOKEN_PLUS_EQUAL : TOKEN_MINUS_EQUAL;
             out->assign.target = target;
             out->assign.value = one;
-            out->assign.yields_old = true;
+            out->assign.yields_old = !expr->inc_dec.is_prefix;
             out->assign.is_step = true;
             return out;
         }
 
         case EXPR_BINARY: {
+            if (expr->binary.op == TOKEN_COMMA) return check_comma(tc, expr, out);
             HirExpr *lhs = check_expr(tc, expr->binary.lhs);
             HirExpr *rhs = check_expr(tc, expr->binary.rhs);
             if (lhs->type->kind == HIR_TY_ERROR || rhs->type->kind == HIR_TY_ERROR) return out;
@@ -1127,8 +1193,11 @@ static HirExpr *check_expr_kind(TypeChecker *tc, const AstExpr *expr) {
             TokenType op = expr->binary.op;
 
             if (op == TOKEN_EQUAL_EQUAL || op == TOKEN_BANG_EQUAL) {
-                if (!is_assignable(lhs->type, expr->binary.rhs, rhs->type) &&
-                    !is_assignable(rhs->type, expr->binary.lhs, lhs->type)) {
+                bool mixes_bool = (lhs->type->kind == HIR_TY_BOOL && is_address_type(rhs->type)) ||
+                                  (rhs->type->kind == HIR_TY_BOOL && is_address_type(lhs->type));
+                if (mixes_bool ||
+                    (!is_assignable(lhs->type, expr->binary.rhs, rhs->type) &&
+                     !is_assignable(rhs->type, expr->binary.lhs, lhs->type))) {
                     char lbuf[128], rbuf[128], msg[320];
                     format_type_name(lhs->type, lbuf, sizeof(lbuf));
                     format_type_name(rhs->type, rbuf, sizeof(rbuf));
@@ -1543,7 +1612,8 @@ static HirExpr *check_expr_kind(TypeChecker *tc, const AstExpr *expr) {
                           "first operand of `va_arg` must be a `va_list`", "expected `va_list`");
                 return out;
             }
-            if (ty->kind == HIR_TY_CHAR || ty->kind == HIR_TY_SHORT || ty->kind == HIR_TY_FLOAT) {
+            if (ty->kind == HIR_TY_BOOL || ty->kind == HIR_TY_CHAR || ty->kind == HIR_TY_SHORT ||
+                ty->kind == HIR_TY_FLOAT) {
                 char tbuf[128], msg[256];
                 format_type_name(ty, tbuf, sizeof(tbuf));
                 const char *promoted = ty->kind == HIR_TY_FLOAT ? "double" : "int";
@@ -1595,6 +1665,10 @@ static HirExpr *check_expr_kind(TypeChecker *tc, const AstExpr *expr) {
                     return out;
                 }
                 return conv;
+            }
+
+            if (target->kind == HIR_TY_BOOL && is_address_type(from)) {
+                return coerce_value(tc, operand, target, expr->span);
             }
 
             if (target->kind == HIR_TY_POINTER) {
@@ -2122,12 +2196,7 @@ static bool check_init_list(TypeChecker *tc, HirType *ty, bool is_unsized, const
 // 5. STATEMENT TYPE CHECKING & LOWERING
 // ============================================================================
 
-// Checks an expression whose value is not used
-static HirExpr *check_discarded_expr(TypeChecker *tc, const AstExpr *expr) {
-    HirExpr *e = check_expr(tc, expr);
-    if (e->kind == HIR_EXPR_ASSIGN) e->assign.is_unused = true;   // `i++;` needs no copy of `i`
-    return e;
-}
+static void define_static_local(TypeChecker *tc, const AstStmt *stmt, HirType *ty, bool is_unsized);
 
 static HirStmt *check_stmt(TypeChecker *tc, const AstStmt *stmt) {
     HirStmt *out = ARENA_NEW(tc->arena, HirStmt);
@@ -2177,6 +2246,13 @@ static HirStmt *check_stmt(TypeChecker *tc, const AstStmt *stmt) {
                 snprintf(msg, sizeof(msg), "redefinition of `%s` in the same scope",
                          stmt->var_decl.name);
                 diag_emit(tc->diag, DIAG_ERROR, stmt->span, msg, "redefined here");
+            }
+
+            if (stmt->var_decl.is_static) {
+                define_static_local(tc, stmt, var_ty, is_unsized);
+                out->kind = HIR_STMT_BLOCK;   // Nothing to run: it is set before the program starts
+                out->block.is_decl_group = true;
+                return out;
             }
 
             // In scope in its own initializer, as in `T *p = malloc(sizeof(*p))`
@@ -2240,6 +2316,7 @@ static HirStmt *check_stmt(TypeChecker *tc, const AstStmt *stmt) {
             out->kind = HIR_STMT_WHILE;
             out->while_stmt.cond = cond;
             out->while_stmt.body = body;
+            out->while_stmt.is_do = stmt->while_stmt.is_do;
             return out;
         }
 
@@ -2247,6 +2324,14 @@ static HirStmt *check_stmt(TypeChecker *tc, const AstStmt *stmt) {
             push_scope(tc);
 
             HirStmt *init_hir = stmt->for_stmt.init ? check_stmt(tc, stmt->for_stmt.init) : NULL;
+            const AstStmt *first = stmt->for_stmt.init;
+            while (first && first->kind == STMT_BLOCK && first->block.stmt_count > 0) {
+                first = first->block.stmts[first->block.stmt_count - 1];
+            }
+            if (first && first->kind == STMT_VAR_DECL && first->var_decl.is_static) {
+                diag_emit(tc->diag, DIAG_ERROR, first->span, "a `for` loop cannot declare a `static` variable",
+                          "declare it before the loop");
+            }
 
             HirExpr *cond_hir = NULL;
             if (stmt->for_stmt.cond) {
@@ -2477,7 +2562,9 @@ static bool eval_const(const HirExpr *e, ConstVal *out, const char **why) {
                 double f = const_as_float(v, e->unary.operand->type);
                 *out = (ConstVal){ .is_float = true, .f = e->type->kind == HIR_TY_FLOAT ? (double)(float)f : f };
             } else if (is_integer_type(e->type)) {
-                if (v.is_float) {
+                if (v.is_float && e->type->kind == HIR_TY_BOOL) {
+                    *out = (ConstVal){ .i = v.f != 0.0 };
+                } else if (v.is_float) {
                     if (!float_fits_int(v.f, e->type)) {
                         *why = "the value does not fit in the integer type";
                         return false;
@@ -2666,8 +2753,9 @@ static int bit_field_width(TypeChecker *tc, const AstField *af, const HirType *f
     }
     long long w;
     if (!eval_int_constant(tc, af->bit_width, "bit-field width", &w)) return -1;
-    if (w < 0 || w > (long long)fty->size * 8) {
-        snprintf(msg, sizeof(msg), "a bit-field of this type must be 0 to %d bits wide", (int)fty->size * 8);
+    int max = fty->kind == HIR_TY_BOOL ? 1 : (int)fty->size * 8;
+    if (w < 0 || w > max) {
+        snprintf(msg, sizeof(msg), "a bit-field of this type must be 0 to %d bits wide", max);
         diag_emit(tc->diag, DIAG_ERROR, af->bit_width->span, msg, "invalid width");
         return -1;
     }
@@ -2821,7 +2909,7 @@ static bool eval_address(const HirExpr *e, InternedStr *symbol, long long *adden
 static bool eval_place(const HirExpr *e, InternedStr *symbol, long long *addend) {
     switch (e->kind) {
         case HIR_EXPR_VAR:
-            *symbol = e->var.name;
+            *symbol = e->var.link_name;
             *addend = 0;
             return e->var.is_global;
         case HIR_EXPR_FIELD:
@@ -2866,8 +2954,13 @@ static bool eval_address(const HirExpr *e, InternedStr *symbol, long long *adden
     }
 }
 
-// Folds `value`, which initializes the `ty` at byte `offset` of global `name`, into `out`
-static bool fold_constant(TypeChecker *tc, InternedStr name, HirType *ty, size_t offset, const HirExpr *value,
+// What messages call `g`
+static const char *global_word(const HirGlobal *g) {
+    return g->link_name == g->name ? "global" : "static";
+}
+
+// Folds `value`, which initializes the `ty` at byte `offset` of `g`, into `out`
+static bool fold_constant(TypeChecker *tc, const HirGlobal *g, HirType *ty, size_t offset, const HirExpr *value,
                           HirConstInit *out) {
     *out = (HirConstInit){ .kind = HIR_INIT_INT, .offset = offset, .type = ty };
     if (ty->kind == HIR_TY_ERROR || value->type->kind == HIR_TY_ERROR) return false;   // Reported
@@ -2890,14 +2983,15 @@ static bool fold_constant(TypeChecker *tc, InternedStr name, HirType *ty, size_t
     const char *why = NULL;
     if (!eval_const(value, &v, &why)) {
         char msg[256];
-        snprintf(msg, sizeof(msg), "the initializer of global `%s` is not a constant", name);
+        snprintf(msg, sizeof(msg), "the initializer of %s `%s` is not a constant", global_word(g), g->name);
         diag_emit(tc->diag, DIAG_ERROR, value->span, msg, why);
         return false;
     }
     if (ty->kind == HIR_TY_POINTER && !is_func_ptr(ty) && (v.is_float || v.i != 0)) {
-        diag_emit(tc->diag, DIAG_ERROR, value->span,
-                  "a global pointer can only be initialized to `0`, a string literal or an address",
-                  "not a null pointer constant");
+        char msg[128];
+        snprintf(msg, sizeof(msg), "a %s pointer can only be initialized to `0`, a string literal or an address",
+                 global_word(g));
+        diag_emit(tc->diag, DIAG_ERROR, value->span, msg, "not a null pointer constant");
         return false;
     }
     if (is_float_type(ty)) {
@@ -2914,16 +3008,16 @@ static int compare_init_offsets(const void *a, const void *b) {
     return x < y ? -1 : x > y;
 }
 
-// Checks a global's initializer against its type and folds it into `g`
-static void fold_global_init(TypeChecker *tc, const AstDecl *d, bool is_unsized, HirGlobal *g) {
+// Checks the initializer of `g` against its type and folds it into `g`
+static void fold_global_init(TypeChecker *tc, const AstExpr *init, bool is_unsized, HirGlobal *g) {
     HirType *ty = g->type;
-    const AstExpr *init = unwrap_scalar_init(ty, d->var.init);
+    init = unwrap_scalar_init(ty, init);
     ArenaVec items = {0};
     if (needs_init_list(ty, init)) {
-        if (!check_init_list(tc, ty, is_unsized, init, "global", &items)) return;
+        if (!check_init_list(tc, ty, is_unsized, init, global_word(g), &items)) return;
     } else {
         ARENA_VEC_PUSH(tc->arena, items, HirInitItem) = (HirInitItem){
-            .type = ty, .value = check_init_value(tc, ty, init, NULL, "global")
+            .type = ty, .value = check_init_value(tc, ty, init, NULL, global_word(g))
         };
     }
 
@@ -2931,7 +3025,7 @@ static void fold_global_init(TypeChecker *tc, const AstDecl *d, bool is_unsized,
     ArenaVec folded = {0};
     for (size_t i = 0; i < items.len; i++) {
         HirConstInit c;
-        if (!fold_constant(tc, g->name, all[i].type, all[i].offset, all[i].value, &c)) continue;
+        if (!fold_constant(tc, g, all[i].type, all[i].offset, all[i].value, &c)) continue;
         if (c.kind == HIR_INIT_INT && c.int_val == 0) continue;   // Zero already
         ARENA_VEC_PUSH(tc->arena, folded, HirConstInit) = c;
     }
@@ -2943,7 +3037,7 @@ static void fold_global_init(TypeChecker *tc, const AstDecl *d, bool is_unsized,
 static HirGlobal *find_global(TypeChecker *tc, InternedStr name) {
     HirGlobal *globals = tc->globals.data;
     for (size_t i = 0; i < tc->globals.len; i++) {
-        if (globals[i].name == name) return &globals[i];
+        if (globals[i].link_name == name) return &globals[i];   // Not a `static` local
     }
     return NULL;
 }
@@ -2985,7 +3079,7 @@ static void check_global(TypeChecker *tc, const AstDecl *d) {
     }
 
     HirGlobal def = {
-        .name = d->name, .type = ty, .span = d->span,
+        .name = d->name, .link_name = d->name, .type = ty, .span = d->span,
         .is_extern = is_extern, .is_static = d->storage == STORAGE_STATIC
     };
     Symbol *prev = find_in_scope(tc->current_scope, d->name);
@@ -2999,7 +3093,7 @@ static void check_global(TypeChecker *tc, const AstDecl *d) {
             diag_emit(tc->diag, DIAG_ERROR, d->span, msg, "redefined here");
             return;
         }
-        if (d->var.init && ty->kind != HIR_TY_ERROR) fold_global_init(tc, d, is_unsized, &def);
+        if (d->var.init && ty->kind != HIR_TY_ERROR) fold_global_init(tc, d->var.init, is_unsized, &def);
         if (!types_equal(prev->type, ty)) {
             report_conflicting_types(tc, d->name, prev->type, ty, d->span);
             return;
@@ -3027,10 +3121,28 @@ static void check_global(TypeChecker *tc, const AstDecl *d) {
         .kind = SYM_VAR,
         .type = ty,
         .is_global = true,
+        .link_name = d->name,
         .span = d->span
     });
     if (ty->kind == HIR_TY_ERROR) return;
-    if (d->var.init) fold_global_init(tc, d, is_unsized, &def);
+    if (d->var.init) fold_global_init(tc, d->var.init, is_unsized, &def);
+    ARENA_VEC_PUSH(tc->arena, tc->globals, HirGlobal) = def;
+}
+
+// A `static` variable inside a function: a global that only its block can name
+static void define_static_local(TypeChecker *tc, const AstStmt *stmt, HirType *ty, bool is_unsized) {
+    char symbol[256];
+    snprintf(symbol, sizeof(symbol), "%.200s.%d", stmt->var_decl.name, tc->static_count++);
+    HirGlobal def = {
+        .name = stmt->var_decl.name, .link_name = intern_cstr(tc->interner, symbol),
+        .type = ty, .is_static = true, .span = stmt->span
+    };
+    insert_symbol(tc, (Symbol){
+        .name = def.name, .kind = SYM_VAR, .type = ty, .is_global = true,
+        .link_name = def.link_name, .span = stmt->span
+    });
+    if (ty->kind == HIR_TY_ERROR) return;
+    if (stmt->var_decl.init) fold_global_init(tc, stmt->var_decl.init, is_unsized, &def);
     ARENA_VEC_PUSH(tc->arena, tc->globals, HirGlobal) = def;
 }
 
@@ -3222,6 +3334,7 @@ HirModule *typeck_lower_ast(const AstTranslationUnit *tu, Arena *hir_arena,
 
     tc.ty_error  = make_primitive_type(hir_arena, HIR_TY_ERROR,  0, 1);
     tc.ty_void   = make_primitive_type(hir_arena, HIR_TY_VOID,   0, 1);
+    tc.ty_bool   = make_int_type(hir_arena, HIR_TY_BOOL,  1, true);
     tc.ty_char   = make_int_type(hir_arena, HIR_TY_CHAR,  1, false);
     tc.ty_uchar  = make_int_type(hir_arena, HIR_TY_CHAR,  1, true);
     tc.ty_short  = make_int_type(hir_arena, HIR_TY_SHORT, 2, false);
@@ -3378,6 +3491,7 @@ static void hir_print_expr(const HirExpr *e) {
             printf(" ? "); hir_print_expr(e->conditional.then_expr);
             printf(" : "); hir_print_expr(e->conditional.else_expr);
             printf("): %s", ty_buf); break;
+        case HIR_EXPR_COMMA:
         case HIR_EXPR_BINARY:
             printf("("); hir_print_expr(e->binary.lhs);
             printf(" %.*s ", e->span.length, e->span.start);
@@ -3449,7 +3563,7 @@ static void hir_print_stmt(const HirStmt *s, int depth) {
             }
             break;
         case HIR_STMT_WHILE:
-            printf("HirWhile ("); hir_print_expr(s->while_stmt.cond); printf(")\n");
+            printf(s->while_stmt.is_do ? "HirDoWhile (" : "HirWhile ("); hir_print_expr(s->while_stmt.cond); printf(")\n");
             hir_print_stmt(s->while_stmt.body, depth + 1);
             break;
         case HIR_STMT_SWITCH:
@@ -3509,7 +3623,7 @@ void hir_print(const HirModule *mod) {
         const HirGlobal *g = &mod->globals[i];
         char ty_buf[160];
         format_type_name(g->type, ty_buf, sizeof(ty_buf));
-        printf("HirGlobal `%s`: %s%s%s (size = %zu bytes) = ", g->name, g->is_static ? "static " : "",
+        printf("HirGlobal `%s`: %s%s%s (size = %zu bytes) = ", g->link_name, g->is_static ? "static " : "",
                g->is_extern ? "extern " : "", ty_buf, g->type->size);
         if (g->init_count == 0) printf(g->is_extern ? "(defined elsewhere)" : "zero");
         for (int k = 0; k < g->init_count; k++) {

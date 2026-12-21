@@ -14,6 +14,7 @@
 typedef enum {
     HIR_TY_ERROR,   // Poison type to prevent cascading errors
     HIR_TY_VOID,
+    HIR_TY_BOOL,    // `_Bool`: 0 or 1, and unsigned
     HIR_TY_CHAR,    // Integer kinds, by rank; `is_unsigned` gives their signedness
     HIR_TY_SHORT,
     HIR_TY_INT,
@@ -74,14 +75,16 @@ struct HirType {
 };
 
 static inline bool hir_is_integer(const HirType *t) {
-    return t && (t->kind == HIR_TY_CHAR || t->kind == HIR_TY_SHORT ||
+    return t && (t->kind == HIR_TY_BOOL || t->kind == HIR_TY_CHAR || t->kind == HIR_TY_SHORT ||
                  t->kind == HIR_TY_INT || t->kind == HIR_TY_LONG);
 }
 
 // Truncates `v` to the width of integer type `t`, then sign- or zero-extends it back
 // to 64 bits. Every integer constant is kept in this form, the same one the code
 // generator keeps values in `%rax`; `unsigned long` values above LLONG_MAX are negative.
+// Any value but 0 becomes 1 as a `_Bool`.
 static inline long long hir_int_normalize(const HirType *t, unsigned long long v) {
+    if (t->kind == HIR_TY_BOOL) return v != 0;
     int bits = (int)t->size * 8;
     if (bits <= 0 || bits >= 64) return (long long)v;
     unsigned long long mask = (1ULL << bits) - 1;
@@ -104,6 +107,7 @@ typedef enum {
     HIR_EXPR_DEREF,       // *ptr
     HIR_EXPR_UNARY,       // -x, !x
     HIR_EXPR_BINARY,      // lhs op rhs
+    HIR_EXPR_COMMA,       // binary.lhs, binary.rhs: evaluate both, the value is the second
     HIR_EXPR_CONDITIONAL, // cond ? then_expr : else_expr, both arms of the result type
     HIR_EXPR_ASSIGN,      // target = value
     HIR_EXPR_CALL,        // fn(args...)
@@ -129,7 +133,7 @@ typedef struct HirExpr {
             InternedStr name;
             uint32_t local_id; // Unique slot ID for MIR/borrow checker (locals only)
             bool is_global;    // A global variable, addressed by `name`
-            InternedStr link_name; // HIR_EXPR_FUNC only
+            InternedStr link_name; // The symbol of a function or global variable
         } var;
 
         struct {
@@ -154,7 +158,7 @@ typedef struct HirExpr {
             struct HirExpr *target;
             struct HirExpr *value;
             bool yields_old;   // `x++`: the value is the one before; else the one stored
-            bool is_step;      // `x++`: a pointer's value is only borrowed from `x`
+            bool is_step;      // `x++`, `++x`: a pointer's value is only borrowed from `x`
             bool is_unused;    // The value is not used
         } assign;
 
@@ -232,6 +236,7 @@ typedef struct HirStmt {
         struct {
             HirExpr *cond;
             struct HirStmt *body;
+            bool is_do;           // The body runs before the first test
             struct HirStmt *step; // Non-NULL when desugared from `for (init; cond; step)`
         } while_stmt;
 
@@ -291,6 +296,7 @@ typedef struct {
 
 typedef struct {
     InternedStr name;
+    InternedStr link_name; // Its symbol: `name`, or `name.N` for a `static` local
     HirType *type;
     bool is_extern;       // Declared only (`extern int x;`): defined elsewhere
     bool is_static;       // Internal linkage: no `.globl`

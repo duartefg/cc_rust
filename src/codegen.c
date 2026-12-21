@@ -58,6 +58,21 @@ static void emit_convert(FILE *out, const HirType *from, const HirType *to) {
     if (!(from_fp || is_int(from)) || !(to_fp || is_int(to))) return;
     if (from->kind == to->kind && from->is_unsigned == to->is_unsigned) return;
 
+    if (to->kind == HIR_TY_BOOL) {   // 1 unless the value is zero; a NaN is not zero
+        if (from_fp) {
+            emit_rax_to_xmm(out, from, "%xmm0");
+            fprintf(out, "    xorps %%xmm1, %%xmm1\n");
+            fprintf(out, "    %s %%xmm1, %%xmm0\n", from->kind == HIR_TY_DOUBLE ? "ucomisd" : "ucomiss");
+            fprintf(out, "    setne %%al\n");
+            fprintf(out, "    setp %%dl\n");
+            fprintf(out, "    orb %%dl, %%al\n");
+        } else {
+            fprintf(out, "    testq %%rax, %%rax\n");
+            fprintf(out, "    setne %%al\n");
+        }
+        fprintf(out, "    movzbq %%al, %%rax\n");
+        return;
+    }
     if (!from_fp && to_fp) {
         const char *sfx = to->kind == HIR_TY_DOUBLE ? "sd" : "ss";
         if (is_ulong(from)) {
@@ -1137,18 +1152,18 @@ static void emit_global(FILE *out, const HirGlobal *g) {
     const HirType *ty = g->type;
     if (g->is_extern) return;
     fprintf(out, g->init_count == 0 ? "    .bss\n" : "    .data\n");
-    if (!g->is_static) fprintf(out, "    .globl %s\n", g->name);
+    if (!g->is_static) fprintf(out, "    .globl %s\n", g->link_name);
     fprintf(out, "    .align %zu\n", ty->align > 0 ? ty->align : 1);
-    fprintf(out, "    .type %s, @object\n", g->name);
-    fprintf(out, "    .size %s, %zu\n", g->name, ty->size);
-    fprintf(out, "%s:\n", g->name);
+    fprintf(out, "    .type %s, @object\n", g->link_name);
+    fprintf(out, "    .size %s, %zu\n", g->link_name, ty->size);
+    fprintf(out, "%s:\n", g->link_name);
 
     size_t at = 0;
     int string_id = 0;
     for (int i = 0; i < g->init_count; i++) {
         const HirConstInit *c = &g->inits[i];
         if (c->offset > at) fprintf(out, "    .zero %zu\n", c->offset - at);
-        at = c->offset + emit_const_init(out, g->name, c, &string_id);
+        at = c->offset + emit_const_init(out, g->link_name, c, &string_id);
     }
     if (ty->size > at) fprintf(out, "    .zero %zu\n", ty->size - at);
     fprintf(out, "    .text\n");

@@ -149,13 +149,13 @@ static MirPlace lower_lvalue_to_place(MirBuilder *b, const HirExpr *expr) {
         ptr_ty->align = 8;
         ptr_ty->pointee = expr->type;
         MirLocalId tmp = mir_new_temp(b, ptr_ty, expr->span);
-        b->body->locals[tmp].global = expr->var.name;
+        b->body->locals[tmp].global = expr->var.link_name;
         mir_push_stmt(b, (MirStmt){
             .kind = MIR_STMT_ASSIGN,
             .span = expr->span,
             .assign = {
                 .lhs = { .local = tmp },
-                .rhs = { .kind = MIR_RV_GLOBAL_ADDR, .global_name = expr->var.name }
+                .rhs = { .kind = MIR_RV_GLOBAL_ADDR, .global_name = expr->var.link_name }
             }
         });
         return (MirPlace){ .local = tmp, .deref = true, .field = NULL };
@@ -207,8 +207,8 @@ static int call_owning_arg_count(MirRvalue rhs) {
 }
 
 // The value of assignment `expr`, which is in `target` now. A number is copied out, since
-// something else may change `target` before the value is used: `(i += 1) * f()`. So is the
-// pointer of `p++`, but it is only borrowed: `p` stays in charge.
+// something else may change `target` before the value is used: `++i * f()`. So is the
+// pointer of `p++` or `++p`, but it is only borrowed: `p` stays in charge.
 static MirOperand copy_assigned_value(MirBuilder *b, const HirExpr *expr, MirPlace target) {
     MirOperand value = { .kind = MIR_OP_COPY, .type = expr->type, .place = target };
     bool is_number = hir_is_integer(expr->type) || expr->type->kind == HIR_TY_FLOAT ||
@@ -442,6 +442,9 @@ static MirOperand lower_expr_to_operand(MirBuilder *b, const HirExpr *expr) {
             });
             return (MirOperand){ .kind = MIR_OP_COPY, .type = expr->type, .place = lhs };
         }
+        case HIR_EXPR_COMMA:
+            lower_expr_to_operand(b, expr->binary.lhs);
+            return lower_expr_to_operand(b, expr->binary.rhs);
         case HIR_EXPR_CONDITIONAL: {
             bool is_void = expr->type->kind == HIR_TY_VOID;
             MirPlace res = { .local = mir_new_temp(b, expr->type, expr->span) };
@@ -609,6 +612,11 @@ static MirOperand lower_expr_to_operand(MirBuilder *b, const HirExpr *expr) {
 // which lets the null checker see that `p` is non-null inside `if (p && p->n)`.
 static void lower_cond(MirBuilder *b, const HirExpr *cond, MirBlockId then_bb,
                        MirBlockId else_bb, Span span) {
+    if (cond->kind == HIR_EXPR_COMMA) {   // `while (c = next(), c != 0)`
+        lower_expr_to_operand(b, cond->binary.lhs);
+        lower_cond(b, cond->binary.rhs, then_bb, else_bb, span);
+        return;
+    }
     if (cond->kind == HIR_EXPR_BINARY &&
         (cond->binary.op == TOKEN_AMP_AMP || cond->binary.op == TOKEN_PIPE_PIPE)) {
         MirBlockId mid = mir_new_block(b);
@@ -680,6 +688,19 @@ static void lower_init_list(MirBuilder *b, const HirStmt *stmt) {
             push_init_store(b, id, whole, item->offset + at, ty, piece, v->span);
         }
     }
+}
+
+// The condition of a loop. A constant one is a plain jump, so that the checker knows that
+// `do { ... } while (0)` runs once and that `while (1)` only ends at a `break`.
+static void lower_loop_cond(MirBuilder *b, const HirExpr *cond, MirBlockId body_bb,
+                            MirBlockId exit_bb, Span span) {
+    if (cond->kind != HIR_EXPR_INT_LIT) {
+        lower_cond(b, cond, body_bb, exit_bb, span);
+        return;
+    }
+    mir_terminate(b, (MirTerminator){
+        .kind = MIR_TERM_GOTO, .span = span, .goto_target = cond->int_val ? body_bb : exit_bb
+    });
 }
 
 static void lower_stmt(MirBuilder *b, const HirStmt *stmt) {
@@ -762,11 +783,14 @@ static void lower_stmt(MirBuilder *b, const HirStmt *stmt) {
             MirBlockId step_bb = stmt->while_stmt.step ? mir_new_block(b) : cond_bb;
             MirBlockId exit_bb = mir_new_block(b);
 
-            mir_terminate(b, (MirTerminator){ .kind = MIR_TERM_GOTO, .span = stmt->span, .goto_target = cond_bb });
+            mir_terminate(b, (MirTerminator){
+                .kind = MIR_TERM_GOTO, .span = stmt->span,
+                .goto_target = stmt->while_stmt.is_do ? body_bb : cond_bb
+            });
 
             // Condition header block
             b->current_bb = cond_bb;
-            lower_cond(b, stmt->while_stmt.cond, body_bb, exit_bb, stmt->span);
+            lower_loop_cond(b, stmt->while_stmt.cond, body_bb, exit_bb, stmt->span);
 
             // Push loop targets (`continue` jumps to `step_bb` so `for`-loop `i++` still runs!)
             push_ctrl(b, (ControlTarget){
@@ -1199,7 +1223,7 @@ typedef struct {
     Span move_span;          // Exact source location where ownership was moved
     Span null_span;          // Where the value may have become null
     const char *null_fn;     // Allocation function that produced it, or NULL
-    const char *null_global; // Global variable it was read from, or NULL
+    const HirGlobal *null_global; // Global variable it was read from, or NULL
 } SlotInfo;
 
 typedef struct {
@@ -1262,7 +1286,7 @@ static void report_null_deref(const CheckCtx *cx, const SlotInfo *info, uint32_t
     }
     const char *name = slot_name(cx->body, cx->t, named);
     if (named < cx->t->n_locals && cx->body->locals[named].is_temp && info->null_global) {
-        name = info->null_global;  // `*g` straight through the global
+        name = info->null_global->name;  // `*g` straight through the global
     }
     char msg[256], label[160], note[256], note_label[240];
     if (info->null == NULL_IS) {
@@ -1278,8 +1302,9 @@ static void report_null_deref(const CheckCtx *cx, const SlotInfo *info, uint32_t
 
     if (info->null_span.file == NULL) return;
     if (info->null_global) {
-        snprintf(note, sizeof(note), "global pointer `%s` is null until it is set, and any function may reset it",
-                 info->null_global);
+        const HirGlobal *g = info->null_global;
+        snprintf(note, sizeof(note), "%s pointer `%s` is null until it is set, and any function may reset it",
+                 g->link_name == g->name ? "global" : "static", g->name);
         snprintf(note_label, sizeof(note_label),
                  "read here: copy it into a local variable, then check that with `if (!p) return ...;`");
     } else if (info->null_fn) {
@@ -1446,17 +1471,20 @@ static void set_null(SlotInfo *si, uint32_t s, Span span) {
     si->null_src = s;
 }
 
-// Whether `op`, read from global variable `name`, is `const` and set by its initializer,
+static const HirGlobal *find_global(const CheckCtx *cx, const char *symbol) {
+    for (int i = 0; symbol && i < cx->global_count; i++) {
+        if (cx->globals[i].link_name == symbol) return &cx->globals[i];
+    }
+    return NULL;
+}
+
+// Whether `op`, read from global variable `g`, is `const` and set by its initializer,
 // as in `const struct Ops ops = { open_file };`. Such a pointer stays what it was set to.
-static bool is_constant_pointer(const CheckCtx *cx, const char *name, MirOperand op) {
-    for (int i = 0; i < cx->global_count; i++) {
-        const HirGlobal *g = &cx->globals[i];
-        if (g->name != name) continue;
-        if (!g->type->is_const && !op.type->is_const && !(op.place.field && op.place.field->type->is_const)) return false;
-        size_t offset = op.place.field ? op.place.field->offset : 0;
-        for (int k = 0; k < g->init_count; k++) {
-            if (g->inits[k].offset == offset) return true;
-        }
+static bool is_constant_pointer(const HirGlobal *g, MirOperand op) {
+    if (!g->type->is_const && !op.type->is_const && !(op.place.field && op.place.field->type->is_const)) return false;
+    size_t offset = op.place.field ? op.place.field->offset : 0;
+    for (int k = 0; k < g->init_count; k++) {
+        if (g->inits[k].offset == offset) return true;
     }
     return false;
 }
@@ -1465,8 +1493,9 @@ static bool is_constant_pointer(const CheckCtx *cx, const char *name, MirOperand
 // call may change them. Only a local copy can be checked, so `*g` is always an error.
 static bool null_from_global(const CheckCtx *cx, SlotInfo *fresh, MirOperand op, uint32_t src, Span span) {
     if (op.kind != MIR_OP_COPY || !op.place.deref || op.place.local >= cx->t->n_locals) return false;
-    const char *global = cx->body->locals[op.place.local].global;
-    if (!global || !type_is_pointer(op.type) || is_constant_pointer(cx, global, op)) return false;
+    if (!type_is_pointer(op.type)) return false;
+    const HirGlobal *global = find_global(cx, cx->body->locals[op.place.local].global);
+    if (!global || is_constant_pointer(global, op)) return false;
     fresh->null = NULL_MAYBE;
     fresh->null_span = span;
     fresh->null_fn = NULL;
