@@ -698,6 +698,7 @@ static bool expand_macro(Preprocessor *pp, PPToken *name) {
         }
         case MACRO_HAS_INCLUDE:
         case MACRO_HAS_INCLUDE_NEXT:
+        case MACRO_HAS_BUILTIN:
             pp_error(pp, name->tok.span, pp_format(pp, "`%s` can only be used in `#if` and `#elif`", id),
                      "outside a conditional directive");
             return false;
@@ -1032,6 +1033,30 @@ static PPToken eval_has_include(Preprocessor *pp, const PPToken *name, bool is_n
     return result;
 }
 
+// The built-in functions and types this compiler has, for `__has_builtin`
+static const char *const BUILTINS[] = {
+    "__builtin_unreachable", "__builtin_trap", "__builtin_expect", "__builtin_offsetof", "__builtin_va_list",
+};
+
+// `__has_builtin(name)`, read raw from the queue
+static PPToken eval_has_builtin(Preprocessor *pp, const PPToken *name) {
+    PPToken result = { .tok = token_with_text(pp, name->tok, TOKEN_NUMBER, "0") };
+    PPToken open = pp_read(pp);
+    PPToken word = open.tok.type == TOKEN_LPAREN ? pp_read(pp) : open;
+    PPToken close = word.is_sentinel || !is_ident_like(word.tok) ? word : pp_read(pp);
+    if (open.tok.type != TOKEN_LPAREN || !is_ident_like(word.tok) || close.tok.type != TOKEN_RPAREN) {
+        // Up to the `)`, so that it gives one error
+        while (open.tok.type == TOKEN_LPAREN && !close.is_sentinel && close.tok.type != TOKEN_RPAREN) close = pp_read(pp);
+        if (close.is_sentinel) push_token(pp, close);
+        pp_error(pp, name->tok.span, "`__has_builtin` takes a parenthesized name", "expected `(name)`");
+        return result;
+    }
+    for (size_t i = 0; i < sizeof(BUILTINS) / sizeof(BUILTINS[0]); i++) {
+        if (tok_is(word.tok, BUILTINS[i])) result.tok = token_with_text(pp, name->tok, TOKEN_NUMBER, "1");
+    }
+    return result;
+}
+
 // `defined X` or `defined(X)`, read raw from the queue
 static PPToken eval_defined(Preprocessor *pp, const PPToken *op) {
     PPToken t = pp_read(pp);
@@ -1080,6 +1105,8 @@ static bool eval_condition(Preprocessor *pp, Token directive) {
                 t = eval_defined(pp, &t);
             } else if (m && (m->kind == MACRO_HAS_INCLUDE || m->kind == MACRO_HAS_INCLUDE_NEXT)) {
                 t = eval_has_include(pp, &t, m->kind == MACRO_HAS_INCLUDE_NEXT);
+            } else if (m && m->kind == MACRO_HAS_BUILTIN) {
+                t = eval_has_builtin(pp, &t);
             } else if (expand_macro(pp, &t)) {
                 continue;
             }
@@ -1658,6 +1685,7 @@ void pp_init(Preprocessor *pp, Arena *arena, StringInterner *interner,
     define_builtin(pp, "__TIME__", MACRO_TIME);
     define_builtin(pp, "__has_include", MACRO_HAS_INCLUDE);
     define_builtin(pp, "__has_include_next", MACRO_HAS_INCLUDE_NEXT);
+    define_builtin(pp, "__has_builtin", MACRO_HAS_BUILTIN);
     define_builtin(pp, "_Pragma", MACRO_PRAGMA);
 
     push_file(pp, intern_cstr(interner, filename), source, -1, false, (Span){0});

@@ -968,6 +968,40 @@ static bool is_assignable(const HirType *target, const AstExpr *rhs_ast, const H
 static HirExpr *check_expr(TypeChecker *tc, const AstExpr *expr);
 
 // Checks `va_start(ap, last)`, `va_end(ap)` and `va_copy(dst, src)`
+// `__builtin_unreachable()` and `__builtin_trap()` call `abort()`, so that a path that
+// reaches one ends, also for the safety checks. `__builtin_expect(e, c)` is `e`, as a
+// `long`. NULL for another name.
+static HirExpr *check_gnu_builtin(TypeChecker *tc, const AstExpr *expr, HirExpr *out) {
+    InternedStr name = expr->call.callee->ident;
+    bool is_expect = strcmp(name, "__builtin_expect") == 0;
+    if (!is_expect && strcmp(name, "__builtin_unreachable") != 0 && strcmp(name, "__builtin_trap") != 0) return NULL;
+    int wanted = is_expect ? 2 : 0;
+    if (expr->call.arg_count != wanted) {
+        char msg[128];
+        snprintf(msg, sizeof(msg), "`%s` takes %d argument%s", name, wanted, wanted == 1 ? "" : "s");
+        diag_emit(tc->diag, DIAG_ERROR, expr->span, msg, "wrong number of arguments");
+        return out;
+    }
+    if (is_expect) {
+        HirExpr *value = check_expr(tc, expr->call.args[0]);
+        HirExpr *hint = check_expr(tc, expr->call.args[1]);
+        if (value->type->kind == HIR_TY_ERROR || hint->type->kind == HIR_TY_ERROR) return out;
+        if (!is_integer_type(value->type) && value->type->kind != HIR_TY_POINTER) {
+            diag_emit(tc->diag, DIAG_ERROR, expr->call.args[0]->span, "`__builtin_expect` needs an integer",
+                      "not an integer");
+            return out;
+        }
+        return coerce_value(tc, value, tc->ty_long, expr->call.args[0]->span);
+    }
+    InternedStr abort_name = intern_cstr(tc->interner, "abort");
+    out->kind = HIR_EXPR_CALL;
+    out->type = tc->ty_void;
+    out->call.func_name = abort_name;
+    out->call.link_name = abort_name;
+    out->call.is_noreturn = true;
+    return out;
+}
+
 static HirExpr *check_va_builtin(TypeChecker *tc, const AstExpr *expr, HirExpr *out) {
     InternedStr name = expr->call.callee->ident;
     bool is_start = strcmp(name, "va_start") == 0;
@@ -1889,6 +1923,10 @@ static HirExpr *check_expr_kind(TypeChecker *tc, const AstExpr *expr) {
                 InternedStr name = callee_ast->ident;
                 if (strcmp(name, "va_start") == 0 || strcmp(name, "va_end") == 0 || strcmp(name, "va_copy") == 0) {
                     return check_va_builtin(tc, expr, out);
+                }
+                if (strncmp(name, "__builtin_", 10) == 0) {
+                    HirExpr *done = check_gnu_builtin(tc, expr, out);
+                    if (done) return done;
                 }
                 char msg[128];
                 snprintf(msg, sizeof(msg), "cannot find function `%s` in this scope", name);

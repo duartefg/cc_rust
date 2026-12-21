@@ -35,6 +35,7 @@ typedef enum {
     MACRO_TIME,          // __TIME__
     MACRO_HAS_INCLUDE,   // __has_include
     MACRO_HAS_INCLUDE_NEXT,
+    MACRO_HAS_BUILTIN,      // `__has_builtin(__builtin_unreachable)`: whether this compiler has it
     MACRO_PRAGMA,        // _Pragma
 } MacroKind;
 
