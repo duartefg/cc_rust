@@ -1342,6 +1342,12 @@ typedef struct {
     uint64_t kept, returned;
 } ResultFlow;
 
+// A pointer in a global variable, `offset` bytes from its start
+typedef struct GlobalPtr {
+    InternedStr symbol;
+    size_t offset;
+} GlobalPtr;
+
 typedef struct ResultFlows {
     ResultFlow *items;
     int count;
@@ -1356,6 +1362,10 @@ typedef struct {
     int global_count;
     bool *reported;          // Per slot: report each slot's first error only
     const bool *never_null;  // Per global: a pointer that is never null, see find_never_null
+    // The global pointers that `body` reads. Slot `t->n_slots + k` only tells whether number
+    // `k` is known not to be null right now.
+    const struct GlobalPtr *global_ptrs;
+    uint32_t n_global_ptrs;
     bool emit_errors;
 } CheckCtx;
 
@@ -1441,7 +1451,7 @@ static void report_null_deref(const CheckCtx *cx, const SlotInfo *info, uint32_t
         snprintf(note, sizeof(note), "%s pointer `%s` is null until it is set, and any function may reset it",
                  g->link_name == g->name ? "global" : "static", g->name);
         snprintf(note_label, sizeof(note_label),
-                 "read here: copy it into a local variable, then check that with `if (!p) return ...;`");
+                 "read here: check it first. A check lasts until a call or a store that may change it");
     } else if (info->null_fn) {
         snprintf(note, sizeof(note), "`%s()` returns null when the allocation fails", info->null_fn);
         snprintf(note_label, sizeof(note_label),
@@ -1667,14 +1677,29 @@ static bool is_constant_pointer(const HirGlobal *g, MirOperand op) {
     return false;
 }
 
+// The slot that tells whether the pointer in global memory that `place` names is known not
+// to be null, or NO_SLOT
+static uint32_t global_ptr_slot(const CheckCtx *cx, MirPlace place) {
+    if (!place.deref || place.local >= cx->t->n_locals) return NO_SLOT;
+    InternedStr symbol = cx->body->locals[place.local].global;
+    size_t offset = place.field ? place.field->offset : 0;
+    for (uint32_t k = 0; symbol && k < cx->n_global_ptrs; k++) {
+        if (cx->global_ptrs[k].symbol == symbol && cx->global_ptrs[k].offset == offset) return cx->t->n_slots + k;
+    }
+    return NO_SLOT;
+}
+
 // A pointer read out of a global variable may be null: globals start out zeroed, and any
-// call may change them. Only a local copy can be checked, so `*g` is always an error.
-static bool null_from_global(const CheckCtx *cx, SlotInfo *fresh, MirOperand op, uint32_t src, Span span) {
+// call may change them. A check of one lasts until something may have changed it.
+static bool null_from_global(const CheckCtx *cx, const SlotInfo *slots, SlotInfo *fresh, MirOperand op, uint32_t src,
+                             Span span) {
     if (op.kind != MIR_OP_COPY || !op.place.deref || op.place.local >= cx->t->n_locals) return false;
     if (!type_is_pointer(op.type)) return false;
     const HirGlobal *global = find_global(cx, cx->body->locals[op.place.local].global);
     if (!global || is_constant_pointer(global, op)) return false;
     if (cx->never_null[global - cx->globals]) return false;
+    uint32_t known = global_ptr_slot(cx, op.place);
+    if (known != NO_SLOT && slots[known].null == NULL_NONNULL) return false;
     fresh->null = NULL_MAYBE;
     fresh->null_span = span;
     fresh->null_fn = NULL;
@@ -1696,7 +1721,7 @@ static void null_transfer(const CheckCtx *cx, const SlotInfo *slots, SlotInfo *f
                 set_null(fresh, dst, span);
                 return;
             }
-            if (null_from_global(cx, fresh, rhs->use, dst_named ? dst : NO_SLOT, span)) return;
+            if (null_from_global(cx, slots, fresh, rhs->use, dst_named ? dst : NO_SLOT, span)) return;
             // A copy already carries the source's nullness in `fresh`
             if (fresh->null != NULL_NONNULL && dst_named) fresh->null_src = dst;
             return;
@@ -1713,14 +1738,14 @@ static void null_transfer(const CheckCtx *cx, const SlotInfo *slots, SlotInfo *f
             }
             return;
         case MIR_RV_BINARY:   // Pointer arithmetic / indexing: `p + i` is null-ish when `p` is
-            if (null_from_global(cx, fresh, rhs->binary.lhs, dst_named ? dst : NO_SLOT, span)) return;
+            if (null_from_global(cx, slots, fresh, rhs->binary.lhs, dst_named ? dst : NO_SLOT, span)) return;
             if (rhs->binary.lhs.kind == MIR_OP_COPY && type_is_pointer(rhs->binary.lhs.type)) {
                 uint32_t s = slot_of_place(t, rhs->binary.lhs.place);
                 if (s != NO_SLOT && !rhs->binary.lhs.place.deref) from = &slots[s];
             }
             break;
         case MIR_RV_CAST:
-            if (null_from_global(cx, fresh, rhs->cast_from, dst_named ? dst : NO_SLOT, span)) return;
+            if (null_from_global(cx, slots, fresh, rhs->cast_from, dst_named ? dst : NO_SLOT, span)) return;
             if (rhs->cast_from.kind == MIR_OP_COPY && type_is_pointer(rhs->cast_from.type)) {
                 uint32_t s = slot_of_place(t, rhs->cast_from.place);
                 if (s != NO_SLOT && !rhs->cast_from.place.deref) from = &slots[s];
@@ -3003,6 +3028,119 @@ static void borrow_check_stmt(BorrowCk *bc, uint32_t b, int i, const SlotInfo *s
 }
 
 // ----------------------------------------------------------------------------
+// Null checks of global pointers
+// ----------------------------------------------------------------------------
+//
+// `if (log.lock) log.lock(1);` is fine: nothing between the check and the use can change
+// `log.lock`. Other threads and signal handlers are not considered.
+
+// Library functions that leave every global variable of the program alone. `free(g)` does as
+// well, but `g` must not be used after it. Those that write to memory may write to a global.
+static bool leaves_globals_alone(const CheckCtx *cx, const MirRvalue *call) {
+    static const char *const names[] = {
+        "strlen", "strnlen", "strcmp", "strncmp", "strcasecmp", "strncasecmp", "strcoll", "strchr", "strrchr", "strstr",
+        "strspn", "strcspn", "strpbrk", "memcmp", "memchr", "strdup", "strndup", "strerror", "getenv",
+        "malloc", "calloc", "printf", "fprintf", "vprintf", "vfprintf", "puts", "fputs", "putchar", "fputc", "putc",
+        "fwrite", "write", "fflush", "perror", "getchar", "fgetc", "getc", "ungetc", "feof", "ferror",
+        "isalpha", "isdigit", "isalnum", "isspace", "isupper", "islower", "isprint", "ispunct", "iscntrl", "isxdigit",
+        "toupper", "tolower", "__ctype_b_loc", "__ctype_tolower_loc", "__ctype_toupper_loc", "__errno_location",
+        "abs", "labs", "atoi", "atol", "atof", "rand", "random", "isatty", "exit", "abort", "_Exit", "__assert_fail",
+    };
+    if (call->call.is_indirect || find_flow(cx->flows, call)) return false;
+    for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+        if (strcmp(call->call.func_name, names[i]) == 0) return true;
+    }
+    return false;
+}
+
+// Whether `st` may change the global pointer `ptr`
+static bool may_change_global(const CheckCtx *cx, const MirStmt *st, const GlobalPtr *ptr) {
+    if (st->kind != MIR_STMT_ASSIGN) return false;
+    if (st->assign.rhs.kind == MIR_RV_CALL && !leaves_globals_alone(cx, &st->assign.rhs)) return true;
+    MirPlace lhs = st->assign.lhs;
+    if (!lhs.deref) return false;   // A local
+    const HirType *ty = mir_place_type(cx->body, lhs);
+    InternedStr symbol = cx->body->locals[lhs.local].global;
+    if (symbol) {
+        size_t lo = lhs.field ? lhs.field->offset : 0;
+        return symbol == ptr->symbol && ptr->offset < lo + (ty ? ty->size : 0) && lo < ptr->offset + 8;
+    }
+    // Through another pointer: a number is never stored in a place that holds a pointer
+    return !ty || ty->kind == HIR_TY_POINTER || ty->kind == HIR_TY_STRUCT || ty->kind == HIR_TY_ARRAY;
+}
+
+// Whether the pointer that `st` stores in memory may be null
+static Nullness stored_null(const CheckCtx *cx, const SlotInfo *slots, const MirStmt *st) {
+    const MirRvalue *rhs = &st->assign.rhs;
+    SlotInfo value = {0};
+    if (rhs->kind == MIR_RV_USE && rhs->use.kind == MIR_OP_COPY && !rhs->use.place.deref) {
+        uint32_t s = slot_of_place(cx->t, rhs->use.place);
+        if (s != NO_SLOT) value = slots[s];
+    }
+    // `lhs.local` is a pointer temp, as the destination of the store would be
+    null_transfer(cx, slots, &value, st->assign.lhs.local, rhs, st->span);
+    return value.null;
+}
+
+// transfer_stmt, and what `st` does to the global pointers
+static void transfer_with_globals(const CheckCtx *cx, SlotInfo *slots, const MirStmt *st) {
+    uint32_t set = NO_SLOT;
+    Nullness value = NULL_MAYBE;
+    if (cx->n_global_ptrs > 0 && st->kind == MIR_STMT_ASSIGN && type_is_pointer(mir_place_type(cx->body, st->assign.lhs))) {
+        set = global_ptr_slot(cx, st->assign.lhs);
+        if (set != NO_SLOT) value = stored_null(cx, slots, st);
+    }
+    transfer_stmt(cx, slots, st);
+    for (uint32_t k = 0; k < cx->n_global_ptrs; k++) {
+        SlotInfo *si = &slots[cx->t->n_slots + k];
+        if (si->state == STATE_BOTTOM) continue;
+        if (cx->t->n_slots + k == set) si->null = value == NULL_NONNULL ? NULL_NONNULL : NULL_MAYBE;
+        else if (si->null == NULL_NONNULL && may_change_global(cx, st, &cx->global_ptrs[k])) si->null = NULL_MAYBE;
+    }
+}
+
+static bool has_union(const HirType *ty) {
+    if (ty->kind == HIR_TY_ARRAY) return has_union(ty->array.elem);
+    if (ty->kind != HIR_TY_STRUCT) return false;
+    if (ty->struct_def->is_union) return true;
+    for (int i = 0; i < ty->struct_def->field_count; i++) {
+        if (has_union(ty->struct_def->fields[i].type)) return true;
+    }
+    return false;
+}
+
+// Lists the pointers that `cx->body` reads from global variables; the caller frees them.
+// Those that share memory with something else in a union are left out.
+static GlobalPtr *find_global_ptrs(const CheckCtx *cx, uint32_t *count) {
+    GlobalPtr *out = NULL;
+    uint32_t n = 0, cap = 0;
+    for (uint32_t b = 0; b < cx->body->block_count; b++) {
+        const MirBasicBlock *bb = &cx->body->blocks[b];
+        for (int i = 0; i < bb->stmt_count; i++) {
+            if (bb->stmts[i].kind != MIR_STMT_ASSIGN) continue;
+            const MirRvalue *rhs = &bb->stmts[i].assign.rhs;
+            MirOperand op = rhs->kind == MIR_RV_USE ? rhs->use : rhs->kind == MIR_RV_CAST ? rhs->cast_from
+                            : rhs->kind == MIR_RV_BINARY ? rhs->binary.lhs : (MirOperand){ .kind = MIR_OP_CONST_INT };
+            if (op.kind != MIR_OP_COPY || !op.place.deref || !type_is_pointer(op.type)) continue;
+            InternedStr symbol = cx->body->locals[op.place.local].global;
+            size_t offset = op.place.field ? op.place.field->offset : 0;
+            uint32_t k = 0;
+            while (k < n && (out[k].symbol != symbol || out[k].offset != offset)) k++;
+            if (!symbol || k < n) continue;
+            const HirGlobal *g = find_global(cx, symbol);
+            if (!g || has_union(g->type)) continue;
+            if (n == cap) {
+                cap = cap ? cap * 2 : 8;
+                out = realloc(out, cap * sizeof(GlobalPtr));
+            }
+            out[n++] = (GlobalPtr){ symbol, offset };
+        }
+    }
+    *count = n;
+    return out;
+}
+
+// ----------------------------------------------------------------------------
 // Null narrowing: a `switchInt` on a null test makes the pointer non-null on one edge
 // ----------------------------------------------------------------------------
 
@@ -3036,10 +3174,21 @@ static bool slot_assigned_in(const MirBody *body, const SlotTable *t, const MirB
 
 // Follow `op` back through the statements of `bb` before `pos`: copies, `!x`,
 // `x == 0`, `x != 0`, to the pointers whose nullness decides the branch.
-static void collect_null_tests(const MirBody *body, const SlotTable *t, const MirBasicBlock *bb,
+static void collect_null_tests(const CheckCtx *cx, const MirBasicBlock *bb,
                                MirOperand op, int pos, bool polarity,
                                NullTest *out, int *n, int depth) {
-    if (depth > 8 || op.kind != MIR_OP_COPY || op.place.deref) return;
+    const MirBody *body = cx->body;
+    const SlotTable *t = cx->t;
+    if (depth > 8 || op.kind != MIR_OP_COPY) return;
+    if (op.place.deref) {
+        uint32_t known = global_ptr_slot(cx, op.place);
+        if (known == NO_SLOT || *n == MAX_NULL_TESTS) return;
+        for (int i = pos; i < bb->stmt_count; i++) {
+            if (may_change_global(cx, &bb->stmts[i], &cx->global_ptrs[known - t->n_slots])) return;
+        }
+        out[(*n)++] = (NullTest){ .slot = known, .nonnull_if_true = polarity };
+        return;
+    }
     uint32_t s = slot_of_place(t, op.place);
     if (s == NO_SLOT) return;
     // The slot must still hold the tested value when the block ends
@@ -3058,14 +3207,14 @@ static void collect_null_tests(const MirBody *body, const SlotTable *t, const Mi
         MirRvalue rv = st->assign.rhs;
         switch (rv.kind) {
             case MIR_RV_USE:
-                collect_null_tests(body, t, bb, rv.use, i, polarity, out, n, depth + 1);
+                collect_null_tests(cx, bb, rv.use, i, polarity, out, n, depth + 1);
                 break;
             case MIR_RV_CAST:
-                collect_null_tests(body, t, bb, rv.cast_from, i, polarity, out, n, depth + 1);
+                collect_null_tests(cx, bb, rv.cast_from, i, polarity, out, n, depth + 1);
                 break;
             case MIR_RV_UNARY:
                 if (rv.unary.op == TOKEN_BANG) {
-                    collect_null_tests(body, t, bb, rv.unary.operand, i, !polarity, out, n, depth + 1);
+                    collect_null_tests(cx, bb, rv.unary.operand, i, !polarity, out, n, depth + 1);
                 }
                 break;
             case MIR_RV_BINARY: {
@@ -3073,9 +3222,9 @@ static void collect_null_tests(const MirBody *body, const SlotTable *t, const Mi
                 if (!ne && rv.binary.op != TOKEN_EQUAL_EQUAL) break;
                 bool pol = ne ? polarity : !polarity;
                 if (is_null_const(rv.binary.rhs)) {
-                    collect_null_tests(body, t, bb, rv.binary.lhs, i, pol, out, n, depth + 1);
+                    collect_null_tests(cx, bb, rv.binary.lhs, i, pol, out, n, depth + 1);
                 } else if (is_null_const(rv.binary.lhs)) {
-                    collect_null_tests(body, t, bb, rv.binary.rhs, i, pol, out, n, depth + 1);
+                    collect_null_tests(cx, bb, rv.binary.rhs, i, pol, out, n, depth + 1);
                 }
                 break;
             }
@@ -3086,20 +3235,24 @@ static void collect_null_tests(const MirBody *body, const SlotTable *t, const Mi
     }
 }
 
-static int block_null_tests(const MirBody *body, const SlotTable *t, const MirBasicBlock *bb,
-                            NullTest *out) {
+static int block_null_tests(const CheckCtx *cx, const MirBasicBlock *bb, NullTest *out) {
     int n = 0;
     if (bb->terminator.kind == MIR_TERM_SWITCH_INT) {
-        collect_null_tests(body, t, bb, bb->terminator.switch_int.cond, bb->stmt_count, true, out, &n, 0);
+        collect_null_tests(cx, bb, bb->terminator.switch_int.cond, bb->stmt_count, true, out, &n, 0);
     }
     return n;
 }
 
 // State on one edge of a null test: the pointer is non-null on one side, null on the other
-static void apply_null_tests(SlotInfo *slots, const NullTest *tests, int n, bool then_edge, Span span) {
+static void apply_null_tests(const CheckCtx *cx, SlotInfo *slots, const NullTest *tests, int n, bool then_edge,
+                             Span span) {
     for (int k = 0; k < n; k++) {
         SlotInfo *si = &slots[tests[k].slot];
         if (si->state == STATE_BOTTOM) continue;
+        if (tests[k].slot >= cx->t->n_slots) {   // A global pointer
+            si->null = tests[k].nonnull_if_true == then_edge ? NULL_NONNULL : NULL_MAYBE;
+            continue;
+        }
         if (tests[k].nonnull_if_true == then_edge) {
             if (si->null == NULL_IS) {   // Never taken, as far as is known: `p = 0; if (p)`
                 *si = (SlotInfo){ .state = STATE_BOTTOM };
@@ -3833,25 +3986,17 @@ static const HirGlobal *never_null_store(const CheckCtx *cx, const bool *never_n
 static void forget_global_store(const CheckCtx *cx, bool *never_null, const SlotInfo *slots, const MirStmt *st) {
     const HirGlobal *g = never_null_store(cx, never_null, st);
     if (!g || slots[0].state == STATE_BOTTOM) return;
-    const MirRvalue *rhs = &st->assign.rhs;
-    SlotInfo value = {0};
-    if (rhs->kind == MIR_RV_USE && rhs->use.kind == MIR_OP_COPY && !rhs->use.place.deref) {
-        uint32_t s = slot_of_place(cx->t, rhs->use.place);
-        if (s != NO_SLOT) value = slots[s];
-    }
-    // `lhs.local` is a pointer temp, as the destination of the store would be
-    null_transfer(cx, slots, &value, st->assign.lhs.local, rhs, st->span);
-    if (value.null != NULL_NONNULL) never_null[g - cx->globals] = false;
+    if (stored_null(cx, slots, st) != NULL_NONNULL) never_null[g - cx->globals] = false;
 }
 
 // The same for each store in `bb`, which starts with the slots in state `in`
 static void forget_block_stores(const CheckCtx *cx, bool *never_null, const SlotInfo *in, const MirBasicBlock *bb) {
-    uint32_t n = cx->t->n_slots;
+    uint32_t n = cx->t->n_slots + cx->n_global_ptrs;
     SlotInfo *cur = malloc(n * sizeof(SlotInfo));
     memcpy(cur, in, n * sizeof(SlotInfo));
     for (int s = 0; s < bb->stmt_count; s++) {
         forget_global_store(cx, never_null, cur, &bb->stmts[s]);
-        transfer_stmt(cx, cur, &bb->stmts[s]);
+        transfer_with_globals(cx, cur, &bb->stmts[s]);
         if (stmt_is_noreturn(&bb->stmts[s])) memset(cur, 0, n * sizeof(SlotInfo));
     }
     free(cur);
@@ -3865,10 +4010,6 @@ static void mir_check_body(const MirModule *mir, const MirBody *body, DiagEngine
     if (n_blocks == 0 || body->local_count == 0) return;
 
     SlotTable table = slot_table_build(body);
-    uint32_t n_slots = table.n_slots;
-
-    SlotInfo (*in_state)[n_slots]  = calloc(n_blocks, sizeof(*in_state));
-    SlotInfo (*out_state)[n_slots] = calloc(n_blocks, sizeof(*out_state));
     CheckCtx cx = {
         .body = body,
         .t = &table,
@@ -3876,10 +4017,16 @@ static void mir_check_body(const MirModule *mir, const MirBody *body, DiagEngine
         .flows = mir->flows,
         .globals = mir->globals,
         .global_count = mir->global_count,
-        .reported = calloc(n_slots, sizeof(bool)),
+        .reported = calloc(table.n_slots, sizeof(bool)),
         .never_null = never_null,
         .emit_errors = false
     };
+    GlobalPtr *global_ptrs = find_global_ptrs(&cx, &cx.n_global_ptrs);
+    cx.global_ptrs = global_ptrs;
+
+    uint32_t n_slots = table.n_slots + cx.n_global_ptrs;
+    SlotInfo (*in_state)[n_slots]  = calloc(n_blocks, sizeof(*in_state));
+    SlotInfo (*out_state)[n_slots] = calloc(n_blocks, sizeof(*out_state));
 
     // Entry block `bb0`: parameters, aggregates and struct fields start INIT, scalars UNINIT
     for (uint32_t l = 0; l < n_slots; l++) {
@@ -3890,6 +4037,7 @@ static void mir_check_body(const MirModule *mir, const MirBody *body, DiagEngine
             init = body->locals[l].is_param || is_aggregate;
         }
         in_state[0][l].state = init ? STATE_INIT : STATE_UNINIT;
+        if (l >= table.n_slots) in_state[0][l].null = NULL_MAYBE;
     }
 
     // Iterate forward dataflow until fixed point across all loops & branches
@@ -3903,7 +4051,7 @@ static void mir_check_body(const MirModule *mir, const MirBody *body, DiagEngine
 
             const MirBasicBlock *bb = &body->blocks[b];
             for (int s = 0; s < bb->stmt_count; s++) {
-                transfer_stmt(&cx, cur, &bb->stmts[s]);
+                transfer_with_globals(&cx, cur, &bb->stmts[s]);
                 if (stmt_is_noreturn(&bb->stmts[s])) memset(cur, 0, sizeof(cur));
             }
 
@@ -3923,13 +4071,13 @@ static void mir_check_body(const MirModule *mir, const MirBody *body, DiagEngine
             }
 
             NullTest tests[MAX_NULL_TESTS];
-            int n_tests = block_null_tests(body, &table, bb, tests);
+            int n_tests = block_null_tests(&cx, bb, tests);
 
             for (int k = 0; k < succ_count; k++) {
                 MirBlockId dst = succs[k];
                 SlotInfo edge[n_slots];
                 memcpy(edge, out_state[b], sizeof(edge));
-                if (n_tests > 0) apply_null_tests(edge, tests, n_tests, k == 0, bb->terminator.span);
+                if (n_tests > 0) apply_null_tests(&cx, edge, tests, n_tests, k == 0, bb->terminator.span);
                 for (uint32_t l = 0; l < n_slots; l++) {
                     SlotInfo joined = join_slot(in_state[dst][l], edge[l]);
                     if (memcmp(&joined, &in_state[dst][l], sizeof(SlotInfo)) != 0) {
@@ -3946,6 +4094,7 @@ static void mir_check_body(const MirModule *mir, const MirBody *body, DiagEngine
         free(in_state);
         free(out_state);
         free(cx.reported);
+        free(global_ptrs);
         slot_table_free(&table);
         return;
     }
@@ -3962,7 +4111,7 @@ static void mir_check_body(const MirModule *mir, const MirBody *body, DiagEngine
         for (int s = 0; s < bb->stmt_count; s++) {
             borrow_check_stmt(bc, b, s, cur);
             check_global_store(&cx, cur, b, s);
-            transfer_stmt(&cx, cur, &bb->stmts[s]);
+            transfer_with_globals(&cx, cur, &bb->stmts[s]);
             if (stmt_is_noreturn(&bb->stmts[s])) memset(cur, 0, sizeof(cur));
         }
         check_terminator(&cx, cur, &bb->terminator);
@@ -3972,6 +4121,7 @@ static void mir_check_body(const MirModule *mir, const MirBody *body, DiagEngine
     free(in_state);
     free(out_state);
     free(cx.reported);
+    free(global_ptrs);
     slot_table_free(&table);
 }
 
