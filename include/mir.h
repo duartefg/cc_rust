@@ -165,6 +165,7 @@ typedef struct {
     int param_count;
     bool is_variadic;
     bool is_noreturn;     // Declared never to return
+    bool has_volatile;    // `volatile` appears in it: its named locals stay in memory
 
     MirLocalDecl *locals;
     uint32_t local_count;
@@ -194,5 +195,27 @@ void mir_elaborate_drops(MirModule *mir, Arena *mir_arena,
                          StringInterner *interner);
 void mir_check_safety(const MirModule *mir, DiagEngine *diag);
 void mir_print(const MirModule *mir);
+
+// ============================================================================
+// 4. AFTER THE CHECKS (opt.c)
+// ============================================================================
+
+typedef enum {
+    MIR_USE_READ,              // Its value, or a field of it
+    MIR_USE_POINTER,           // Its value, to go through it: `*p`
+    MIR_USE_POINTER_TO_STORE,  // The same, to store what the statement calculates
+    MIR_USE_SET,               // All of it is set
+    MIR_USE_MEMORY             // Its address, or a part of it is set
+} MirUseKind;
+
+typedef void (*MirVisitor)(void *ctx, MirLocalId local, MirUseKind kind);
+
+// Calls `visit` for each local that a statement or terminator uses, what it sets last
+void mir_visit_stmt(const MirStmt *st, MirVisitor visit, void *ctx);
+void mir_visit_operand(const MirOperand *op, MirVisitor visit, void *ctx);
+void mir_visit_terminator(const MirTerminator *term, MirVisitor visit, void *ctx);
+
+// Calculates constant expressions, and leaves out values that nothing uses
+void mir_optimize(MirModule *mir);
 
 #endif // COMPILER_MIR_H

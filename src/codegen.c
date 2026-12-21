@@ -139,21 +139,33 @@ static void emit_convert(FILE *out, const HirType *from, const HirType *to) {
     }
 }
 
-// Loads a value of type `ty` from the address in %rcx into %rax
-static void emit_load_from_rcx(FILE *out, const HirType *ty) {
-    if (ty && is_int(ty)) {
-        switch (ty->size) {
-            case 1: fprintf(out, ty->is_unsigned ? "    movzbq (%%rcx), %%rax\n" : "    movsbq (%%rcx), %%rax\n"); return;
-            case 2: fprintf(out, ty->is_unsigned ? "    movzwq (%%rcx), %%rax\n" : "    movswq (%%rcx), %%rax\n"); return;
-            case 4: fprintf(out, ty->is_unsigned ? "    movl (%%rcx), %%eax\n" : "    movslq (%%rcx), %%rax\n"); return;
-            default: break;
-        }
-    } else if (ty && ty->kind == HIR_TY_FLOAT) {
-        fprintf(out, "    movl (%%rcx), %%eax\n");
-        return;
+// The general registers that hold values here. %r8 and %r9 keep short-lived locals, see
+// assign_registers.
+typedef enum { NO_REG, RAX, RCX, RSI, R8, R9 } Reg;
+static const char *const REG_64[] = { "", "%rax", "%rcx", "%rsi", "%r8", "%r9" };
+static const char *const REG_32[] = { "", "%eax", "%ecx", "%esi", "%r8d", "%r9d" };
+static const char *const REG_16[] = { "", "%ax", "%cx", "%si", "%r8w", "%r9w" };
+static const char *const REG_8[] = { "", "%al", "%cl", "%sil", "%r8b", "%r9b" };
+
+// Loads a value of type `ty` from `src` (such as "(%rcx)" or "-8(%rbp)") into `to`
+static void emit_load(FILE *out, const HirType *ty, const char *src, Reg to) {
+    size_t size = ty && (is_int(ty) || is_fp(ty)) ? ty->size : 8;
+    bool uns = ty && (ty->is_unsigned || is_fp(ty));
+    switch (size) {
+        case 1:  fprintf(out, "    %s %s, %s\n", uns ? "movzbq" : "movsbq", src, REG_64[to]); break;
+        case 2:  fprintf(out, "    %s %s, %s\n", uns ? "movzwq" : "movswq", src, REG_64[to]); break;
+        case 4:  fprintf(out, "    %s %s, %s\n", uns ? "movl" : "movslq", src, uns ? REG_32[to] : REG_64[to]); break;
+        default: fprintf(out, "    movq %s, %s\n", src, REG_64[to]); break;
     }
-    fprintf(out, "    movq (%%rcx), %%rax\n");
 }
+
+// Copies a value of type `ty` between registers, extended from its low bytes
+static void emit_move(FILE *out, const HirType *ty, Reg from, Reg to) {
+    size_t size = ty && (is_int(ty) || is_fp(ty)) ? ty->size : 8;
+    emit_load(out, ty, (size == 1 ? REG_8 : size == 2 ? REG_16 : size == 4 ? REG_32 : REG_64)[from], to);
+}
+
+static void emit_load_from_rcx(FILE *out, const HirType *ty) { emit_load(out, ty, "(%rcx)", RAX); }
 
 // Stores the low bytes of %rax that make up a scalar of type `ty` to `dst` (an operand
 // such as "(%rcx)" or "-8(%rbp)")
@@ -171,6 +183,9 @@ typedef struct {
     FILE *out;
     const MirBody *body;
     int *local_offsets;   // Negative byte offset from %rbp for each MirLocalId
+    Reg *local_regs;      // The register that holds it instead, or NO_REG
+    MirBlockId *jump_to;  // For each block, where a jump to it ends up
+    MirBlockId next_bb;   // The block emitted next, which needs no jump
     int frame_size;       // Size of the stack frame, which leaves %rsp aligned for calls
     int entry_off;        // Realigned frames: %rbp offset of the saved entry stack pointer, else 0
     int string_lit_count;
@@ -200,20 +215,40 @@ static int frame_offset(int used, size_t align) {
     return (int)align_up((size_t)used + 16, align < 16 ? 16 : align) - 16;
 }
 
-// Computes the effective memory address of `place` into `%rcx`
-static void emit_place_addr(CodegenCtx *cg, MirPlace place) {
-    int offset = cg->local_offsets[place.local];
-    if (place.deref) {
-        // Load pointer stored in local slot into %rcx
-        fprintf(cg->out, "    movq %d(%%rbp), %%rcx\n", offset);
-    } else {
-        // Address of the local slot itself on the stack
-        fprintf(cg->out, "    leaq %d(%%rbp), %%rcx\n", offset);
-    }
+// The register that holds all of `place`, or NO_REG
+static Reg place_reg(const CodegenCtx *cg, MirPlace place) {
+    return place.deref || place.field ? NO_REG : cg->local_regs[place.local];
+}
 
-    if (place.field && place.field->offset > 0) {
-        fprintf(cg->out, "    addq $%zu, %%rcx\n", place.field->offset);
+// Writes the address of `place` in memory to `buf`, such as "-8(%rbp)". May load a pointer
+// into %rcx for it.
+#define ADDR_SIZE 48
+static const char *place_addr(CodegenCtx *cg, MirPlace place, char buf[ADDR_SIZE]) {
+    long offset = place.field ? (long)place.field->offset : 0;
+    const char *base = "%rbp";
+    Reg held = cg->local_regs[place.local];
+    if (!place.deref) {
+        if (held || !cg->local_offsets[place.local]) {
+            fprintf(stderr, "codegen: `%s` has no memory\n", cg->body->locals[place.local].name);
+            abort();
+        }
+        offset += cg->local_offsets[place.local];
+    } else if (held) {
+        base = REG_64[held];
+    } else {
+        fprintf(cg->out, "    movq %d(%%rbp), %%rcx\n", cg->local_offsets[place.local]);
+        base = "%rcx";
     }
+    if (offset) snprintf(buf, ADDR_SIZE, "%ld(%s)", offset, base);
+    else        snprintf(buf, ADDR_SIZE, "(%s)", base);
+    return buf;
+}
+
+// Computes the address of `place` into %rcx, and changes no other register
+static void emit_place_addr(CodegenCtx *cg, MirPlace place) {
+    char buf[ADDR_SIZE];
+    const char *addr = place_addr(cg, place, buf);
+    if (strcmp(addr, "(%rcx)") != 0) fprintf(cg->out, "    leaq %s, %%rcx\n", addr);
 }
 
 // One piece of the bytes that hold a bit-field: 1, 2, 4 or 8 of them
@@ -278,27 +313,38 @@ static void emit_store_bits(FILE *out, const HirField *f) {
     }
 }
 
-// Loads the value of `place` into %rax, extended to 64 bits by the convention above
-static void emit_load_place(CodegenCtx *cg, MirPlace place, const HirType *ty) {
-    emit_place_addr(cg, place);
-    if (place.field && place.field->bit_width) {
+// Loads the value of `place` into `to`, extended to 64 bits by the convention above. Changes
+// %rcx, and for a bit-field %r10. Loading into %rsi keeps %rax.
+static void emit_load_place(CodegenCtx *cg, MirPlace place, const HirType *ty, Reg to) {
+    char buf[ADDR_SIZE];
+    Reg held = place_reg(cg, place);
+    if (held) {
+        emit_move(cg->out, ty, held, to);
+    } else if (place.field && place.field->bit_width) {
+        emit_place_addr(cg, place);
+        if (to != RAX) fprintf(cg->out, "    movq %%rax, %%rdx\n");
         emit_load_bits(cg->out, place.field);
+        if (to != RAX) fprintf(cg->out, "    movq %%rax, %s\n    movq %%rdx, %%rax\n", REG_64[to]);
     } else if (ty && ty->kind == HIR_TY_ARRAY) {
         // Array-to-pointer decay: value of an array expression is its base address
-        fprintf(cg->out, "    movq %%rcx, %%rax\n");
+        fprintf(cg->out, "    leaq %s, %s\n", place_addr(cg, place, buf), REG_64[to]);
     } else {
-        emit_load_from_rcx(cg->out, ty);
+        emit_load(cg->out, ty, place_addr(cg, place, buf), to);
     }
 }
 
 // Stores `%rax` into `place` using the destination's byte width
 static void emit_store_place(CodegenCtx *cg, MirPlace place, const HirType *ty) {
-    // Keep the value in %rdx while computing the destination address in %rcx
-    fprintf(cg->out, "    movq %%rax, %%rdx\n");
-    emit_place_addr(cg, place);
-    fprintf(cg->out, "    movq %%rdx, %%rax\n");
-    if (place.field && place.field->bit_width) emit_store_bits(cg->out, place.field);
-    else emit_store_rax(cg->out, ty, "(%rcx)");
+    char buf[ADDR_SIZE];
+    Reg held = place_reg(cg, place);
+    if (held) {
+        emit_move(cg->out, ty, RAX, held);
+    } else if (place.field && place.field->bit_width) {
+        emit_place_addr(cg, place);
+        emit_store_bits(cg->out, place.field);
+    } else {
+        emit_store_rax(cg->out, ty, place_addr(cg, place, buf));
+    }
 }
 
 // `len` characters of `str`, then a NUL if `terminate`
@@ -315,15 +361,18 @@ static void emit_string_bytes(FILE *out, const char *str, size_t len, bool termi
     fprintf(out, "\"\n");
 }
 
-// Evaluates `op` and places its 64-bit value (or sign-extended 32-bit int) into `%rax`
-static void emit_load_operand(CodegenCtx *cg, MirOperand op) {
+static bool is_imm32(long long val) { return val >= INT32_MIN && val <= INT32_MAX; }
+
+// Puts the value of `op` into `to` by the convention above. Changes %rcx too, and for a
+// bit-field %rdx and %r10. Loading into %rsi keeps %rax.
+static void emit_load_operand_to(CodegenCtx *cg, MirOperand op, Reg to) {
     switch (op.kind) {
         case MIR_OP_CONST_INT:
             // `movq $imm` takes only a sign-extended 32-bit immediate
-            if (op.int_val >= INT32_MIN && op.int_val <= INT32_MAX) {
-                fprintf(cg->out, "    movq $%lld, %%rax\n", op.int_val);
+            if (op.int_val == 0) {
+                fprintf(cg->out, "    xorl %s, %s\n", REG_32[to], REG_32[to]);
             } else {
-                fprintf(cg->out, "    movabsq $%lld, %%rax\n", op.int_val);
+                fprintf(cg->out, "    %s $%lld, %s\n", is_imm32(op.int_val) ? "movq" : "movabsq", op.int_val, REG_64[to]);
             }
             break;
         case MIR_OP_CONST_FLOAT: {
@@ -332,11 +381,11 @@ static void emit_load_operand(CodegenCtx *cg, MirOperand op) {
                 float f = (float)op.float_val;
                 uint32_t bits = 0;
                 memcpy(&bits, &f, sizeof(float));
-                fprintf(cg->out, "    movl $%u, %%eax\n", bits);
+                fprintf(cg->out, "    movl $%u, %s\n", bits, REG_32[to]);
             } else {
                 long long bits = 0;
                 memcpy(&bits, &op.float_val, sizeof(double));
-                fprintf(cg->out, "    movabsq $%lld, %%rax\n", bits);
+                fprintf(cg->out, "    movabsq $%lld, %s\n", bits, REG_64[to]);
             }
             break;
         }
@@ -346,14 +395,16 @@ static void emit_load_operand(CodegenCtx *cg, MirOperand op) {
             fprintf(cg->out, ".LC_%s_%d:\n", cg->body->name, str_id);
             emit_string_bytes(cg->out, op.str_val, op.str_len, true);
             fprintf(cg->out, "    .text\n");
-            fprintf(cg->out, "    leaq .LC_%s_%d(%%rip), %%rax\n", cg->body->name, str_id);
+            fprintf(cg->out, "    leaq .LC_%s_%d(%%rip), %s\n", cg->body->name, str_id, REG_64[to]);
             break;
         }
         case MIR_OP_COPY:
-            emit_load_place(cg, op.place, op.type);
+            emit_load_place(cg, op.place, op.type, to);
             break;
     }
 }
+
+static void emit_load_operand(CodegenCtx *cg, MirOperand op) { emit_load_operand_to(cg, op, RAX); }
 
 static HirType *get_place_type(const MirBody *body, MirPlace place) {
     if (place.field) return place.field->type;
@@ -592,6 +643,11 @@ static void emit_call(CodegenCtx *cg, MirPlace lhs, const HirType *lhs_ty, MirRv
     for (int i = 0; i < argc; i++) {
         emit_arg_to_stack(cg, rhs.call.args[i], locs[i].on_stack ? locs[i].stack_off : locs[i].staging_off);
     }
+    if (rhs.call.is_indirect) {
+        Reg held = cg->local_regs[rhs.call.callee];
+        if (held) fprintf(cg->out, "    movq %s, %%r11\n", REG_64[held]);
+        else      fprintf(cg->out, "    movq %d(%%rbp), %%r11\n", cg->local_offsets[rhs.call.callee]);
+    }
     if (sret) {
         emit_place_addr(cg, lhs);
         fprintf(cg->out, "    movq %%rcx, %%rdi\n");
@@ -612,7 +668,6 @@ static void emit_call(CodegenCtx *cg, MirPlace lhs, const HirType *lhs_ty, MirRv
     fprintf(cg->out, "    movl $%d, %%eax\n", sum.sse_used);
     if (rhs.call.is_indirect) {
         // %r11 carries no argument in any call
-        fprintf(cg->out, "    movq %d(%%rbp), %%r11\n", cg->local_offsets[rhs.call.callee]);
         fprintf(cg->out, "    call *%%r11\n");
     } else {
         fprintf(cg->out, "    call %s@PLT\n", rhs.call.link_name ? rhs.call.link_name : rhs.call.func_name);
@@ -629,6 +684,138 @@ static void emit_call(CodegenCtx *cg, MirPlace lhs, const HirType *lhs_ty, MirRv
     }
     if (is_fp(lhs_ty)) emit_xmm_to_rax(cg->out, lhs_ty, "%xmm0");
     emit_store_place(cg, lhs, lhs_ty);
+}
+
+// The condition code of comparison `op`, or NULL for another operator
+static const char *compare_code(TokenType op, bool uns) {
+    switch (op) {
+        case TOKEN_EQUAL_EQUAL: return "e";
+        case TOKEN_BANG_EQUAL:  return "ne";
+        case TOKEN_LT:          return uns ? "b" : "l";
+        case TOKEN_LT_EQUAL:    return uns ? "be" : "le";
+        case TOKEN_GT:          return uns ? "a" : "g";
+        case TOKEN_GT_EQUAL:    return uns ? "ae" : "ge";
+        default:                return NULL;
+    }
+}
+
+// Loads the left operand into %rax, and returns the right one as an instruction can take it:
+// a constant, or a register. `needs_reg` rules out constants.
+static const char *emit_int_operands(CodegenCtx *cg, const MirRvalue *rhs, bool needs_reg, char buf[ADDR_SIZE]) {
+    MirOperand right = rhs->binary.rhs;
+    emit_load_operand(cg, rhs->binary.lhs);
+    if (!needs_reg && right.kind == MIR_OP_CONST_INT && is_imm32(right.int_val)) {
+        snprintf(buf, ADDR_SIZE, "$%lld", right.int_val);
+        return buf;
+    }
+    Reg held = right.kind == MIR_OP_COPY ? place_reg(cg, right.place) : NO_REG;
+    if (held && right.type == cg->body->locals[right.place.local].type) return REG_64[held];
+    emit_load_operand_to(cg, right, RSI);
+    return "%rsi";
+}
+
+// Compares the operands of `rhs`, which is a comparison of integers or pointers
+static void emit_int_compare(CodegenCtx *cg, const MirRvalue *rhs) {
+    char buf[ADDR_SIZE];
+    const char *right = emit_int_operands(cg, rhs, false, buf);
+    if (strcmp(right, "$0") == 0) fprintf(cg->out, "    testq %%rax, %%rax\n");
+    else                          fprintf(cg->out, "    cmpq %s, %%rax\n", right);
+}
+
+// Calculates `rhs`, a binary operation on integers or pointers, into %rax.
+// Typeck gives both operands their common type (a shift: the left operand's type), extended
+// to 64 bits, so 64-bit operations give the right low bits. Signedness picks division, right
+// shift and comparison instructions.
+static void emit_int_binary(CodegenCtx *cg, MirRvalue rhs) {
+    const HirType *lt = rhs.binary.lhs.type, *rt = rhs.binary.rhs.type;
+    TokenType op = rhs.binary.op;
+    bool uns = is_unsigned_like(lt);
+    char buf[ADDR_SIZE];
+
+    const char *code = compare_code(op, uns);
+    if (code) {
+        emit_int_compare(cg, &rhs);
+        fprintf(cg->out, "    set%s %%al\n", code);
+        fprintf(cg->out, "    movzbl %%al, %%eax\n");
+        return;
+    }
+
+    bool is_sum = op == TOKEN_PLUS || op == TOKEN_MINUS;
+    if (is_sum && is_address(lt)) {
+        const HirType *elem = lt->kind == HIR_TY_ARRAY ? lt->array.elem : lt->pointee;
+        size_t size = elem->size;
+        if (op == TOKEN_MINUS && is_address(rt)) {
+            // `p - q` counts elements
+            fprintf(cg->out, "    subq %s, %%rax\n", emit_int_operands(cg, &rhs, false, buf));
+            if (size > 1) {
+                fprintf(cg->out, "    movq $%zu, %%rsi\n", size);
+                fprintf(cg->out, "    cqto\n");
+                fprintf(cg->out, "    idivq %%rsi\n");
+            }
+            return;
+        }
+        // An integer counts elements too
+        MirOperand *right = &rhs.binary.rhs;
+        if (right->kind == MIR_OP_CONST_INT && is_imm32(right->int_val) && size <= INT32_MAX) {
+            right->int_val *= (long long)size;
+        } else if (size != 1) {
+            emit_load_operand(cg, rhs.binary.lhs);
+            emit_load_operand_to(cg, *right, RSI);
+            fprintf(cg->out, "    imulq $%zu, %%rsi\n", size);
+            fprintf(cg->out, "    %s %%rsi, %%rax\n", op == TOKEN_PLUS ? "addq" : "subq");
+            return;
+        }
+    }
+
+    bool is_shift = op == TOKEN_LSHIFT || op == TOKEN_RSHIFT;
+    if (is_shift && rhs.binary.rhs.kind == MIR_OP_CONST_INT) rhs.binary.rhs.int_val &= 63;   // As %cl would
+    bool needs_reg = op == TOKEN_SLASH || op == TOKEN_PERCENT || op == TOKEN_AMP_AMP;
+    const char *right = emit_int_operands(cg, &rhs, needs_reg, buf);
+    if (is_shift && right[0] != '$') {
+        fprintf(cg->out, "    movq %s, %%rcx\n", right);
+        right = "%cl";
+    }
+    switch (op) {
+        case TOKEN_PLUS:      fprintf(cg->out, "    addq %s, %%rax\n", right); break;
+        case TOKEN_MINUS:     fprintf(cg->out, "    subq %s, %%rax\n", right); break;
+        case TOKEN_STAR:      fprintf(cg->out, "    imulq %s, %%rax\n", right); break;
+        case TOKEN_AMPERSAND: fprintf(cg->out, "    andq %s, %%rax\n", right); break;
+        case TOKEN_PIPE:      fprintf(cg->out, "    orq %s, %%rax\n", right); break;
+        case TOKEN_CARET:     fprintf(cg->out, "    xorq %s, %%rax\n", right); break;
+        case TOKEN_LSHIFT:    fprintf(cg->out, "    salq %s, %%rax\n", right); break;
+        case TOKEN_RSHIFT:
+            // The operand is extended to 64 bits by its signedness, so a 64-bit `sar` (signed)
+            // or `shr` (unsigned) gives C's `>>` for every width
+            fprintf(cg->out, "    %s %s, %%rax\n", uns ? "shrq" : "sarq", right);
+            break;
+        case TOKEN_SLASH:
+        case TOKEN_PERCENT:
+            if (uns) {
+                fprintf(cg->out, "    xorl %%edx, %%edx\n");
+                fprintf(cg->out, "    divq %s\n", right);
+            } else {
+                fprintf(cg->out, "    cqto\n");
+                fprintf(cg->out, "    idivq %s\n", right);
+            }
+            if (op == TOKEN_PERCENT) fprintf(cg->out, "    movq %%rdx, %%rax\n");
+            break;
+        case TOKEN_AMP_AMP:
+            fprintf(cg->out, "    testq %%rax, %%rax\n");
+            fprintf(cg->out, "    setne %%al\n");
+            fprintf(cg->out, "    testq %s, %s\n", right, right);
+            fprintf(cg->out, "    setne %%dl\n");
+            fprintf(cg->out, "    andb %%dl, %%al\n");
+            fprintf(cg->out, "    movzbl %%al, %%eax\n");
+            break;
+        case TOKEN_PIPE_PIPE:
+            fprintf(cg->out, "    orq %s, %%rax\n", right);
+            fprintf(cg->out, "    setne %%al\n");
+            fprintf(cg->out, "    movzbl %%al, %%eax\n");
+            break;
+        default:
+            fprintf(stderr, "codegen: unhandled binary operator %d\n", (int)op);
+            abort();
+    }
 }
 
 static void emit_stmt(CodegenCtx *cg, MirStmt stmt) {
@@ -649,6 +836,19 @@ static void emit_stmt(CodegenCtx *cg, MirStmt stmt) {
                 emit_copy_bytes(cg, lhs_ty->size);
                 break;
             }
+            if (place_reg(cg, lhs) && !(lhs_ty->size < 8 && rhs.use.type != lhs_ty)) {
+                emit_load_operand_to(cg, rhs.use, place_reg(cg, lhs));
+                break;
+            }
+            if (rhs.use.kind == MIR_OP_CONST_INT && is_imm32(rhs.use.int_val) && lhs_ty && !is_fp(lhs_ty) &&
+                !(lhs.field && lhs.field->bit_width) && !place_reg(cg, lhs)) {
+                char buf[ADDR_SIZE];
+                const char *addr = place_addr(cg, lhs, buf);
+                size_t size = is_int(lhs_ty) ? lhs_ty->size : 8;
+                int val = size == 1 ? (int8_t)rhs.use.int_val : size == 2 ? (int16_t)rhs.use.int_val : (int)rhs.use.int_val;
+                fprintf(cg->out, "    mov%s $%d, %s\n", size == 1 ? "b" : size == 2 ? "w" : size == 4 ? "l" : "q", val, addr);
+                break;
+            }
             emit_load_operand(cg, rhs.use);
             emit_store_place(cg, lhs, lhs_ty);
             break;
@@ -659,8 +859,12 @@ static void emit_stmt(CodegenCtx *cg, MirStmt stmt) {
             break;
 
         case MIR_RV_REF:
-            emit_place_addr(cg, rhs.ref_place);
-            fprintf(cg->out, "    movq %%rcx, %%rax\n");
+            if (rhs.ref_place.deref && cg->local_regs[rhs.ref_place.local] && !rhs.ref_place.field) {
+                fprintf(cg->out, "    movq %s, %%rax\n", REG_64[cg->local_regs[rhs.ref_place.local]]);
+            } else {
+                char buf[ADDR_SIZE];
+                fprintf(cg->out, "    leaq %s, %%rax\n", place_addr(cg, rhs.ref_place, buf));
+            }
             emit_store_place(cg, lhs, lhs_ty);
             break;
 
@@ -770,14 +974,18 @@ static void emit_stmt(CodegenCtx *cg, MirStmt stmt) {
                 const char *sfx = is_double ? "sd" : "ss";
                 const char *ucom = is_double ? "ucomisd" : "ucomiss";
 
+                bool is_same = lt && rt && lt->kind == rt->kind;   // No conversion, which needs both registers
                 emit_load_operand(cg, rhs.binary.lhs);
                 emit_convert(cg->out, lt, ft);
-                fprintf(cg->out, "    pushq %%rax\n");
+                if (is_same) emit_rax_to_xmm(cg->out, ft, "%xmm0");   // lhs in %xmm0
+                else         fprintf(cg->out, "    pushq %%rax\n");
                 emit_load_operand(cg, rhs.binary.rhs);
                 emit_convert(cg->out, rt, ft);
                 emit_rax_to_xmm(cg->out, ft, "%xmm1");   // rhs in %xmm1
-                fprintf(cg->out, "    popq %%rax\n");
-                emit_rax_to_xmm(cg->out, ft, "%xmm0");   // lhs in %xmm0
+                if (!is_same) {
+                    fprintf(cg->out, "    popq %%rax\n");
+                    emit_rax_to_xmm(cg->out, ft, "%xmm0");
+                }
 
                 // Relational ops use `seta`/`setae` (CF=0 and ZF=0), which are false when unordered
                 switch (rhs.binary.op) {
@@ -831,131 +1039,7 @@ static void emit_stmt(CodegenCtx *cg, MirStmt stmt) {
                 break;
             }
 
-            // Typeck gives both operands their common type (a shift: the left operand's
-            // type), extended to 64 bits, so 64-bit operations give the right low bits.
-            // Signedness picks division, right shift and comparison instructions.
-            bool uns = is_unsigned_like(lt);
-
-            // Evaluate lhs -> push to stack -> evaluate rhs -> pop lhs into %rax
-            emit_load_operand(cg, rhs.binary.lhs);
-            fprintf(cg->out, "    pushq %%rax\n");
-            emit_load_operand(cg, rhs.binary.rhs);
-            fprintf(cg->out, "    movq %%rax, %%rsi\n"); // rhs in %rsi
-            fprintf(cg->out, "    popq %%rax\n");        // lhs in %rax
-
-            if (rhs.binary.op == TOKEN_MINUS && is_address(lt) && is_address(rt)) {
-                // `p - q` counts elements
-                size_t size = lt->kind == HIR_TY_ARRAY ? lt->array.elem->size : lt->pointee->size;
-                fprintf(cg->out, "    subq %%rsi, %%rax\n");
-                if (size > 1) {
-                    fprintf(cg->out, "    movq $%zu, %%rsi\n", size);
-                    fprintf(cg->out, "    cqto\n");
-                    fprintf(cg->out, "    idivq %%rsi\n");
-                }
-                emit_store_place(cg, lhs, lhs_ty);
-                break;
-            }
-
-            // Scale integer offset by element size for pointer/array arithmetic (`ptr + int` or `arr + int`)
-            if (rhs.binary.lhs.type &&
-                (rhs.binary.lhs.type->kind == HIR_TY_POINTER ||
-                 rhs.binary.lhs.type->kind == HIR_TY_ARRAY) &&
-                (rhs.binary.op == TOKEN_PLUS || rhs.binary.op == TOKEN_MINUS)) {
-                size_t elem_sz = (rhs.binary.lhs.type->kind == HIR_TY_ARRAY)
-                                     ? rhs.binary.lhs.type->array.elem->size
-                                     : rhs.binary.lhs.type->pointee->size;
-                if (elem_sz > 1) {
-                    fprintf(cg->out, "    imulq $%zu, %%rsi\n", elem_sz);
-                }
-            }
-
-            switch (rhs.binary.op) {
-                case TOKEN_PLUS:
-                    fprintf(cg->out, "    addq %%rsi, %%rax\n");
-                    break;
-                case TOKEN_MINUS:
-                    fprintf(cg->out, "    subq %%rsi, %%rax\n");
-                    break;
-                case TOKEN_STAR:
-                    fprintf(cg->out, "    imulq %%rsi, %%rax\n");
-                    break;
-                case TOKEN_SLASH:
-                case TOKEN_PERCENT:
-                    if (uns) {
-                        fprintf(cg->out, "    xorl %%edx, %%edx\n");
-                        fprintf(cg->out, "    divq %%rsi\n");
-                    } else {
-                        fprintf(cg->out, "    cqto\n");
-                        fprintf(cg->out, "    idivq %%rsi\n");
-                    }
-                    if (rhs.binary.op == TOKEN_PERCENT) fprintf(cg->out, "    movq %%rdx, %%rax\n");
-                    break;
-                case TOKEN_AMPERSAND:
-                    fprintf(cg->out, "    andq %%rsi, %%rax\n");
-                    break;
-                case TOKEN_PIPE:
-                    fprintf(cg->out, "    orq %%rsi, %%rax\n");
-                    break;
-                case TOKEN_CARET:
-                    fprintf(cg->out, "    xorq %%rsi, %%rax\n");
-                    break;
-                case TOKEN_LSHIFT:
-                    fprintf(cg->out, "    movq %%rsi, %%rcx\n");
-                    fprintf(cg->out, "    salq %%cl, %%rax\n");
-                    break;
-                case TOKEN_RSHIFT:
-                    // The operand is extended to 64 bits by its signedness, so a 64-bit
-                    // `sar` (signed) or `shr` (unsigned) gives C's `>>` for every width
-                    fprintf(cg->out, "    movq %%rsi, %%rcx\n");
-                    fprintf(cg->out, "    %s %%cl, %%rax\n", uns ? "shrq" : "sarq");
-                    break;
-                case TOKEN_EQUAL_EQUAL:
-                    fprintf(cg->out, "    cmpq %%rsi, %%rax\n");
-                    fprintf(cg->out, "    sete %%al\n");
-                    fprintf(cg->out, "    movzbq %%al, %%rax\n");
-                    break;
-                case TOKEN_BANG_EQUAL:
-                    fprintf(cg->out, "    cmpq %%rsi, %%rax\n");
-                    fprintf(cg->out, "    setne %%al\n");
-                    fprintf(cg->out, "    movzbq %%al, %%rax\n");
-                    break;
-                case TOKEN_LT:
-                    fprintf(cg->out, "    cmpq %%rsi, %%rax\n");
-                    fprintf(cg->out, "    %s %%al\n", uns ? "setb" : "setl");
-                    fprintf(cg->out, "    movzbq %%al, %%rax\n");
-                    break;
-                case TOKEN_LT_EQUAL:
-                    fprintf(cg->out, "    cmpq %%rsi, %%rax\n");
-                    fprintf(cg->out, "    %s %%al\n", uns ? "setbe" : "setle");
-                    fprintf(cg->out, "    movzbq %%al, %%rax\n");
-                    break;
-                case TOKEN_GT:
-                    fprintf(cg->out, "    cmpq %%rsi, %%rax\n");
-                    fprintf(cg->out, "    %s %%al\n", uns ? "seta" : "setg");
-                    fprintf(cg->out, "    movzbq %%al, %%rax\n");
-                    break;
-                case TOKEN_GT_EQUAL:
-                    fprintf(cg->out, "    cmpq %%rsi, %%rax\n");
-                    fprintf(cg->out, "    %s %%al\n", uns ? "setae" : "setge");
-                    fprintf(cg->out, "    movzbq %%al, %%rax\n");
-                    break;
-                case TOKEN_AMP_AMP:
-                    fprintf(cg->out, "    cmpq $0, %%rax\n");
-                    fprintf(cg->out, "    setne %%al\n");
-                    fprintf(cg->out, "    cmpq $0, %%rsi\n");
-                    fprintf(cg->out, "    setne %%sil\n");
-                    fprintf(cg->out, "    andb %%sil, %%al\n");
-                    fprintf(cg->out, "    movzbq %%al, %%rax\n");
-                    break;
-                case TOKEN_PIPE_PIPE:
-                    fprintf(cg->out, "    orq %%rsi, %%rax\n");
-                    fprintf(cg->out, "    setne %%al\n");
-                    fprintf(cg->out, "    movzbq %%al, %%rax\n");
-                    break;
-                default:
-                    fprintf(stderr, "codegen: unhandled binary operator %d\n", (int)rhs.binary.op);
-                    abort();
-            }
+            emit_int_binary(cg, rhs);
             emit_store_place(cg, lhs, lhs_ty);
             break;
         }
@@ -985,6 +1069,24 @@ typedef struct {
 static int compare_cases(const void *a, const void *b) {
     long long x = ((const SwitchCase *)a)->val, y = ((const SwitchCase *)b)->val;
     return (x > y) - (x < y);
+}
+
+static void emit_jump(CodegenCtx *cg, const char *instruction, MirBlockId target) {
+    fprintf(cg->out, "    %s .L_%s_bb%u\n", instruction, cg->body->name, cg->jump_to[target]);
+}
+
+// Goes on at `target`, which may be what comes next anyway
+static void emit_goto(CodegenCtx *cg, MirBlockId target) {
+    if (cg->jump_to[target] != cg->next_bb) emit_jump(cg, "jmp", target);
+}
+
+// Goes on at `then_bb` if the condition with `code` holds, else at `else_bb`
+static void emit_branch(CodegenCtx *cg, const char *code, const char *opposite, MirBlockId then_bb, MirBlockId else_bb) {
+    char jump[8];
+    bool is_then_next = cg->jump_to[then_bb] == cg->next_bb;
+    snprintf(jump, sizeof(jump), "j%s", is_then_next ? opposite : code);
+    emit_jump(cg, jump, is_then_next ? else_bb : then_bb);
+    if (!is_then_next) emit_goto(cg, else_bb);
 }
 
 // Whether `bb` ends by testing a `case`
@@ -1020,9 +1122,9 @@ static void emit_dispatch(CodegenCtx *cg, const SwitchCase *cases, int n, MirBlo
     if (n <= FEW_CASES) {
         for (int i = 0; i < n; i++) {
             emit_compare_const(cg, cases[i].val);
-            fprintf(cg->out, "    je .L_%s_bb%u\n", name, cases[i].target);
+            emit_jump(cg, "je", cases[i].target);
         }
-        fprintf(cg->out, "    jmp .L_%s_bb%u\n", name, otherwise);
+        emit_jump(cg, "jmp", otherwise);
         return;
     }
 
@@ -1042,7 +1144,7 @@ static void emit_dispatch(CodegenCtx *cg, const SwitchCase *cases, int n, MirBlo
     fprintf(cg->out, "    movabsq $%lld, %%rcx\n", cases[0].val);
     fprintf(cg->out, "    subq %%rcx, %%rax\n");
     fprintf(cg->out, "    cmpq $%llu, %%rax\n", last);
-    fprintf(cg->out, "    ja .L_%s_bb%u\n", name, otherwise);
+    emit_jump(cg, "ja", otherwise);
     fprintf(cg->out, "    leaq .L_%s_switch%d(%%rip), %%rcx\n", name, label);
     fprintf(cg->out, "    movslq (%%rcx,%%rax,4), %%rax\n");
     fprintf(cg->out, "    addq %%rcx, %%rax\n");
@@ -1052,7 +1154,7 @@ static void emit_dispatch(CodegenCtx *cg, const SwitchCase *cases, int n, MirBlo
     for (unsigned long long v = 0; v <= last; v++) {
         bool is_case = (unsigned long long)cases[next].val - (unsigned long long)cases[0].val == v;
         fprintf(cg->out, "    .long .L_%s_bb%u-.L_%s_switch%d\n", name,
-                is_case ? cases[next].target : otherwise, name, label);
+                cg->jump_to[is_case ? cases[next].target : otherwise], name, label);
         next += is_case;
     }
     fprintf(cg->out, "    .text\n");
@@ -1083,7 +1185,7 @@ static void emit_terminator(CodegenCtx *cg, MirTerminator term) {
         case MIR_TERM_NONE:
             break;
         case MIR_TERM_GOTO:
-            fprintf(cg->out, "    jmp .L_%s_bb%u\n", cg->body->name, term.goto_target);
+            emit_goto(cg, term.goto_target);
             break;
         case MIR_TERM_SWITCH_INT:
             emit_load_operand(cg, term.switch_int.cond);
@@ -1094,12 +1196,11 @@ static void emit_terminator(CodegenCtx *cg, MirTerminator term) {
                 fprintf(cg->out, "    xorps %%xmm1, %%xmm1\n");
                 fprintf(cg->out, "    %s %%xmm1, %%xmm0\n",
                         ft->kind == HIR_TY_DOUBLE ? "ucomisd" : "ucomiss");
-                fprintf(cg->out, "    jp .L_%s_bb%u\n", cg->body->name, term.switch_int.then_bb);
+                emit_jump(cg, "jp", term.switch_int.then_bb);
             } else {
-                fprintf(cg->out, "    cmpq $0, %%rax\n");
+                fprintf(cg->out, "    testq %%rax, %%rax\n");
             }
-            fprintf(cg->out, "    jne .L_%s_bb%u\n", cg->body->name, term.switch_int.then_bb);
-            fprintf(cg->out, "    jmp .L_%s_bb%u\n", cg->body->name, term.switch_int.else_bb);
+            emit_branch(cg, "ne", "e", term.switch_int.then_bb, term.switch_int.else_bb);
             break;
         case MIR_TERM_RETURN:
             if (term.has_return_val && is_struct(cg->body->return_type) &&
@@ -1149,6 +1250,176 @@ static size_t frame_alignment(const MirBody *body) {
     return align;
 }
 
+// ----------------------------------------------------------------------------
+// Layout of a function
+// ----------------------------------------------------------------------------
+
+static int terminator_targets(const MirTerminator *term, MirBlockId out[2]) {
+    if (term->kind == MIR_TERM_GOTO) {
+        out[0] = term->goto_target;
+        return 1;
+    }
+    if (term->kind != MIR_TERM_SWITCH_INT) return 0;
+    out[0] = term->switch_int.then_bb;
+    out[1] = term->switch_int.else_bb;
+    return 2;
+}
+
+// Finds where jumps end up when they skip blocks that only jump on, and returns which
+// blocks can be reached. The caller frees both.
+static bool *find_reachable(CodegenCtx *cg) {
+    const MirBody *body = cg->body;
+    uint32_t n = body->block_count;
+    cg->jump_to = malloc(((size_t)n + 1) * sizeof(MirBlockId));
+    for (uint32_t b = 0; b < n; b++) {
+        MirBlockId to = b;
+        for (uint32_t hops = 0; hops < n && body->blocks[to].stmt_count == 0 &&
+                                body->blocks[to].terminator.kind == MIR_TERM_GOTO; hops++) {
+            to = body->blocks[to].terminator.goto_target;
+        }
+        cg->jump_to[b] = to;
+    }
+    bool *is_reached = calloc((size_t)n + 1, sizeof(bool));
+    MirBlockId *work = malloc(((size_t)n + 1) * sizeof(MirBlockId));
+    uint32_t count = 0;
+    is_reached[0] = true;
+    work[count++] = 0;
+    while (count > 0) {
+        MirBlockId targets[2];
+        int k = terminator_targets(&body->blocks[work[--count]].terminator, targets);
+        while (k-- > 0) {
+            MirBlockId to = cg->jump_to[targets[k]];
+            if (is_reached[to]) continue;
+            is_reached[to] = true;
+            work[count++] = to;
+        }
+    }
+    free(work);
+    return is_reached;
+}
+
+// How a local is used. Positions count the statements of its block, then the terminator.
+typedef struct {
+    MirBlockId block;
+    int set_at;        // The one statement that sets it
+    int last_use;
+    bool is_used;
+    bool is_set;
+    bool in_memory;
+} LocalUse;
+
+typedef struct {
+    LocalUse *uses;
+    MirBlockId block;
+    int at;
+    bool is_call;
+} UseScan;
+
+static void scan_use(void *ctx, MirLocalId local, MirUseKind kind) {
+    UseScan *scan = ctx;
+    LocalUse *use = &scan->uses[local];
+    if (kind == MIR_USE_SET) {
+        if (use->is_set || use->is_used) use->in_memory = true;
+        use->is_set = true;
+        use->block = scan->block;
+        use->set_at = scan->at;
+        use->last_use = scan->at;
+        return;
+    }
+    use->is_used = true;
+    // The result of a call is stored after the call, which changes the registers
+    if (kind == MIR_USE_MEMORY || (kind == MIR_USE_POINTER_TO_STORE && scan->is_call)) use->in_memory = true;
+    if (!use->is_set || use->block != scan->block) use->in_memory = true;
+    use->last_use = scan->at;
+}
+
+// Keeps locals in %r8 and %r9 that are set once, used only later in the same block, and
+// need not survive a call. Sets `needs_slot` for the others that are used at all.
+static void assign_registers(CodegenCtx *cg, const bool *is_reached, bool *needs_slot) {
+    const MirBody *body = cg->body;
+    UseScan scan = { .uses = calloc((size_t)body->local_count + 1, sizeof(LocalUse)) };
+    for (uint32_t b = 0; b < body->block_count; b++) {
+        if (!is_reached[b]) continue;
+        const MirBasicBlock *bb = &body->blocks[b];
+        scan.block = b;
+        for (scan.at = 0; scan.at < bb->stmt_count; scan.at++) {
+            const MirStmt *st = &bb->stmts[scan.at];
+            scan.is_call = st->kind == MIR_STMT_ASSIGN && st->assign.rhs.kind == MIR_RV_CALL;
+            mir_visit_stmt(st, scan_use, &scan);
+        }
+        scan.is_call = false;
+        mir_visit_terminator(&bb->terminator, scan_use, &scan);
+    }
+    for (uint32_t i = 0; i < body->local_count; i++) {
+        needs_slot[i] = scan.uses[i].is_set || scan.uses[i].is_used || body->locals[i].is_param;
+    }
+
+    for (uint32_t b = 0; b < body->block_count; b++) {
+        if (!is_reached[b]) continue;
+        const MirBasicBlock *bb = &body->blocks[b];
+        int next_call = 0;                // After the current statement
+        int free_from[2] = { 0, 0 };      // The last use of what %r8 and %r9 hold
+        for (int i = 0; i < bb->stmt_count; i++) {
+            const MirStmt *st = &bb->stmts[i];
+            if (st->kind != MIR_STMT_ASSIGN || st->assign.lhs.deref || st->assign.lhs.field) continue;
+            MirLocalId local = st->assign.lhs.local;
+            const LocalUse *use = &scan.uses[local];
+            const HirType *ty = body->locals[local].type;
+            if (use->in_memory || body->locals[local].is_param || (body->has_volatile && !body->locals[local].is_temp) ||
+                !ty || !(is_int(ty) || is_fp(ty) || ty->kind == HIR_TY_POINTER)) continue;
+            if (next_call <= i) next_call = i + 1;
+            while (next_call < bb->stmt_count && !(bb->stmts[next_call].kind == MIR_STMT_ASSIGN &&
+                                                   bb->stmts[next_call].assign.rhs.kind == MIR_RV_CALL)) next_call++;
+            if (use->last_use > next_call) continue;
+            for (int r = 0; r < 2; r++) {
+                if (free_from[r] > i) continue;
+                free_from[r] = use->last_use;
+                cg->local_regs[local] = r ? R9 : R8;
+                needs_slot[local] = false;
+                break;
+            }
+        }
+    }
+    free(scan.uses);
+}
+
+// The block's last statement if it only calculates the condition the block ends with, else
+// NULL. Such a comparison sets the flags for the jump directly.
+static const MirRvalue *find_condition(const CodegenCtx *cg, const MirBasicBlock *bb) {
+    if (bb->terminator.kind != MIR_TERM_SWITCH_INT || bb->stmt_count == 0) return NULL;
+    const MirStmt *st = &bb->stmts[bb->stmt_count - 1];
+    MirOperand cond = bb->terminator.switch_int.cond;
+    if (st->kind != MIR_STMT_ASSIGN || cond.kind != MIR_OP_COPY || !place_reg(cg, cond.place) ||
+        st->assign.lhs.deref || st->assign.lhs.local != cond.place.local) return NULL;
+    const MirRvalue *rhs = &st->assign.rhs;
+    if (rhs->kind == MIR_RV_UNARY) {
+        return rhs->unary.op == TOKEN_BANG && !is_fp(rhs->unary.operand.type) ? rhs : NULL;
+    }
+    return rhs->kind == MIR_RV_BINARY && !is_fp(rhs->binary.lhs.type) && !is_fp(rhs->binary.rhs.type) &&
+           compare_code(rhs->binary.op, false) ? rhs : NULL;
+}
+
+static void emit_condition(CodegenCtx *cg, const MirRvalue *rhs, const MirTerminator *term) {
+    static const TokenType opposites[][2] = {
+        { TOKEN_EQUAL_EQUAL, TOKEN_BANG_EQUAL }, { TOKEN_LT, TOKEN_GT_EQUAL }, { TOKEN_GT, TOKEN_LT_EQUAL }
+    };
+    MirBlockId then_bb = term->switch_int.then_bb, else_bb = term->switch_int.else_bb;
+    if (rhs->kind == MIR_RV_UNARY) {
+        emit_load_operand(cg, rhs->unary.operand);
+        fprintf(cg->out, "    testq %%rax, %%rax\n");
+        emit_branch(cg, "e", "ne", then_bb, else_bb);
+        return;
+    }
+    emit_int_compare(cg, rhs);
+    TokenType op = rhs->binary.op, opposite = op;
+    for (int i = 0; i < 3; i++) {
+        if (op == opposites[i][0]) opposite = opposites[i][1];
+        if (op == opposites[i][1]) opposite = opposites[i][0];
+    }
+    bool uns = is_unsigned_like(rhs->binary.lhs.type);
+    emit_branch(cg, compare_code(op, uns), compare_code(opposite, uns), then_bb, else_bb);
+}
+
 static void emit_function(CodegenCtx *cg, const MirBody *body) {
     // Skip forward declarations with empty bodies (e.g., `void *malloc(int size);`)
     if (body->block_count == 0 ||
@@ -1159,6 +1430,10 @@ static void emit_function(CodegenCtx *cg, const MirBody *body) {
 
     cg->body = body;
     cg->local_offsets = calloc(body->local_count > 0 ? body->local_count : 1, sizeof(int));
+    cg->local_regs = calloc((size_t)body->local_count + 1, sizeof(Reg));
+    bool *is_reached = find_reachable(cg);
+    bool *needs_slot = calloc((size_t)body->local_count + 1, sizeof(bool));
+    assign_registers(cg, is_reached, needs_slot);
 
     // Assign stack offsets from %rbp for every local and parameter
     int current_offset = 0;
@@ -1171,6 +1446,7 @@ static void emit_function(CodegenCtx *cg, const MirBody *body) {
     bool has_struct = is_struct(body->return_type);
     for (uint32_t i = 0; i < body->local_count; i++) {
         const HirType *ty = body->locals[i].type;
+        if (!needs_slot[i]) continue;
         // Whole 8-byte words, so a register holding a struct's last bytes can be stored
         size_t sz = ty && ty->size > 0 ? (ty->size + 7) & ~(size_t)7 : 8;
         current_offset += (int)sz;
@@ -1275,19 +1551,25 @@ static void emit_function(CodegenCtx *cg, const MirBody *body) {
     free(ptypes);
     free(plocs);
 
-    // Emit each MIR basic block in sequence
-    bool *is_done = calloc((size_t)body->block_count + 1, sizeof(bool));   // Part of a `switch` before
+    // Emit each MIR basic block in sequence. Of a `switch`, only the first test is emitted.
+    bool *is_done = calloc((size_t)body->block_count + 1, sizeof(bool));
     for (uint32_t b = 0; b < body->block_count; b++) {
         const MirBasicBlock *bb = &body->blocks[b];
-        if (is_done[b]) continue;
+        if (!is_reached[b] || is_done[b]) continue;
         bool is_switch = is_case_test(bb);
+        const MirRvalue *condition = is_switch ? NULL : find_condition(cg, bb);
+        cg->next_bb = b + 1;
+        while (cg->next_bb < body->block_count && (!is_reached[cg->next_bb] || is_done[cg->next_bb])) cg->next_bb++;
         fprintf(cg->out, ".L_%s_bb%u:\n", body->name, bb->id);
-        for (int s = 0; s < bb->stmt_count - is_switch; s++) {
+        for (int s = 0; s < bb->stmt_count - (is_switch || condition); s++) {
             emit_stmt(cg, bb->stmts[s]);
         }
-        if (is_switch) emit_switch(cg, bb, is_done);
-        else           emit_terminator(cg, bb->terminator);
+        if (is_switch)      emit_switch(cg, bb, is_done);
+        else if (condition) emit_condition(cg, condition, &bb->terminator);
+        else                emit_terminator(cg, bb->terminator);
     }
+    free(is_reached);
+    free(needs_slot);
     free(is_done);
 
     fprintf(cg->out, ".L_%s_epilogue:\n", body->name);
@@ -1298,6 +1580,8 @@ static void emit_function(CodegenCtx *cg, const MirBody *body) {
     fprintf(cg->out, "    .size %s, .-%s\n\n", sym, sym);
 
     free(cg->local_offsets);
+    free(cg->local_regs);
+    free(cg->jump_to);
 }
 
 // Emits constant `c` of global `name` and returns its size. `string_id` numbers the

@@ -31,6 +31,8 @@ static Token next_token(Parser *p) {
 
 static void advance(Parser *p) {
     p->tokens_consumed++;
+    if (p->current.type == TOKEN_VOLATILE || (p->current.length == 12 && p->current.start[0] == '_' &&
+                                              memcmp(p->current.start, "__volatile__", 12) == 0)) p->has_volatile = true;
     p->previous = p->current;
     if (p->has_next) {
         p->current = p->next;
@@ -181,11 +183,11 @@ static bool token_is(Token tok, const char *word) {
 
 // GNU and C99 words that change nothing this compiler models: `restrict` (no aliasing
 // optimizations), `inline` (every function is emitted out of line), `__extension__`
-// (no pedantic warnings). `volatile` is honored for free: every access goes to memory.
+// (no pedantic warnings). For `volatile` see AstDecl.func.has_volatile.
 static bool is_ignored_word(Token tok) {
-    if (tok.type == TOKEN_VOLATILE) return true;
+    if (tok.type == TOKEN_VOLATILE || token_is(tok, "__volatile__")) return true;
     static const char *const words[] = {
-        "restrict", "__restrict", "__restrict__", "__volatile__", "__extension__",
+        "restrict", "__restrict", "__restrict__", "__extension__",
         "inline", "__inline", "__inline__"
     };
     for (size_t i = 0; i < sizeof(words) / sizeof(words[0]); i++) {
@@ -1896,6 +1898,7 @@ static AstDecl *new_decl(Parser *p, AstDeclKind kind, const DeclName *name) {
 static void parse_external_declaration(Parser *p, ArenaVec *out) {
     DeclSpecs specs;
     p->is_noreturn = false;
+    p->has_volatile = p->in_typedef;
     parse_decl_specs(p, &specs);
     flush_pending(p, out);
     if (match(p, TOKEN_SEMICOLON)) {   // `struct T { ... };` or `struct T;`
@@ -1916,6 +1919,7 @@ static void parse_external_declaration(Parser *p, ArenaVec *out) {
             ARENA_VEC_PUSH(p->arena, p->typedefs, InternedStr) = name.name;
             AstDecl *decl = new_decl(p, DECL_TYPEDEF, &name);
             decl->type_def.target = type;
+            p->in_typedef = p->in_typedef || p->has_volatile;
             // One alignment counts for a type. As in gcc, one before the name wins over
             // one after it.
             const AstAttr *before = specs.attrs;
@@ -1933,6 +1937,7 @@ static void parse_external_declaration(Parser *p, ArenaVec *out) {
             ARENA_VEC_PUSH(p->arena, *out, AstDecl *) = decl;
             if (first && match(p, TOKEN_LBRACE)) {
                 decl->func.body = parse_block(p);
+                decl->func.has_volatile = p->has_volatile;
                 return;
             }
             if (!check(p, TOKEN_COMMA)) {

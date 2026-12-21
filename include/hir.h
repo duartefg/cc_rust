@@ -285,6 +285,7 @@ typedef struct {
     int param_count;
     bool is_variadic;     // Declared with a trailing `...`
     bool is_noreturn;     // Declared never to return
+    bool has_volatile;    // `volatile` appears in its definition
     uint32_t local_count; // Total locals + params in function (for MIR slots)
     HirStmt *body;
     Span span;

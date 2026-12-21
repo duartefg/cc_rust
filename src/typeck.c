@@ -3473,6 +3473,7 @@ static HirFunction *declare_function(TypeChecker *tc, const AstDecl *d) {
     fn->is_static = d->storage == STORAGE_STATIC;
     fn->span = d->span;
     fn->is_noreturn = !by_typedef && d->func.is_noreturn;
+    fn->has_volatile = !by_typedef && d->func.has_volatile;
     fn->return_type = tc->ty_error;
     if (fty->kind == HIR_TY_FUNC) {
         fn->return_type = fty->func.ret;

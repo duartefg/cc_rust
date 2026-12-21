@@ -351,6 +351,7 @@ typedef struct AstDecl {
             AstType *type;     // TYPE_FUNCTION
             AstStmt *body;     // NULL for a declaration
             bool is_noreturn;  // `_Noreturn` or `__attribute__((noreturn))`
+            bool has_volatile; // `volatile` appears in it, maybe through a typedef
         } func;
 
         struct {
@@ -400,6 +401,8 @@ typedef struct {
     Token previous;
     bool had_error;
     bool is_noreturn;   // The declaration being parsed has said so far that the function never returns
+    bool has_volatile;  // `volatile` appeared in the declaration being parsed, or in a typedef
+    bool in_typedef;    // It appeared in a typedef, so any later function may use it
     bool panic_mode;
     unsigned long tokens_consumed;   // Lets error recovery loops check that they made progress
     int nesting;                     // Current recursion depth of the parser

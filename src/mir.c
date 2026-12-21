@@ -1142,6 +1142,7 @@ MirModule *mir_lower_hir(const HirModule *hir, Arena *mir_arena,
         body->param_count = fn->param_count;
         body->is_variadic = fn->is_variadic;
         body->is_noreturn = fn->is_noreturn;
+        body->has_volatile = fn->has_volatile;
         body->span = fn->span;
 
         uint32_t init_locals = fn->local_count + 16;

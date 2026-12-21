@@ -237,6 +237,8 @@ static int compile(int argc, char **argv) {
         goto finish;
     }
 
+    mir_optimize(mir);
+
     // 4. Backend: x86_64 Assembly Emission & Native Linking
     if (opts.emit_asm_only) {
         if (!codegen_emit_x86_64(mir, opts.output_file)) {
