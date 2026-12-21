@@ -1308,6 +1308,14 @@ static HirExpr *check_expr_kind(TypeChecker *tc, const AstExpr *expr) {
                 return out;
             }
 
+            // `int + ptr` is `ptr + int`
+            if (op == TOKEN_PLUS && is_integer_type(lhs->type) &&
+                (rhs->type->kind == HIR_TY_POINTER || rhs->type->kind == HIR_TY_ARRAY)) {
+                HirExpr *ptr = rhs;
+                rhs = lhs;
+                lhs = ptr;
+            }
+
             // Pointer/array arithmetic: `ptr + int` or `arr + int`
             if ((op == TOKEN_PLUS || op == TOKEN_MINUS) &&
                 (lhs->type->kind == HIR_TY_POINTER || lhs->type->kind == HIR_TY_ARRAY) &&
@@ -1942,6 +1950,12 @@ static HirExpr *check_expr_kind(TypeChecker *tc, const AstExpr *expr) {
         case EXPR_INDEX: {
             HirExpr *arr = check_expr(tc, expr->index.array);
             HirExpr *idx = check_expr(tc, expr->index.index);
+            if (is_integer_type(arr->type) &&
+                (idx->type->kind == HIR_TY_POINTER || idx->type->kind == HIR_TY_ARRAY)) {   // `2[p]` is `p[2]`
+                HirExpr *ptr = idx;
+                idx = arr;
+                arr = ptr;
+            }
             if (arr->type->kind != HIR_TY_POINTER && arr->type->kind != HIR_TY_ARRAY) {
                 diag_emit(tc->diag, DIAG_ERROR, expr->index.array->span,
                           "cannot index into non-pointer/non-array value", "expected pointer or array");

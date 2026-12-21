@@ -129,6 +129,7 @@ static char *read_source_file(Arena *arena, const char *path) {
     char *buf = arena_alloc_aligned(arena, (size_t)size + 1, 1);
     size_t read_bytes = fread(buf, 1, (size_t)size, f);
     buf[read_bytes] = '\0';
+    lexer_join_lines(buf);
     fclose(f);
     return buf;
 }

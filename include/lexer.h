@@ -84,6 +84,10 @@ typedef struct {
     bool has_space;
 } Lexer;
 
+// Prepares the text of a file, in place. A line that ends in `\` continues on the next one
+// (C11 5.1.1.2), even inside a token: such a line end is moved to just after its token, so
+// that the token is in one piece and the lines still count right.
+void lexer_join_lines(char *source);
 void lexer_init(Lexer *lexer, const char *file, const char *source);
 bool lexer_skip_whitespace(Lexer *lexer);
 Token lexer_next_token(Lexer *lexer);

@@ -11,6 +11,77 @@ void lexer_init(Lexer *lexer, const char *file, const char *source) {
     lexer->has_space = false;
 }
 
+// Whether `a` and `b` belong to one token when nothing is between them
+static bool is_same_token(char a, char b) {
+    bool is_word_a = isalnum((unsigned char)a) || a == '_', is_word_b = isalnum((unsigned char)b) || b == '_';
+    if (is_word_a || is_word_b) return (is_word_a || a == '.') && (is_word_b || b == '.');
+    if (!a || !b) return false;
+    if (b == '=') return strchr("=!<>+-*/%&|^", a) != NULL;
+    return (a == b && strchr("+-&|<>#.", a)) || (a == '-' && b == '>');
+}
+
+void lexer_join_lines(char *source) {
+    enum { CODE, QUOTED, LINE_COMMENT, BLOCK_COMMENT } state = CODE;
+    char quote = 0, last = 0;    // `last`: the character before, within the same line
+    bool is_escaped = false;     // The next character follows a `\` in a string
+    int moved = 0;               // Line ends still to be put back
+    char *out = source;
+    for (const char *in = source; *in; in++) {
+        if (in[0] == '\r' && in[1] == '\n') continue;
+        bool is_splice = in[0] == '\\' && (in[1] == '\n' || (in[1] == '\r' && in[2] == '\n'));
+        if (is_splice && (state == CODE || state == QUOTED)) {
+            in += in[1] == '\r' ? 2 : 1;
+            moved++;
+            continue;
+        }
+        if (is_splice) {   // Comments keep theirs
+            in += in[1] == '\r' ? 2 : 1;
+            *out++ = '\\';
+            *out++ = '\n';
+            last = 0;
+            continue;
+        }
+        char c = *in;
+        if (moved > 0 && (state == QUOTED ? c == '\n' : !is_same_token(last, c))) {
+            for (; moved > 0; moved--) {
+                *out++ = '\\';
+                *out++ = '\n';
+            }
+            last = 0;
+        }
+        *out++ = c;
+        if (c == '\n') {
+            if (state != BLOCK_COMMENT) state = CODE;
+            is_escaped = false;
+        } else if (state == QUOTED) {
+            if (!is_escaped && c == quote) {
+                state = CODE;
+                c = 0;   // Nothing joins the end of a string
+            }
+            is_escaped = !is_escaped && c == '\\';
+        } else if (state == BLOCK_COMMENT) {
+            if (last == '*' && c == '/') {
+                state = CODE;
+                c = 0;
+            }
+        } else if (state == CODE) {
+            if (c == '"' || c == '\'') {
+                state = QUOTED;
+                quote = c;
+            } else if (last == '/' && (c == '/' || c == '*')) {
+                state = c == '/' ? LINE_COMMENT : BLOCK_COMMENT;
+                c = 0;   // The `*` of `/*/` does not end it
+            }
+        }
+        last = c;
+    }
+    for (; moved > 0; moved--) {
+        *out++ = '\\';
+        *out++ = '\n';
+    }
+    *out = '\0';
+}
+
 static bool is_at_end(Lexer *lexer) { return *lexer->current == '\0'; }
 static char advance(Lexer *lexer) { return *lexer->current++; }
 static char peek(Lexer *lexer) { return *lexer->current; }
@@ -69,14 +140,19 @@ bool lexer_skip_whitespace(Lexer *lexer) {
                     advance(lexer);
                     advance(lexer);
                     lexer->line++;
-                    lexer->has_space = true;
                 } else {
                     return true;
                 }
                 break;
             case '/':
                 if (peek_next(lexer) == '/') {
-                    while (peek(lexer) != '\n' && !is_at_end(lexer)) advance(lexer);
+                    while (peek(lexer) != '\n' && !is_at_end(lexer)) {
+                        if (peek(lexer) == '\\' && peek_next(lexer) == '\n') {   // Goes on
+                            lexer->line++;
+                            advance(lexer);
+                        }
+                        advance(lexer);
+                    }
                 } else if (peek_next(lexer) == '*') {
                     advance(lexer);
                     advance(lexer);
@@ -245,9 +321,8 @@ static Token number(Lexer *lexer) {
 }
 
 static Token string_literal(Lexer *lexer) {
-    // A string ends at its line (a `\` line continuation inside it is allowed)
+    // A string ends at its line; lexer_join_lines has joined continued ones
     while (peek(lexer) != '"' && peek(lexer) != '\n' && !is_at_end(lexer)) {
-        if (peek(lexer) == '\\' && peek_next(lexer) == '\n') lexer->line++;
         if (peek(lexer) == '\\' && peek_next(lexer) != '\0') advance(lexer);
         advance(lexer);
     }

@@ -159,6 +159,7 @@ static char *read_file_into_arena(Arena *arena, const char *path) {
     char *buf = arena_alloc_aligned(arena, (size_t)size + 1, 1);
     size_t read_bytes = fread(buf, 1, (size_t)size, f);
     buf[read_bytes] = '\0';
+    lexer_join_lines(buf);
     fclose(f);
     return buf;
 }
@@ -1112,6 +1113,10 @@ static void handle_define(Preprocessor *pp, Token directive) {
     }
 
     // Function-like only when `(` follows the name with no space between
+    while (lex->current[0] == '\\' && lex->current[1] == '\n') {
+        lex->current += 2;
+        lex->line++;
+    }
     if (*lex->current == '(') {
         m->is_function_like = true;
         lexer_next_token(lex);
