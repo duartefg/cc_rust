@@ -1531,6 +1531,10 @@ static bool is_null_const(MirOperand op) {
     return op.kind == MIR_OP_CONST_INT && op.int_val == 0;
 }
 
+static bool type_is_ptr_to_const(const HirType *t) {
+    return t && t->kind == HIR_TY_POINTER && t->pointee && t->pointee->is_const;
+}
+
 static bool type_is_pointer(const HirType *ty) {
     return ty && ty->kind == HIR_TY_POINTER;
 }
@@ -1939,6 +1943,11 @@ static void transfer_stmt(const CheckCtx *cx, SlotInfo *slots, const MirStmt *st
                 }
             }
         }
+        // `scanf("%d", &x)`: whoever gets the address may set `x`, unless it is `const T *`
+        if (s != NO_SLOT && !type_is_ptr_to_const(mir_place_type(body, lhs)) &&
+            (slots[s].state == STATE_UNINIT || slots[s].state == STATE_MAYBE_UNINIT)) {
+            slots[s].state = STATE_INIT;
+        }
         check_escape_place(cx, slots, rhs.ref_place);
     }
 
@@ -2114,10 +2123,6 @@ typedef struct {
 static inline bool bit_get(const uint64_t *set, uint32_t i) { return (set[i / 64] >> (i % 64)) & 1; }
 static inline void bit_set(uint64_t *set, uint32_t i) { set[i / 64] |= (uint64_t)1 << (i % 64); }
 static inline void bit_clear(uint64_t *set, uint32_t i) { set[i / 64] &= ~((uint64_t)1 << (i % 64)); }
-
-static bool type_is_ptr_to_const(const HirType *t) {
-    return t && t->kind == HIR_TY_POINTER && t->pointee && t->pointee->is_const;
-}
 
 static uint64_t *holds(const BorrowCk *bc, uint64_t *base, uint32_t slot) {
     return base + (size_t)slot * bc->lw;
