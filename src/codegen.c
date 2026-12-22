@@ -499,7 +499,7 @@ static void classify_at(const HirType *t, size_t off, AbiClass outer[2]) {
         }
     } else if (off % t->size != 0) {
         cls[0] = CLASS_MEMORY;
-    } else if (t->kind == HIR_TY_FLOAT128) {
+    } else if (t->kind == HIR_TY_FLOAT128 || t->kind == HIR_TY_INT128 || t->kind == HIR_TY_VECTOR) {
         cls[0] = CLASS_MEMORY;   // SSE and SSEUP, which typeck does not let reach here
     } else if (t->kind == HIR_TY_LONG_DOUBLE) {
         cls[0] = CLASS_X87;

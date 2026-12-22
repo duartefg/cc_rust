@@ -158,6 +158,9 @@ void parser_init(Parser *p, Preprocessor *pp, Arena *arena,
     // `va_list` is built in (see typeck), so `#include <stdarg.h>` is not required
     ARENA_VEC_PUSH(arena, p->typedefs, TypedefName) = (TypedefName){ intern_slice(interner, "va_list", 7), false };
     ARENA_VEC_PUSH(arena, p->typedefs, TypedefName) = (TypedefName){ intern_cstr(interner, "__builtin_va_list"), false };
+    // gcc's names for `__int128`, which glibc's <bits/link.h> uses
+    ARENA_VEC_PUSH(arena, p->typedefs, TypedefName) = (TypedefName){ intern_cstr(interner, "__int128_t"), false };
+    ARENA_VEC_PUSH(arena, p->typedefs, TypedefName) = (TypedefName){ intern_cstr(interner, "__uint128_t"), false };
     advance(p);
 }
 
@@ -244,7 +247,7 @@ static bool is_alignof(Token tok) {
 // `aligned`. They are refused, not silently ignored.
 static const char *unsupported_attribute(Token name) {
     static const char *const names[] = {
-        "vector_size", "ms_struct", "scalar_storage_order", "ms_abi"
+        "ms_struct", "scalar_storage_order", "ms_abi"
     };
     for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
         char alternate[40];
@@ -258,8 +261,8 @@ static AstExpr *parse_constant_operand(Parser *p);
 static bool is_static_assert(Token tok);
 static void parse_static_assert(Parser *p);
 
-// `mode(HI)`: the type it is on becomes the integer or floating type of that machine mode.
-// Vector modes (`V4SF`) are not supported.
+// `mode(HI)`: the type it is on becomes the integer or floating type of that machine mode,
+// or a vector of them (`V4SF`: four `float`s)
 static void parse_mode(Parser *p, Token name) {
     if (!consume(p, TOKEN_LPAREN, "expected `(` after `mode`", "expected `(`")) return;
     Token word = p->current;
@@ -271,32 +274,45 @@ static void parse_mode(Parser *p, Token name) {
     snprintf(mode, sizeof(mode), "%.*s", len < 31 ? len : 31, s);
     static const struct { const char *name; int mode; } modes[] = {
         { "QI", 1 }, { "byte", 1 }, { "HI", 2 }, { "SI", 4 }, { "DI", 8 }, { "word", 8 }, { "pointer", 8 },
-        { "unwind_word", 8 }, { "SF", -4 }, { "DF", -8 },
+        { "unwind_word", 8 }, { "TI", 16 }, { "SF", -4 }, { "DF", -8 }, { "TF", -16 },
     };
+    // `V4SF`: a count, then the mode of each element
+    const char *scalar = mode;
+    int count = 0;
+    if (mode[0] == 'V' && mode[1] >= '1' && mode[1] <= '9') {
+        for (scalar = mode + 1; *scalar >= '0' && *scalar <= '9'; scalar++) count = count * 10 + (*scalar - '0');
+    }
     int found = 0;
     for (size_t i = 0; i < sizeof(modes) / sizeof(modes[0]); i++) {
-        if (strcmp(mode, modes[i].name) == 0) found = modes[i].mode;
+        if (strcmp(scalar, modes[i].name) == 0) found = modes[i].mode;
     }
-    if (!found) {
+    if (!found || (count && (count > 64 || (count & (count - 1)) || found == 16 || found == -16))) {
         char msg[96];
         snprintf(msg, sizeof(msg), "`__attribute__((mode(%s)))` is not supported", mode);
-        parser_error_at(p, word, msg, mode[0] == 'V' ? "vector types are not supported" : "unknown or unsupported mode");
+        parser_error_at(p, word, msg, "unknown or unsupported mode");
+        found = 0;
     }
     (void)name;
-    p->mode = found;
+    p->mode.size = found < 0 ? -found : found;
+    p->mode.is_float = found < 0;
+    p->mode.count = found ? count : 0;
     consume(p, TOKEN_RPAREN, "expected `)` after the mode", "expected `)`");
 }
 
-// `type` with the `mode` attribute read with it, if any: from `specs_mode`, or after its declarator
-static AstType *with_mode(Parser *p, AstType *type, int specs_mode) {
-    int mode = p->mode ? p->mode : specs_mode;
-    p->mode = 0;
-    if (!mode) return type;
+static bool has_mode(const AstModeAttr *m) {
+    return m->size || m->vector_size;
+}
+
+// `type` with the `mode` and `vector_size` attributes read with it, if any: from
+// `specs_mode`, or after its declarator
+static AstType *with_mode(Parser *p, AstType *type, AstModeAttr specs_mode) {
+    AstModeAttr mode = has_mode(&p->mode) ? p->mode : specs_mode;
+    p->mode = (AstModeAttr){0};
+    if (!has_mode(&mode)) return type;
     AstType *t = ARENA_NEW(p->arena, AstType);
     t->kind = TYPE_MODE;
     t->mode.base = type;
-    t->mode.size = mode < 0 ? -mode : mode;
-    t->mode.is_float = mode < 0;
+    t->mode.attr = mode;
     return t;
 }
 
@@ -342,6 +358,13 @@ static void parse_attribute(Parser *p, AstAttr **attrs) {
     }
     if (token_is(name, "mode") || token_is(name, "__mode__")) {
         parse_mode(p, name);
+        return;
+    }
+    if (token_is(name, "vector_size") || token_is(name, "__vector_size__")) {
+        if (consume(p, TOKEN_LPAREN, "expected `(` after `vector_size`", "expected `(`")) {
+            p->mode.vector_size = parse_constant_operand(p);
+            consume(p, TOKEN_RPAREN, "expected `)` after the size", "expected `)`");
+        }
         return;
     }
     const char *unsupported = unsupported_attribute(name);
@@ -524,6 +547,7 @@ static bool is_type_start(const Parser *p) {
         case TOKEN_IDENTIFIER:
             return is_typedef_name(p, p->current) || is_ignored_word(p->current) || is_typeof(p->current) ||
                    token_is(p->current, "_Atomic") || is_complex_word(p->current) || is_float128_word(p->current) ||
+                   token_is(p->current, "__int128") ||
                    is_attribute_start(p->current) || is_alignas(p->current) || is_thread_word(p->current);
         case TOKEN_LBRACKET:
             return is_std_attribute_start((Parser *)p);   // Only reads ahead
@@ -549,7 +573,7 @@ static bool is_decl_start(const Parser *p) {
 // The words of one type specifier, which C lets appear in any order
 // (`unsigned long int`, `long unsigned`, `int const`)
 typedef struct {
-    int n_signed, n_unsigned, n_short, n_long, n_int, n_char, n_float, n_double, n_void, n_bool;
+    int n_signed, n_unsigned, n_short, n_long, n_int, n_char, n_float, n_double, n_void, n_bool, n_int128;
     int n_other;        // `struct T` or a typedef name, which take no other words
     Token first;        // For diagnostics
 } TypeSpecWords;
@@ -563,7 +587,8 @@ static bool type_from_words(Parser *p, const TypeSpecWords *w, AstType *type) {
 
     const char *bad = NULL;
     if (w->n_signed > 1 || w->n_unsigned > 1 || w->n_int > 1 || w->n_char > 1 ||
-        w->n_short > 1 || w->n_long > 2 || w->n_float > 1 || w->n_double > 1 || w->n_void > 1 || w->n_bool > 1) {
+        w->n_short > 1 || w->n_long > 2 || w->n_float > 1 || w->n_double > 1 || w->n_void > 1 || w->n_bool > 1 ||
+        w->n_int128 > 1) {
         bad = "duplicate type specifier";
     } else if (w->n_signed && w->n_unsigned) {
         bad = "a type cannot be both `signed` and `unsigned`";
@@ -573,6 +598,8 @@ static bool type_from_words(Parser *p, const TypeSpecWords *w, AstType *type) {
                ((w->n_other || w->n_void || w->n_bool || w->n_float) && (sign || ints)) ||
                (w->n_double && (sign || w->n_short || w->n_int || w->n_char))) {
         bad = "these type specifiers cannot be combined";
+    } else if (w->n_int128 && (ints || w->n_other || w->n_void || w->n_bool || w->n_float || w->n_double)) {
+        bad = "only `signed` and `unsigned` can be combined with `__int128`";
     } else if (w->n_char && (w->n_short || w->n_long || w->n_int)) {
         bad = "`char` cannot be combined with `short`, `long` or `int`";
     } else if (w->n_short && w->n_long) {
@@ -586,6 +613,7 @@ static bool type_from_words(Parser *p, const TypeSpecWords *w, AstType *type) {
 
     if (w->n_void)        type->kind = TYPE_VOID;
     else if (w->n_bool)   type->kind = TYPE_BOOL;
+    else if (w->n_int128) type->kind = TYPE_INT128;
     else if (w->n_float)  type->kind = TYPE_FLOAT;
     else if (w->n_double) type->kind = w->n_long ? TYPE_LONG_DOUBLE : TYPE_DOUBLE;
     else if (w->n_char)   type->kind = TYPE_CHAR;
@@ -603,7 +631,7 @@ typedef struct {
     Token storage_tok;  // The storage class or `typedef`, for diagnostics
     AstAttr *attrs;     // They apply to every name declared
     bool only_attributes;   // `__attribute__((fallthrough));` declares nothing
-    int mode;           // From a `mode` attribute among them, see Parser.mode
+    AstModeAttr mode;   // From `mode` and `vector_size` attributes among them, see Parser.mode
     bool is_thread_local;   // `__thread`, `_Thread_local` or `thread_local`
     Token thread_tok;
 } DeclSpecs;
@@ -920,6 +948,7 @@ static void parse_decl_specs(Parser *p, DeclSpecs *specs) {
                    : t == TOKEN_INT ? &w.n_int       : t == TOKEN_CHAR_KW ? &w.n_char
                    : t == TOKEN_FLOAT ? &w.n_float   : t == TOKEN_DOUBLE ? &w.n_double
                    : t == TOKEN_VOID ? &w.n_void     : t == TOKEN_BOOL ? &w.n_bool
+                   : token_is(p->current, "__int128") ? &w.n_int128
                    : NULL;
         if (count) {
             if (words == 0) w.first = p->current;
@@ -997,7 +1026,7 @@ static void parse_decl_specs(Parser *p, DeclSpecs *specs) {
     type->is_const = is_const;
     type->is_atomic = is_atomic;
     specs->mode = p->mode;
-    p->mode = 0;
+    p->mode = (AstModeAttr){0};
 }
 
 static void parse_param_list(Parser *p, ArenaVec *params, bool *out_variadic) {
@@ -2601,12 +2630,14 @@ static void print_type(const AstType *t) {
         case TYPE_DOUBLE:       printf("double"); break;
         case TYPE_LONG_DOUBLE:  printf("long double"); break;
         case TYPE_FLOAT128:     printf("__float128"); break;
+        case TYPE_INT128:       printf("__int128"); break;
         case TYPE_STRUCT:       printf("%s %s", t->is_union ? "union" : "struct", t->struct_name); break;
         case TYPE_ENUM:         printf("enum %s", t->enum_def->tag ? t->enum_def->tag : "(anonymous)"); break;
         case TYPE_TYPEDEF_NAME: printf("%s", t->typedef_name); break;
         case TYPE_MODE:
             print_type(t->mode.base);
-            printf(" mode(%d%s)", t->mode.size, t->mode.is_float ? ", float" : "");
+            printf(" mode(%d%s x%d%s)", t->mode.attr.size, t->mode.attr.is_float ? ", float" : "", t->mode.attr.count,
+                   t->mode.attr.vector_size ? ", vector_size" : "");
             break;
         case TYPE_TYPEOF:
             printf("typeof(");

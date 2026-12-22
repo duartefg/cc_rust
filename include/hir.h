@@ -23,6 +23,8 @@ typedef enum {
     HIR_TY_DOUBLE,
     HIR_TY_LONG_DOUBLE, // Declarations only: no value of it can be computed yet
     HIR_TY_FLOAT128,    // `__float128`: declarations only, as `long double`
+    HIR_TY_INT128,      // `__int128` or `mode(TI)`, signed or not: declarations only
+    HIR_TY_VECTOR,      // `vector_size(N)` or `mode(V4SF)`: `array.length` of `array.elem`; declarations only
     HIR_TY_POINTER,
     HIR_TY_ARRAY,
     HIR_TY_STRUCT,  // A struct or a union
@@ -51,8 +53,8 @@ typedef struct {
     bool in_block;          // Defined in a function, where it may hide a tag of the same name
     bool is_defined;    // A definition `struct T { ... }` was seen
     bool is_complete;   // True once body has been resolved
-    bool is_complex;
-    bool is_transparent;   // `transparent_union`: a parameter of it takes a value of any member's type    // `T _Complex`: the real part, then the imaginary one, of type T
+    bool is_complex;       // `T _Complex`: the real part, then the imaginary one, of type T
+    bool is_transparent;   // `transparent_union`: a parameter of it takes a value of any member's type
     Span span;
 } HirStructDef;
 
@@ -70,7 +72,7 @@ struct HirType {
         struct {
             HirType *elem;
             int length;
-        } array;                   // HIR_TY_ARRAY
+        } array;                   // HIR_TY_ARRAY, HIR_TY_VECTOR
         struct {
             HirType *ret;
             HirType **params;      // Adjusted: arrays and functions become pointers

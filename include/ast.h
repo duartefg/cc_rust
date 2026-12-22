@@ -22,6 +22,7 @@ typedef enum {
     TYPE_DOUBLE,
     TYPE_LONG_DOUBLE,
     TYPE_FLOAT128,     // `__float128` or `_Float128`
+    TYPE_INT128,       // `__int128`, signed or not: declarations only
     TYPE_STRUCT,       // `struct T` or `union T`
     TYPE_ENUM,         // `enum T`: an integer type chosen from its values
     TYPE_POINTER,
@@ -29,7 +30,7 @@ typedef enum {
     TYPE_FUNCTION,     // `int (int, char *)`: only behind a pointer, or naming a function
     TYPE_TYPEDEF_NAME,
     TYPE_TYPEOF,       // `typeof(T)` or `typeof(expr)`
-    TYPE_MODE          // `__attribute__((mode(HI)))` on a declaration: an arithmetic type of that size
+    TYPE_MODE          // `mode(HI)` or `vector_size(16)` on a declaration: see AstModeAttr
 } AstTypeKind;
 
 struct AstExpr;
@@ -38,6 +39,14 @@ struct HirType;
 
 // `packed` or `aligned` from an `__attribute__`: the attributes that change a layout.
 // Lists run from the last one written to the first.
+// `mode(...)` and `vector_size(N)` on a declaration, which change its type
+typedef struct {
+    int size;                      // `mode`: the bytes of its scalar, or of each element of a vector mode; 0 for none
+    bool is_float;                 // `SF`, `DF`, `TF`
+    int count;                     // A vector mode (`V4SF`): its number of elements; else 0
+    struct AstExpr *vector_size;   // `vector_size(N)`: the bytes of the vector; else NULL
+} AstModeAttr;
+
 // `constructor` and `destructor`: the function runs before `main`, or after it returns
 typedef struct {
     bool is_constructor, is_destructor;
@@ -90,8 +99,7 @@ typedef struct AstType {
         } type_of;                 // TYPE_TYPEOF
         struct {
             struct AstType *base;
-            int size;                 // In bytes: 1, 2, 4 or 8
-            bool is_float;            // `SF` or `DF`
+            AstModeAttr attr;
         } mode;                    // TYPE_MODE
         struct AstType *pointee;   // TYPE_POINTER
         struct {
@@ -491,7 +499,7 @@ typedef struct {
     bool saw_transparent;   // `transparent_union` was among the attributes read since it was cleared
     AstInitAttrs init_attrs;  // `constructor` and `destructor` read for the declaration being parsed
     bool has_volatile;  // `volatile` appeared in the declaration being parsed, or in a typedef
-    int mode;           // `mode(...)` in the attributes just read: size in bytes, -4 and -8 for SF and DF, or 0
+    AstModeAttr mode;   // `mode(...)` and `vector_size(N)` in the attributes just read
     bool in_typedef;    // It appeared in a typedef, so any later function may use it
     bool panic_mode;
     unsigned long tokens_consumed;   // Lets error recovery loops check that they made progress

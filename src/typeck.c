@@ -76,6 +76,7 @@ typedef struct {
     HirType *ty_double;
     HirType *ty_long_double;
     HirType *ty_float128;
+    HirType *ty_int128[2];   // `__int128`, `unsigned __int128`
     HirType *ty_complex[3];   // `float _Complex`, `double _Complex`, `long double _Complex`, made on first use
     HirStructDef *va_tag;    // Built-in `struct __va_list_tag` (System V AMD64 layout)
 
@@ -127,6 +128,18 @@ static void define_tag(TypeChecker *tc, const AstDecl *d);
 static size_t align_up_sz(size_t val, size_t align) {
     if (align == 0) return val;
     return (val + (align - 1)) & ~(align - 1);
+}
+
+static HirType *make_primitive_type(Arena *arena, HirTypeKind kind, size_t size, size_t align);
+
+// A vector of `count` `elem`s, aligned to its size, as gcc and clang lay it out. (gcc's
+// `_Alignof` says 16 for a larger one, but places it at its size in a struct.)
+static HirType *vector_of(TypeChecker *tc, HirType *elem, int count) {
+    size_t size = elem->size * (size_t)count;
+    HirType *v = make_primitive_type(tc->arena, HIR_TY_VECTOR, size, size);
+    v->array.elem = elem;
+    v->array.length = count;
+    return v;
 }
 
 static HirType *make_primitive_type(Arena *arena, HirTypeKind kind, size_t size, size_t align) {
@@ -182,7 +195,10 @@ static bool types_equal(const HirType *a, const HirType *b) {
     if (!a || !b) return false;
     if (a->kind == HIR_TY_ERROR || b->kind == HIR_TY_ERROR) return true;
     if (a->kind != b->kind) return false;
-    if (hir_is_integer(a)) return a->is_unsigned == b->is_unsigned;
+    if (hir_is_integer(a) || a->kind == HIR_TY_INT128) return a->is_unsigned == b->is_unsigned;
+    if (a->kind == HIR_TY_VECTOR) {
+        return a->array.length == b->array.length && types_equal(a->array.elem, b->array.elem);
+    }
     if (a->kind == HIR_TY_POINTER) return types_equal(a->pointee, b->pointee);
     if (a->kind == HIR_TY_STRUCT) return a->struct_def == b->struct_def;
     if (a->kind == HIR_TY_ARRAY) {
@@ -531,6 +547,13 @@ static void format_type_name_unqual(const HirType *t, char *buf, size_t cap) {
         case HIR_TY_DOUBLE: snprintf(buf, cap, "double"); break;
         case HIR_TY_LONG_DOUBLE: snprintf(buf, cap, "long double"); break;
         case HIR_TY_FLOAT128: snprintf(buf, cap, "__float128"); break;
+        case HIR_TY_INT128: snprintf(buf, cap, "%s__int128", t->is_unsigned ? "unsigned " : ""); break;
+        case HIR_TY_VECTOR: {   // As gcc writes it
+            char elem[96];
+            format_type_name(t->array.elem, elem, sizeof(elem));
+            snprintf(buf, cap, "__vector(%d) %s", t->array.length, elem);
+            break;
+        }
         case HIR_TY_STRUCT:
             if (t->struct_def->is_anonymous || t->struct_def->is_complex) snprintf(buf, cap, "%s", t->struct_def->name);
             else if (t->struct_def->in_block)   // Tell it from an outer one of that name
@@ -896,6 +919,7 @@ static HirType *resolve_ast_type_inner(TypeChecker *tc, const AstType *ast_ty, S
         case TYPE_DOUBLE: base = tc->ty_double; break;
         case TYPE_LONG_DOUBLE: base = tc->ty_long_double; break;
         case TYPE_FLOAT128: base = tc->ty_float128; break;
+        case TYPE_INT128: base = tc->ty_int128[ast_ty->is_unsigned]; break;
 
         case TYPE_POINTER: {
             HirType *inner = resolve_ast_type(tc, ast_ty->pointee, span);
@@ -959,20 +983,43 @@ static HirType *resolve_ast_type_inner(TypeChecker *tc, const AstType *ast_ty, S
         case TYPE_MODE: {
             HirType *of = resolve_ast_type(tc, ast_ty->mode.base, span);
             if (of->kind == HIR_TY_ERROR) return of;
-            size_t size = (size_t)ast_ty->mode.size;
-            if (ast_ty->mode.is_float ? is_float_type(of) : is_integer_type(of) && of->kind != HIR_TY_BOOL) {
-                base = ast_ty->mode.is_float ? (size == 4 ? tc->ty_float : tc->ty_double)
-                     : int_type_of(tc, size == 1 ? HIR_TY_CHAR : size == 2 ? HIR_TY_SHORT : size == 4 ? HIR_TY_INT : HIR_TY_LONG,
-                                   of->is_unsigned);
-                if (of->is_const) base = const_type(tc, base);
-                return base;
-            }
+            const AstModeAttr *m = &ast_ty->mode.attr;
+            bool is_const = of->is_const;
             char tbuf[128], msg[256];
-            format_type_name(of, tbuf, sizeof(tbuf));
-            snprintf(msg, sizeof(msg), "this `mode` needs %s type, not `%s`",
-                     ast_ty->mode.is_float ? "a floating" : "an integer", tbuf);
-            diag_emit(tc->diag, DIAG_ERROR, span, msg, "wrong type for the mode");
-            return tc->ty_error;
+            if (m->size) {
+                size_t size = (size_t)m->size;
+                if (!(m->is_float ? is_float_type(of) : is_integer_type(of) && of->kind != HIR_TY_BOOL)) {
+                    format_type_name(of, tbuf, sizeof(tbuf));
+                    snprintf(msg, sizeof(msg), "this `mode` needs %s type, not `%s`",
+                             m->is_float ? "a floating" : "an integer", tbuf);
+                    diag_emit(tc->diag, DIAG_ERROR, span, msg, "wrong type for the mode");
+                    return tc->ty_error;
+                }
+                of = m->is_float ? (size == 4 ? tc->ty_float : size == 8 ? tc->ty_double : tc->ty_float128)
+                   : size == 16 ? tc->ty_int128[of->is_unsigned]
+                   : int_type_of(tc, size == 1 ? HIR_TY_CHAR : size == 2 ? HIR_TY_SHORT : size == 4 ? HIR_TY_INT : HIR_TY_LONG,
+                                 of->is_unsigned);
+                if (m->count) of = vector_of(tc, of, m->count);
+            }
+            if (m->vector_size) {
+                long long n = 0;
+                if (!eval_int_constant(tc, m->vector_size, "vector size", &n)) return tc->ty_error;
+                if (!(is_integer_type(of) && of->kind != HIR_TY_BOOL) && !is_float_type(of)) {
+                    format_type_name(of, tbuf, sizeof(tbuf));
+                    snprintf(msg, sizeof(msg), "`vector_size` needs an integer or floating type, not `%s`", tbuf);
+                    diag_emit(tc->diag, DIAG_ERROR, span, msg, "wrong type for a vector");
+                    return tc->ty_error;
+                }
+                long long count = n > 0 && n % (long long)of->size == 0 ? n / (long long)of->size : 0;
+                if (count <= 0 || (count & (count - 1)) || n > 1024) {
+                    diag_emit(tc->diag, DIAG_ERROR, m->vector_size->span,
+                              "a vector's size must be its element's size times a power of 2, up to 1024 bytes",
+                              "invalid vector size");
+                    return tc->ty_error;
+                }
+                of = vector_of(tc, of, (int)count);
+            }
+            return is_const ? const_type(tc, of) : of;
         }
 
         case TYPE_TYPEOF:
@@ -1079,6 +1126,12 @@ static HirExpr *check_expr(TypeChecker *tc, const AstExpr *expr);
 // reaches one ends, also for the safety checks. `__builtin_expect(e, c)` is `e`, as a
 // `long`. NULL for another name.
 static HirExpr *plain_value(TypeChecker *tc, HirExpr *e, HirType **type);
+
+// The types that can be declared, but of which no value can be computed yet
+static bool is_declaration_only(const HirType *t) {
+    return t->kind == HIR_TY_LONG_DOUBLE || t->kind == HIR_TY_FLOAT128 || t->kind == HIR_TY_INT128 ||
+           t->kind == HIR_TY_VECTOR;
+}
 static HirExpr *transparent_arg(TypeChecker *tc, const HirType *param, const AstExpr *ast, HirExpr *arg);
 
 static HirExpr *new_node(TypeChecker *tc, HirExprKind kind, HirType *type, Span span) {
@@ -1891,36 +1944,42 @@ static HirType *int_literal_type(TypeChecker *tc, const AstExpr *expr) {
     return tc->ty_ulong;
 }
 
-// `long double` (x87 extended precision) and `__float128` can be declared, so headers that
-// mention them compile, but no value of them can be computed yet. False (and an error) for
-// those types; `label` names the type with `%s`.
+// `long double` (x87 extended precision), `__float128`, `__int128` and vectors can be
+// declared, so headers that mention them compile, but no value of them can be computed
+// yet. False (and an error) for those types; `label` names the type with `%s`.
 static bool reject_long_double(TypeChecker *tc, const HirType *ty, Span span, const char *label) {
     if (!ty || tc->in_dead_code) return true;
     const HirType *real = is_complex_type(ty) ? complex_elem(ty) : ty;
-    if (real->kind != HIR_TY_LONG_DOUBLE && real->kind != HIR_TY_FLOAT128) return true;
-    const char *name = real->kind == HIR_TY_FLOAT128 ? "__float128" : "long double";
-    char msg[96], where[160];
+    if (!is_declaration_only(real)) return true;
+    char name[96], msg[160], where[200];
+    format_type_name(real, name, sizeof(name));
     snprintf(msg, sizeof(msg), "`%s` values are not supported yet", name);
     snprintf(where, sizeof(where), label, name);
     diag_emit(tc->diag, DIAG_ERROR, span, msg, where);
     return false;
 }
 
-// Whether struct or array `t` has a `__float128` inside, which the ABI passes in one SSE
-// register, as no other type is: such a struct cannot be passed or returned by value yet
-static bool has_float128(const HirType *t) {
-    if (t->kind == HIR_TY_FLOAT128) return true;
-    if (t->kind == HIR_TY_ARRAY) return has_float128(t->array.elem);
-    if (t->kind != HIR_TY_STRUCT || !t->struct_def->is_complete) return false;
+// The type of a member of struct or array `t` that the ABI passes in its own way (a
+// `__float128` or a vector, in SSE registers; an `__int128`, aligned to 16): such a struct
+// cannot be passed or returned by value yet. NULL if there is none.
+static const HirType *special_member(const HirType *t) {
+    if (t->kind == HIR_TY_FLOAT128 || t->kind == HIR_TY_INT128 || t->kind == HIR_TY_VECTOR) return t;
+    if (t->kind == HIR_TY_ARRAY) return special_member(t->array.elem);
+    if (t->kind != HIR_TY_STRUCT || !t->struct_def->is_complete) return NULL;
     for (int i = 0; i < t->struct_def->field_count; i++) {
-        if (has_float128(t->struct_def->fields[i].type)) return true;
+        const HirType *m = special_member(t->struct_def->fields[i].type);
+        if (m) return m;
     }
-    return false;
+    return NULL;
 }
 
 static bool reject_float128_struct(TypeChecker *tc, const HirType *ty, Span span, const char *label) {
-    if (!ty || ty->kind != HIR_TY_STRUCT || !has_float128(ty)) return true;
-    diag_emit(tc->diag, DIAG_ERROR, span, "a struct with a `__float128` inside cannot be passed by value yet", label);
+    const HirType *m = ty && ty->kind == HIR_TY_STRUCT ? special_member(ty) : NULL;
+    if (!m) return true;
+    char name[96], msg[200];
+    format_type_name(m, name, sizeof(name));
+    snprintf(msg, sizeof(msg), "a struct with a `%s` inside cannot be passed by value yet", name);
+    diag_emit(tc->diag, DIAG_ERROR, span, msg, label);
     return false;
 }
 
@@ -2906,8 +2965,7 @@ static HirExpr *check_expr_kind(TypeChecker *tc, const AstExpr *expr) {
                         continue;
                     }
                     if (tc->in_dead_code && is_numeric_type(args[i]->type) &&
-                        (fn->func.params[i]->kind == HIR_TY_LONG_DOUBLE ||
-                         fn->func.params[i]->kind == HIR_TY_FLOAT128)) continue;   // Never passed
+                        is_declaration_only(fn->func.params[i])) continue;   // Never passed
                     if (!reject_long_double(tc, fn->func.params[i], expr->call.args[i]->span,
                                             "this parameter has type `%s`")) {
                         continue;
@@ -3090,7 +3148,11 @@ static HirExpr *check_expr_kind(TypeChecker *tc, const AstExpr *expr) {
                 out->int_val = (long long)literal_array_size(tc, operand);
                 return out;
             } else {
-                const HirExpr *sized = check_expr_kind(tc, operand);   // A function does not decay here
+                // A function does not decay here. As it is never evaluated, a `long double` or
+                // vector in it is no value.
+                tc->in_dead_code++;
+                const HirExpr *sized = check_expr_kind(tc, operand);
+                tc->in_dead_code--;
                 ty = sized->type;
                 if (sized->kind == HIR_EXPR_FIELD && sized->field.field->bit_width) {
                     char msg[160];
@@ -3098,7 +3160,6 @@ static HirExpr *check_expr_kind(TypeChecker *tc, const AstExpr *expr) {
                     diag_emit(tc->diag, DIAG_ERROR, expr->span, msg, "its size is not a number of bytes");
                     return out;
                 }
-                if (!reject_long_double(tc, ty, operand->span, "this has type `%s`")) return out;
             }
             if (ty->kind == HIR_TY_ERROR) return out;
             if (ty->kind == HIR_TY_VOID || ty->size == 0) {
@@ -5529,6 +5590,10 @@ HirModule *typeck_lower_ast(const AstTranslationUnit *tu, Arena *hir_arena,
     tc.ty_double = make_primitive_type(hir_arena, HIR_TY_DOUBLE, 8, 8);
     tc.ty_long_double = make_primitive_type(hir_arena, HIR_TY_LONG_DOUBLE, 16, 16);
     tc.ty_float128 = make_primitive_type(hir_arena, HIR_TY_FLOAT128, 16, 16);
+    for (int u = 0; u < 2; u++) {
+        tc.ty_int128[u] = make_primitive_type(hir_arena, HIR_TY_INT128, 16, 16);
+        tc.ty_int128[u]->is_unsigned = u;
+    }
 
     // Built-in `typedef struct __va_list_tag { ... } va_list[1];` with the System V layout,
     // so a `va_list` can be handed to libc's `vprintf` family
@@ -5563,6 +5628,13 @@ HirModule *typeck_lower_ast(const AstTranslationUnit *tu, Arena *hir_arena,
             .target = va_list_ty
         };
     }
+    // gcc's names for `__int128`
+    ARENA_VEC_PUSH(hir_arena, tc.typedefs, TypedefEntry) = (TypedefEntry){
+        .alias = intern_cstr(interner, "__int128_t"), .target = tc.ty_int128[0]
+    };
+    ARENA_VEC_PUSH(hir_arena, tc.typedefs, TypedefEntry) = (TypedefEntry){
+        .alias = intern_cstr(interner, "__uint128_t"), .target = tc.ty_int128[1]
+    };
 
 
     push_scope(&tc); // Global scope
