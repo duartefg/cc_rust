@@ -696,6 +696,21 @@ static HirStructDef *find_struct(TypeChecker *tc, InternedStr name) {
     return i < 0 ? NULL : ((HirStructDef **)tc->tags.data)[i];
 }
 
+// A type naming a struct that is not yet complete, as in `struct T *p;` before `struct T`
+// is defined: it is given the struct's size once the definition is laid out, so that
+// `sizeof *p` and `p + 1` work where the struct is complete
+static void track_incomplete(TypeChecker *tc, HirType *t) {
+    if (t->kind != HIR_TY_STRUCT || t->struct_def->is_complete) return;
+    HirStructDef *d = t->struct_def;
+    if (d->sized_later_count == d->sized_later_cap) {
+        d->sized_later_cap = d->sized_later_cap ? d->sized_later_cap * 2 : 4;
+        HirType **grown = arena_alloc_aligned(tc->arena, d->sized_later_cap * sizeof(HirType *), _Alignof(HirType *));
+        if (d->sized_later_count) memcpy(grown, d->sized_later, d->sized_later_count * sizeof(HirType *));
+        d->sized_later = grown;
+    }
+    d->sized_later[d->sized_later_count++] = t;
+}
+
 // A struct tag, incomplete until its definition is laid out. `struct T *p` may name a
 // tag that is defined later or never, as in C.
 static HirStructDef *declare_struct(TypeChecker *tc, InternedStr name, bool is_union, Span span) {
@@ -724,6 +739,7 @@ static HirType *const_type(TypeChecker *tc, HirType *t) {
     if (t->is_const || t->kind == HIR_TY_ERROR) return t;
     HirType *copy = ARENA_NEW(tc->arena, HirType);
     *copy = *t;
+    track_incomplete(tc, copy);
     if (t->kind == HIR_TY_ARRAY) copy->array.elem = const_type(tc, t->array.elem);
     else                         copy->is_const = true;
     return copy;
@@ -817,6 +833,7 @@ static HirType *with_alignment(TypeChecker *tc, HirType *t, size_t align) {
     if (align == 0 || align == t->align || t->kind == HIR_TY_ERROR) return t;
     HirType *copy = ARENA_NEW(tc->arena, HirType);
     *copy = *t;
+    track_incomplete(tc, copy);
     copy->align = align;
     return copy;
 }
@@ -909,6 +926,7 @@ static HirType *resolve_ast_type(TypeChecker *tc, const AstType *ast_ty, Span sp
     }
     HirType *copy = ARENA_NEW(tc->arena, HirType);
     *copy = *t;
+    track_incomplete(tc, copy);
     copy->is_atomic = true;
     return copy;
 }
@@ -1068,6 +1086,7 @@ static HirType *resolve_ast_type_inner(TypeChecker *tc, const AstType *ast_ty, S
             st->struct_def = sdef;
             st->size = sdef->size;
             st->align = sdef->align;
+            track_incomplete(tc, st);
             return st;
         }
     }
@@ -1076,6 +1095,7 @@ static HirType *resolve_ast_type_inner(TypeChecker *tc, const AstType *ast_ty, S
     if (ast_ty->is_const && !base->is_const) {
         HirType *copy = ARENA_NEW(tc->arena, HirType);
         *copy = *base;
+        track_incomplete(tc, copy);
         copy->is_const = true;
         return copy;
     }
@@ -1607,6 +1627,7 @@ static HirType *unqualified(TypeChecker *tc, HirType *t) {
     if (!t->is_const && !t->is_atomic) return t;
     HirType *copy = ARENA_NEW(tc->arena, HirType);
     *copy = *t;
+    track_incomplete(tc, copy);
     copy->is_const = false;
     copy->is_atomic = false;
     return copy;
@@ -2001,6 +2022,7 @@ static HirType *completed_type(TypeChecker *tc, HirType *t) {
     if (t->kind != HIR_TY_STRUCT || t->size != 0 || !t->struct_def->is_complete) return t;
     HirType *copy = ARENA_NEW(tc->arena, HirType);
     *copy = *t;
+    track_incomplete(tc, copy);
     copy->size = t->struct_def->size;
     copy->align = t->struct_def->align;
     return copy;
@@ -2723,6 +2745,7 @@ static HirExpr *check_expr_kind(TypeChecker *tc, const AstExpr *expr) {
                     if (!to->is_const && (is_ptr_to_const(aty) || is_ptr_to_const(bty))) {
                         HirType *copy = ARENA_NEW(tc->arena, HirType);
                         *copy = *to;
+                        track_incomplete(tc, copy);
                         copy->is_const = true;
                         to = copy;
                     }
@@ -2742,6 +2765,7 @@ static HirExpr *check_expr_kind(TypeChecker *tc, const AstExpr *expr) {
             if (common->is_const) {   // The result is a value, not the `const` object
                 HirType *copy = ARENA_NEW(tc->arena, HirType);
                 *copy = *common;
+                track_incomplete(tc, copy);
                 copy->is_const = false;
                 common = copy;
             }
@@ -5014,6 +5038,12 @@ static void layout_struct(TypeChecker *tc, const AstDecl *d, HirStructDef *sdef)
     sdef->align = max_align;
     sdef->size = align_up_sz(sdef->is_union ? largest : (bits + 7) / 8, max_align);
     sdef->is_complete = true;
+    for (int i = 0; i < sdef->sized_later_count; i++) {
+        sdef->sized_later[i]->size = sdef->size;
+        sdef->sized_later[i]->align = sdef->align;
+    }
+    sdef->sized_later = NULL;
+    sdef->sized_later_count = sdef->sized_later_cap = 0;
 }
 
 static Symbol *find_in_scope(Scope *s, InternedStr name) {

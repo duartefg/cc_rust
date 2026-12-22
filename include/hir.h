@@ -56,6 +56,9 @@ typedef struct {
     bool is_complex;       // `T _Complex`: the real part, then the imaginary one, of type T
     bool is_transparent;   // `transparent_union`: a parameter of it takes a value of any member's type
     Span span;
+    // Types naming this struct that were made before it was complete, to be given its size
+    struct HirType **sized_later;
+    int sized_later_count, sized_later_cap;
 } HirStructDef;
 
 struct HirType {
