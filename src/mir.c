@@ -2002,6 +2002,8 @@ typedef enum {
     NULL_IS             // Assigned `0`, or on the null branch of a null test
 } Nullness;
 
+#define NULL_PTR_BITS 22
+
 typedef struct {
     LocalState state;
     PtrProvenance prov;
@@ -2020,16 +2022,23 @@ typedef struct {
     // and freeing or moving the copy frees or moves the parameter.
     uint32_t param_owned : 1;
     uint32_t is_alias : 1;
-    uint32_t null_ptr : 27;  // 1 + the entry of `global_ptrs` it was read from, or 0
+    uint32_t held_dead : 2;  // HELD_*: whether the local in `held` went out of scope
+    // NOT_ALLOC_*: it points into memory that `malloc` did not give, on every path that leads
+    // here: a local, a global, a function or a string literal, so `free` must not get it
+    uint32_t not_alloc : 3;
+    uint32_t null_ptr : NULL_PTR_BITS;  // 1 + the entry of `global_ptrs` it was read from, or 0
     uint32_t move_span;      // Where ownership was moved: an id of the SpanTable, or 0
     uint32_t null_span;      // Where the value may have become null: the same
     // 1 + a local whose address was stored in the memory this slot owns, or in the local array
     // it is (`h->ip = &x`, `slots[0] = &x`), or 0. As in Rust, where a `Box<Holder<'a>>` lives
     // no longer than `'a`, the pointers read from there must not outlive the local.
     uint32_t held;
-    uint32_t held_dead;      // HELD_*: whether that local went out of scope
+    uint32_t not_alloc_span; // Where the address in `not_alloc` was taken: an id of the SpanTable, or 0
     const char *null_fn;     // Allocation function that produced it, or NULL
 } SlotInfo;
+
+enum { NOT_ALLOC_NO, NOT_ALLOC_LOCAL, NOT_ALLOC_GLOBAL, NOT_ALLOC_FUNCTION, NOT_ALLOC_STRING, NOT_ALLOC_MIXED };
+_Static_assert(sizeof(SlotInfo) == 48, "SlotInfo is copied and compared constantly: keep it small");
 
 enum { HELD_LIVE, HELD_DEAD, HELD_MAYBE_DEAD };
 
@@ -2264,6 +2273,8 @@ static SlotInfo join_slot(SlotInfo a, SlotInfo b) {
         }
     }
     out.is_checked = a.is_checked && b.is_checked;
+    if (!b.not_alloc) out.not_alloc = out.not_alloc_span = 0;
+    else if (a.not_alloc && b.not_alloc != a.not_alloc) out.not_alloc = NOT_ALLOC_MIXED;
     out.may_own = a.may_own || b.may_own || a.prov == PROV_HEAP || b.prov == PROV_HEAP;
     out.param_owned = a.param_owned || b.param_owned;
     if (a.prov == b.prov) out.is_alias = a.is_alias && b.is_alias && a.target_local == b.target_local;
@@ -2671,6 +2682,7 @@ static bool null_from_global(const CheckCtx *cx, const SlotInfo *slots, SlotInfo
     }
     uint32_t ptr = find_global_ptr(cx, op.place);
     if (ptr == NO_SLOT || slots[ptr].null == NULL_NONNULL) return false;
+    if (ptr - cx->t->n_slots + 1 >= (1u << NULL_PTR_BITS)) return false;   // Too many to name
     fresh->null = NULL_MAYBE;
     fresh->null_span = span_id(cx->spans, span);
     fresh->null_fn = NULL;
@@ -3091,6 +3103,102 @@ static void check_held_read(const CheckCtx *cx, const SlotInfo *slots, MirOperan
     cx->reported[holder] = true;
 }
 
+// What `not_alloc` the pointer in operand `op` has: `&x`, `buf`, `"text"`, or a slot's
+static void not_alloc_of(const CheckCtx *cx, const SlotInfo *slots, MirOperand op, Span span, SlotInfo *out) {
+    out->not_alloc = out->not_alloc_span = 0;
+    if (op.kind == MIR_OP_CONST_STR) {
+        out->not_alloc = NOT_ALLOC_STRING;
+    } else if (op.kind == MIR_OP_COPY && op.type && op.type->kind == HIR_TY_ARRAY && op.place.deref) {
+        // `gbuf`, which is `*&gbuf`: an array in the memory the pointer points to
+        MirOperand base = { .kind = MIR_OP_COPY, .place = { .local = op.place.local } };
+        not_alloc_of(cx, slots, base, span, out);
+        return;
+    } else if (op.kind == MIR_OP_COPY && op.type && op.type->kind == HIR_TY_ARRAY &&
+               op.place.local < cx->t->n_locals && (op.place.field || !cx->body->locals[op.place.local].is_param)) {
+        out->not_alloc = NOT_ALLOC_LOCAL;   // `buf`, `s.name`; an array parameter is a pointer
+    } else if (op.kind == MIR_OP_COPY && !op.place.deref) {
+        uint32_t s = slot_of_place(cx->t, op.place);
+        if (s != NO_SLOT && slots[s].state == STATE_INIT) {
+            out->not_alloc = slots[s].not_alloc;
+            out->not_alloc_span = slots[s].not_alloc_span;
+        }
+        return;
+    }
+    if (out->not_alloc) out->not_alloc_span = span_id(cx->spans, span);
+}
+
+static void not_alloc_transfer(const CheckCtx *cx, const SlotInfo *slots, SlotInfo *fresh, const MirRvalue *rhs,
+                               Span span) {
+    fresh->not_alloc = fresh->not_alloc_span = 0;
+    switch (rhs->kind) {
+        case MIR_RV_USE:    not_alloc_of(cx, slots, rhs->use, span, fresh); break;
+        case MIR_RV_CAST:   not_alloc_of(cx, slots, rhs->cast_from, span, fresh); break;
+        case MIR_RV_BINARY:   // `p + 1`
+            if (rhs->binary.lhs.type && (rhs->binary.lhs.type->kind == HIR_TY_POINTER ||
+                                         rhs->binary.lhs.type->kind == HIR_TY_ARRAY)) {
+                not_alloc_of(cx, slots, rhs->binary.lhs, span, fresh);
+            }
+            break;
+        case MIR_RV_REF:
+            if (!rhs->ref_place.deref) {
+                // `&x`, `&s.f`; a parameter is a local too
+                fresh->not_alloc = NOT_ALLOC_LOCAL;
+                fresh->not_alloc_span = span_id(cx->spans, span);
+            } else {
+                // `&p->f` is in the same memory as `*p`
+                MirOperand base = { .kind = MIR_OP_COPY, .place = { .local = rhs->ref_place.local } };
+                not_alloc_of(cx, slots, base, span, fresh);
+            }
+            break;
+        case MIR_RV_GLOBAL_ADDR:
+            fresh->not_alloc = NOT_ALLOC_GLOBAL;
+            fresh->not_alloc_span = span_id(cx->spans, span);
+            break;
+        case MIR_RV_FUNC_ADDR:
+            fresh->not_alloc = NOT_ALLOC_FUNCTION;
+            fresh->not_alloc_span = span_id(cx->spans, span);
+            break;
+        default:
+            break;
+    }
+}
+
+// `free(&x)`, `free("text")`, `realloc(buf, n)`: memory that `malloc` did not give
+static void check_free_not_alloc(const CheckCtx *cx, const SlotInfo *slots, const MirRvalue *rhs, Span span) {
+    if (!cx->emit_errors || rhs->call.is_indirect || rhs->call.arg_count < 1) return;
+    const char *fn = rhs->call.func_name;
+    if (strcmp(fn, "free") != 0 && strcmp(fn, "realloc") != 0) return;
+    SlotInfo info;
+    not_alloc_of(cx, slots, rhs->call.args[0], span, &info);
+    if (!info.not_alloc) return;
+    static const char *const what[] = { "", "a local variable", "a global variable", "a function", "a string literal",
+                                        "a variable, a function or a string literal" };
+    char msg[320], label[160], name[96] = "";
+    MirOperand arg = rhs->call.args[0];
+    if (arg.kind == MIR_OP_COPY) {
+        uint32_t s = slot_of_place(cx->t, arg.place);
+        if (s != NO_SLOT && !(s < cx->t->n_locals && cx->body->locals[s].is_temp)) {
+            snprintf(name, sizeof(name), "%s", slot_name(cx->body, cx->t, s));
+        }
+    }
+    bool is_array = arg.kind == MIR_OP_COPY && arg.type && arg.type->kind == HIR_TY_ARRAY;
+    if (name[0] && is_array && info.not_alloc == NOT_ALLOC_LOCAL && !arg.place.field) {
+        snprintf(msg, sizeof(msg), "cannot %s `%s`: it is a local array, which was not allocated", fn, name);
+    } else if (name[0] && is_array) {
+        snprintf(msg, sizeof(msg), "cannot %s `%s`: it is an array in %s, which was not allocated", fn, name,
+                 info.not_alloc == NOT_ALLOC_LOCAL ? "a local variable" : what[info.not_alloc]);
+    } else if (name[0]) {
+        snprintf(msg, sizeof(msg), "cannot %s `%s`: it points to %s, which was not allocated", fn, name,
+                 what[info.not_alloc]);
+    } else {
+        snprintf(msg, sizeof(msg), "cannot %s the address of %s, which was not allocated", fn, what[info.not_alloc]);
+    }
+    snprintf(label, sizeof(label), "`%s` takes only memory from `malloc`, `calloc` or `realloc`", fn);
+    diag_emit(cx->diag, DIAG_ERROR, span, msg, label);
+    Span from = span_at(cx->spans, info.not_alloc_span);
+    if (name[0] && from.file) diag_emit(cx->diag, DIAG_NOTE, from, "the address comes from here", "taken here");
+}
+
 static void transfer_stmt(const CheckCtx *cx, SlotInfo *slots, const MirStmt *stmt) {
     const MirBody *body = cx->body;
     const SlotTable *t = cx->t;
@@ -3195,6 +3303,8 @@ static void transfer_stmt(const CheckCtx *cx, SlotInfo *slots, const MirStmt *st
                       "borrowed local does not live long enough");
         }
     }
+
+    if (rhs.kind == MIR_RV_CALL) check_free_not_alloc(cx, slots, &rhs, span);
 
     // Handle `free(ptr)` ownership transition & double-free detection
     if (rhs.kind == MIR_RV_CALL && strcmp(rhs.call.func_name, "free") == 0 &&
@@ -3379,6 +3489,7 @@ static void transfer_stmt(const CheckCtx *cx, SlotInfo *slots, const MirStmt *st
         fresh.target_local = loaned_local;
         fresh.in_array = 0;
     }
+    not_alloc_transfer(cx, slots, &fresh, &rhs, span);
     null_transfer(cx, slots, &fresh, dst, &rhs, span);
     slots[dst] = fresh;
 }
