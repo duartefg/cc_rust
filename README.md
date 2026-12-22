@@ -12,9 +12,56 @@ The compiler is built with `-std=c11`: standard C11, without GNU extensions. The
 - **C11 features the code depends on.** These won't compile as C99:
   - *anonymous unions* hold the per-kind payload of every AST, HIR and MIR node (`expr->binary.lhs` instead of `expr->u.binary.lhs`);
   - `_Alignof` and `max_align_t` let the arena allocator (`arena.h`) align every object correctly, so its allocations are not undefined behavior.
-- **Same language as its input.** The compiler accepts a subset of C, and is written in C, so its own source is a constant reference for the semantics it implements (struct layout, integer promotions, the varargs ABI). It is not self-hosting yet: it compiles programs that include glibc's `<stdio.h>`, `<stdlib.h>`, `<string.h>`, `<stdint.h>`, `<ctype.h>`, `<math.h>`, `<unistd.h>`, `<signal.h>`, `<sys/socket.h>` `<complex.h>`, `<tgmath.h>` and most others with its own preprocessor.
+- **Same language as its input.** The compiler accepts a subset of C, and is written in C, so its own source is a constant reference for the semantics it implements (struct layout, integer promotions, the varargs ABI). It is not self-hosting yet: it compiles programs that include glibc's `<stdio.h>`, `<stdlib.h>`, `<string.h>`, `<stdint.h>`, `<ctype.h>`, `<math.h>`, `<unistd.h>`, `<signal.h>`, `<sys/socket.h>`, `<pthread.h>`, `<stdatomic.h>`, `<complex.h>`, `<tgmath.h>` and nearly all others with its own preprocessor (see [Status](#status)).
 
-What `-std=c11` does *not* mean: the language the compiler **accepts** is a C subset, not all of C11 (no `_Atomic`, for example).
+What `-std=c11` does *not* mean: the language the compiler **accepts** is most of C11, with the GNU extensions that glibc and common programs use, but not all of it. The main gaps are variable-length arrays, computing with `long double`, `__int128`, `__float128` and vector values (they can only be declared), `asm goto`, and attributes it cannot honor, such as `cleanup`, which are errors rather than ignored.
+
+## Status
+
+cc_rust compiles real C programs unmodified, with the system's own headers:
+
+| Program | What was checked |
+|---|---|
+| [Lua 5.5](https://github.com/lua/lua) (33 files) | Builds an interpreter, including the `&&label` jump table of its main loop, that passes the 25 files of Lua's test suite that run without its internal test library, with the same results as gcc's build. 32 of its 39 files, test libraries included, pass the safety checks; the other 7 need `--no-safety` |
+| [cJSON](https://github.com/DaveGamble/cJSON) | All 21 of its unit test programs (Unity) give the same results as gcc's build |
+| [inih](https://github.com/benhoyt/inih) | 17 configurations of its test suite match gcc's output and run clean under Valgrind |
+| [sds](https://github.com/antirez/sds), [tiny-AES-c](https://github.com/kokke/tiny-AES-c), [jsmn](https://github.com/zserge/jsmn), [parson](https://github.com/kgabis/parson) | Their test programs match gcc's output |
+| [crypto-algorithms](https://github.com/B-Con/crypto-algorithms), [optparse](https://github.com/skeeto/optparse), [genann](https://github.com/codeplea/genann), [c4](https://github.com/rswier/c4), [linenoise](https://github.com/antirez/linenoise), [kilo](https://github.com/antirez/kilo), [microui](https://github.com/rxi/microui), [tiny-regex-c](https://github.com/kokke/tiny-regex-c), readline's examples | Compile |
+
+Of the 102 files of these programs that gcc compiles, 79 pass every safety check and 21 more compile with `--no-safety`. The checks stop at real bugs, such as an unchecked `malloc` result, and at patterns they cannot yet prove safe, such as Lua's `L->errorJmp = &lj`, which is undone before the function returns. Two files are rejected: tiny-regex-c's tests cast a pointer to `int` and use a variable-length array.
+
+Of the 677 headers in `/usr/include` that gcc accepts in a test program, cc_rust compiles 674. The three it does not are `numa.h`, `msgpack.h` and `lirc_driver.h`.
+
+## Metrics
+
+Measured on an Intel Core i9-13900K, against gcc 16.2 and clang 23.1, on Linux x86-64. cc_rust was built with `-O2` and without sanitizers (`make` builds it with AddressSanitizer and UBSan, which is about 3 times slower). Each figure is the best of 3 runs.
+
+**Compiling Lua 5.5** (33 files, one at a time, to object files):
+
+| Compiler | Time | Peak memory for `lvm.c` |
+|---|---:|---:|
+| cc_rust | 1.64 s | 579 MB |
+| cc_rust `--no-safety` | 0.59 s | 184 MB |
+| gcc `-O0` | 1.09 s | 69 MB |
+| gcc `-O2` | 3.81 s | 92 MB |
+| clang `-O0` | 0.61 s | 97 MB |
+| clang `-O2` | 1.83 s | 112 MB |
+
+Without the safety checks, cc_rust compiles as fast as clang `-O0`. The checks are whole-function dataflow analyses, so their cost grows with the size of a function more than with the size of a file: `luaV_execute`, the interpreter's loop of 1,249 basic blocks and 6,000 variables, takes 1.0 s of the 1.64 s, and Lua's other 32 files take 0.4 s together. cc_rust's time includes the second compile, with `--no-safety`, of the 6 Lua files the checks reject.
+
+**Running the Lua it builds** (small scripts: recursive calls, table loops and hashing, string formatting and pattern matching, sorting):
+
+| Benchmark | cc_rust | gcc `-O0` | gcc `-O2` | clang `-O0` | clang `-O2` |
+|---|---:|---:|---:|---:|---:|
+| `fib(32)` | 180 ms | 136 ms | 78 ms | 151 ms | 74 ms |
+| tables | 519 ms | 359 ms | 224 ms | 369 ms | 221 ms |
+| strings | 221 ms | 179 ms | 101 ms | 177 ms | 106 ms |
+| sort | 583 ms | 434 ms | 232 ms | 409 ms | 224 ms |
+| binary size | 615 KB | 425 KB | 332 KB | 429 KB | 335 KB |
+
+cc_rust's code runs 1.2 to 1.45 times as long as gcc `-O0`'s, and 2.2 to 2.6 times as long as `-O2`'s. It does no optimization beyond folding constants, using constants and comparisons directly in instructions, and keeping short-lived values in registers: other variables live in memory.
+
+**The compiler itself:** 23,500 lines of C11 (`src/` and `include/`): the safety checks and MIR lowering 6,600 (`mir.c`) plus 740 (`freed.c`), the type checker 6,000, the parser 3,000, code generation 2,100 and the preprocessor 1,800. It is tested by 62 programs compared with gcc, 170 programs that must be rejected with exact diagnostics, 53 that must be accepted, the system-header and preprocessor comparisons, and generated programs (random expressions, initializers, bit-fields, ownership and struct-passing ABI tests).
 
 ## Architecture
 
@@ -74,7 +121,7 @@ What `-std=c11` does *not* mean: the language the compiler **accepts** is a C su
   - `_Static_assert(cond, "message")` (also `static_assert`, and without the message as in C23) works at file scope, in blocks and among struct members: a condition that is 0 is an error that shows the message, and one that is not a constant is an error too.
   - `__builtin_unreachable()` and `__builtin_trap()` call `abort()`, so a path that reaches one ends there, also for the null and ownership checks (`if (!p) __builtin_unreachable();` leaves `p` non-null). `__builtin_expect(e, c)` is `e`, and a null check inside it counts as one in a plain `if` (`if (__builtin_expect(!!(p && q), 1))`). `__builtin_constant_p(e)` is 1 when `e` is an integer constant, and `__builtin_ia32_pause()` is the `pause` instruction. In `#if`, `__has_builtin(name)` is 1 for these, the ones below, `__builtin_offsetof` and `__builtin_va_list`, and 0 for the rest.
   - gcc's built-ins for numbers, which glibc's `<math.h>` and `<stdbit.h>` use when the compiler is gcc: `__builtin_huge_val`, `__builtin_inf`, `__builtin_nan("")` and `__builtin_nans` (`HUGE_VAL`, `INFINITY`, `NAN`, `SNAN`, also with an `f`), `__builtin_signbit` (with gcc's values: 1, or the sign bit of a `float`), `__builtin_isgreater` and the other comparisons that are false for a NaN, `__builtin_clz`, `ctz`, `popcount`, `ffs` and `parity` (with `l` and `ll`), which call libgcc as gcc does for processors without `lzcnt` and `popcnt`, `__builtin_bswap16`/`32`/`64`, and `__builtin_prefetch`. They fold when their arguments are constants. A signaling `float` NaN (`__builtin_nansf`) comes out quiet.
-  - `__has_attribute(name)` is 1 for the attributes cc_rust honors, and for the hints it may ignore without changing what the program does (`nonnull`, `format`, `fallthrough`, ...); it is 0 for those it refuses (`vector_size`, `cleanup`) and for those it would ignore wrongly (`weak`, `alias`, `section`), so headers take their fallbacks. `__has_feature` and `__has_extension` are 1 for the C11 features (`c_generic_selections`, `c_static_assert`, ...).
+  - `__has_attribute(name)` is 1 for the attributes cc_rust honors, and for the hints it may ignore without changing what the program does (`nonnull`, `format`, `fallthrough`, ...); it is 0 for those it refuses (`vector_size`, `cleanup`) and for those it would ignore wrongly (`alias`, `section`), so headers take their fallbacks. `__has_feature` and `__has_extension` are 1 for the C11 features (`c_generic_selections`, `c_static_assert`, ...).
   - Inline assembly in functions, `__asm__ [volatile] ("text" : outputs : inputs : clobbers)` (also `asm`), in gcc's AT&T syntax. Operands go in a register the compiler picks (`r`, `q`, `g`), a named one (`a`, `b`, `c`, `d`, `S`, `D`), memory (`m`) or a constant (`i`, `n`, `"ri"` when it is one), and an input can share an output's register (`"0"`). The text can use `%0`, `%[name]`, the size modifiers `%b`, `%h`, `%w`, `%k`, `%q`, `%c` for a bare constant, `%%` and `%=`. Callee-saved registers the assembly uses or clobbers are saved around it. For the safety checks it is a call that reads its inputs, writes its outputs and frees nothing. `asm goto`, SSE and x87 operands (`x`, `t`), flag outputs (`=@cc`) and `asm` at file scope are not supported.
   - Atomics: gcc's `__atomic_*` built-ins (`__atomic_load_n`, `__atomic_compare_exchange_n`, `__atomic_fetch_add`, `__atomic_test_and_set`, `__atomic_thread_fence` and the rest, also the generic `__atomic_load(p, &ret, order)` forms) and the older `__sync_*` ones work on values of 1, 2, 4 or 8 bytes, with the `__ATOMIC_*` orders and `__GCC_ATOMIC_*` macros. They become `lock` instructions, `xchg` or a `cmpxchg` loop, which order memory as `__ATOMIC_SEQ_CST` does, whatever order is asked for. As in gcc, adding to a pointer this way counts bytes. `_Atomic` (a qualifier, or `_Atomic(T)`) works on integers and pointers: `x = v`, `x += v`, `x |= v` and `x++` on one are atomic, a pointer steps by elements, and a read is a plain load, which is atomic on x86-64. `*=` and the other operators are not supported on them, and an `_Atomic` `float` or `double` can be read but not assigned to. `<stdatomic.h>` is built in, with the `atomic_*` types, the generic functions and `atomic_flag`. To the safety checks, an atomic built-in reads and writes through its pointers, so they need a null check, and borrows them; a pointer value it stores is given away, as storing it through a pointer would.
   - `__thread`, `_Thread_local` and `thread_local` give each thread its own copy of a global variable, also of a `static` local, in `.tdata` or `.tbss`. They are reached through the thread pointer (`%fs`) in the initial-exec model, which also works for a variable defined in a shared library, such as one an `extern __thread` declaration in a header names. Every declaration of one must say it, and its address is not a constant, so it cannot initialize a global.
