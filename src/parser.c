@@ -244,7 +244,7 @@ static bool is_alignof(Token tok) {
 // `aligned`. They are refused, not silently ignored.
 static const char *unsupported_attribute(Token name) {
     static const char *const names[] = {
-        "vector_size", "transparent_union", "ms_struct", "scalar_storage_order", "ms_abi"
+        "vector_size", "ms_struct", "scalar_storage_order", "ms_abi"
     };
     for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
         char alternate[40];
@@ -319,6 +319,7 @@ static void parse_attribute(Parser *p, AstAttr **attrs) {
         return;
     }
     if (token_is(name, "noreturn") || token_is(name, "__noreturn__")) p->is_noreturn = true;
+    if (token_is(name, "transparent_union") || token_is(name, "__transparent_union__")) p->saw_transparent = true;
     if (token_is(name, "mode") || token_is(name, "__mode__")) {
         parse_mode(p, name);
         return;
@@ -616,6 +617,8 @@ static void parse_struct_or_union(Parser *p, AstType *type) {
     Span span = p->current.span;
     advance(p);
     AstAttr *attrs = NULL;
+    bool outer_transparent = p->saw_transparent;   // Of a typedef this union is in
+    p->saw_transparent = false;
     parse_attributes(p, &attrs);
 
     InternedStr tag = NULL;
@@ -634,6 +637,11 @@ static void parse_struct_or_union(Parser *p, AstType *type) {
             type->kind = TYPE_INT;
         }
         warn_ignored_attributes(p, attrs, false, "it belongs on the definition of the type");
+        if (p->saw_transparent) {
+            parser_error_at(p, p->previous, "`transparent_union` belongs on the definition of the union",
+                            "after its `}`, or after the name of a typedef");
+        }
+        p->saw_transparent = outer_transparent;
         type->struct_name = tag;
         return;
     }
@@ -706,6 +714,8 @@ static void parse_struct_or_union(Parser *p, AstType *type) {
     decl->struct_decl.is_anonymous = anonymous;
     decl->struct_decl.attrs = attrs;
     decl->struct_decl.pack = pack;
+    decl->struct_decl.is_transparent = p->saw_transparent;
+    p->saw_transparent = outer_transparent;
     ARENA_VEC_PUSH(p->arena, p->pending, AstDecl *) = decl;
 }
 
@@ -2022,7 +2032,13 @@ static AstStmt *parse_local_declaration(Parser *p) {
             DeclName name = { .span = p->current.span };
             AstType *type = parse_declarator(p, specs.type, &name, DECLARATOR_NAMED);
             AstAttr *attrs = specs.attrs;
+            p->saw_transparent = false;
             parse_attributes(p, &attrs);
+            if (p->saw_transparent) {
+                parser_error_at(p, p->previous, "`transparent_union` is only supported on a union or typedef at file scope",
+                                "not supported here");
+                p->saw_transparent = false;
+            }
             type = with_mode(p, type, specs.mode);
             if (specs.is_typedef) {
                 // One alignment counts for a type: as in gcc, one before the name wins
@@ -2446,7 +2462,10 @@ static void parse_external_declaration(Parser *p, ArenaVec *out) {
         AstType *type = parse_declarator(p, specs.type, &name, DECLARATOR_NAMED);
         InternedStr asm_name = parse_asm_label(p);
         AstAttr *attrs = specs.attrs;
+        p->saw_transparent = false;
         parse_attributes(p, &attrs);
+        bool is_transparent = p->saw_transparent;
+        p->saw_transparent = false;
         type = with_mode(p, type, specs.mode);
         flush_pending(p, out);   // Structs defined in parameter lists
         if (!name.name) return;  // Reported by parse_declarator
@@ -2465,6 +2484,7 @@ static void parse_external_declaration(Parser *p, ArenaVec *out) {
             const AstAttr *before = specs.attrs;
             while (before && before->is_packed) before = before->next;
             decl->type_def.attrs = before ? specs.attrs : attrs;
+            decl->type_def.is_transparent = is_transparent;
             warn_ignored_attributes(p, attrs, true, PACKED_PLACEMENT);
             ARENA_VEC_PUSH(p->arena, *out, AstDecl *) = decl;
         } else if (type->kind == TYPE_FUNCTION) {

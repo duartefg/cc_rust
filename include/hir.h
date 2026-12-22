@@ -51,7 +51,8 @@ typedef struct {
     bool in_block;          // Defined in a function, where it may hide a tag of the same name
     bool is_defined;    // A definition `struct T { ... }` was seen
     bool is_complete;   // True once body has been resolved
-    bool is_complex;    // `T _Complex`: the real part, then the imaginary one, of type T
+    bool is_complex;
+    bool is_transparent;   // `transparent_union`: a parameter of it takes a value of any member's type    // `T _Complex`: the real part, then the imaginary one, of type T
     Span span;
 } HirStructDef;
 

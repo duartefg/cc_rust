@@ -425,6 +425,7 @@ typedef struct AstDecl {
             bool is_anonymous; // `struct { ... }`: `name` is made up
             int pack;          // The `#pragma pack` at its `}`, for every member, or 0
             AstAttr *attrs;
+            bool is_transparent;   // `transparent_union`
         } struct_decl;
 
         AstEnum *enum_def;
@@ -432,6 +433,7 @@ typedef struct AstDecl {
         struct {
             AstType *target;
             AstAttr *attrs;
+            bool is_transparent;   // `transparent_union` after the name: on the union it names
         } type_def;
 
         struct {
@@ -479,6 +481,7 @@ typedef struct {
     Token previous;
     bool had_error;
     bool is_noreturn;   // The declaration being parsed has said so far that the function never returns
+    bool saw_transparent;   // `transparent_union` was among the attributes read since it was cleared
     bool has_volatile;  // `volatile` appeared in the declaration being parsed, or in a typedef
     int mode;           // `mode(...)` in the attributes just read: size in bytes, -4 and -8 for SF and DF, or 0
     bool in_typedef;    // It appeared in a typedef, so any later function may use it

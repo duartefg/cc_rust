@@ -1079,6 +1079,7 @@ static HirExpr *check_expr(TypeChecker *tc, const AstExpr *expr);
 // reaches one ends, also for the safety checks. `__builtin_expect(e, c)` is `e`, as a
 // `long`. NULL for another name.
 static HirExpr *plain_value(TypeChecker *tc, HirExpr *e, HirType **type);
+static HirExpr *transparent_arg(TypeChecker *tc, const HirType *param, const AstExpr *ast, HirExpr *arg);
 
 static HirExpr *new_node(TypeChecker *tc, HirExprKind kind, HirType *type, Span span) {
     HirExpr *e = ARENA_NEW(tc->arena, HirExpr);
@@ -2909,6 +2910,13 @@ static HirExpr *check_expr_kind(TypeChecker *tc, const AstExpr *expr) {
                          fn->func.params[i]->kind == HIR_TY_FLOAT128)) continue;   // Never passed
                     if (!reject_long_double(tc, fn->func.params[i], expr->call.args[i]->span,
                                             "this parameter has type `%s`")) {
+                        continue;
+                    }
+                    HirType *param = fn->func.params[i];
+                    if (param->kind == HIR_TY_STRUCT && param->struct_def->is_transparent &&
+                        !types_equal(param, args[i]->type)) {
+                        HirExpr *v = transparent_arg(tc, param, expr->call.args[i], args[i]);
+                        if (v) args[i] = v;
                         continue;
                     }
                     if (!is_assignable(fn->func.params[i], expr->call.args[i], args[i]->type)) {
@@ -4760,6 +4768,62 @@ static bool is_zero_length_array(TypeChecker *tc, AstType *t) {
 // `packed`, on the struct or on one member, drops the member's alignment to 1, and lets a
 // bit-field cross any boundary. `aligned` on a member then raises it, and on the struct
 // raises that of the whole. A struct inside a packed one keeps its own layout.
+// `transparent_union` on `t`, which must be a union whose members are all pointers or
+// integers of one size: an argument of any member's type is passed as its first member,
+// which the System V ABI passes as it passes the union
+static void make_transparent(TypeChecker *tc, const HirType *t, Span span) {
+    const char *why = NULL;
+    if (t->kind != HIR_TY_STRUCT || !t->struct_def->is_union) {
+        why = "only a union can be transparent";
+    } else if (!t->struct_def->is_complete || t->struct_def->field_count == 0) {
+        why = "a transparent union needs members";
+    } else {
+        const HirStructDef *def = t->struct_def;
+        for (int i = 0; i < def->field_count && !why; i++) {
+            const HirType *f = def->fields[i].type;
+            bool scalar = f->kind == HIR_TY_POINTER || (is_integer_type(f) && !def->fields[i].bit_width);
+            if (!scalar || f->size != def->fields[0].type->size) {
+                why = "the members of a transparent union must all be pointers or integers of the same size";
+            }
+        }
+    }
+    if (why) {
+        diag_emit(tc->diag, DIAG_ERROR, span, why, "on this `transparent_union`");
+        return;
+    }
+    t->struct_def->is_transparent = true;
+}
+
+// Argument `arg` (`ast`) for a parameter of transparent union `param`: converted to the type
+// of the first member it can be assigned to, and then to the first member's type. NULL, with
+// an error, if it fits none.
+static HirExpr *transparent_arg(TypeChecker *tc, const HirType *param, const AstExpr *ast, HirExpr *arg) {
+    const HirStructDef *def = param->struct_def;
+    for (int i = 0; i < def->field_count; i++) {
+        HirType *ft = def->fields[i].type;
+        if (!is_assignable(ft, ast, arg->type)) continue;
+        HirExpr *v = coerce_value(tc, arg, ft, ast->span);
+        HirType *first = def->fields[0].type;
+        if (i == 0 || types_equal(ft, first)) return v;
+        HirExpr *cast = ARENA_NEW(tc->arena, HirExpr);
+        cast->kind = HIR_EXPR_CAST;
+        cast->span = v->span;
+        cast->type = first;
+        cast->unary.operand = v;
+        return cast;
+    }
+    // The union is often anonymous: its members' types tell what it takes
+    char types[256] = "", tbuf[96], fbuf[128], msg[448];
+    for (int i = 0; i < def->field_count && strlen(types) < 160; i++) {
+        format_type_name(def->fields[i].type, tbuf, sizeof(tbuf));
+        snprintf(types + strlen(types), sizeof(types) - strlen(types), "%s`%s`", i ? ", " : "", tbuf);
+    }
+    format_type_name(arg->type, fbuf, sizeof(fbuf));
+    snprintf(msg, sizeof(msg), "mismatched argument type: expected one of %s, found `%s`", types, fbuf);
+    diag_emit(tc->diag, DIAG_ERROR, ast->span, msg, "this parameter is a transparent union");
+    return NULL;
+}
+
 static void layout_struct(TypeChecker *tc, const AstDecl *d, HirStructDef *sdef) {
     int fcount = d->struct_decl.field_count;
     sdef->fields = ARENA_ARRAY(tc->arena, HirField, (size_t)(fcount > 0 ? fcount : 1));
@@ -5315,6 +5379,10 @@ static void define_struct(TypeChecker *tc, const AstDecl *d) {
     // `typedef struct S arr[1];` sees a complete type (structs nested in a
     // definition come before it)
     layout_struct(tc, d, sdef);
+    if (d->struct_decl.is_transparent) {
+        HirType t = { .kind = HIR_TY_STRUCT, .struct_def = sdef };
+        make_transparent(tc, &t, d->span);
+    }
 }
 
 // Declares the enumerators of `d` in the current scope and picks its integer type, as
@@ -5476,6 +5544,7 @@ HirModule *typeck_lower_ast(const AstTranslationUnit *tu, Arena *hir_arena,
             define_tag(&tc, d);
         } else if (d->kind == DECL_TYPEDEF) {
             HirType *target = resolve_typedef(&tc, d->type_def.target, d->type_def.attrs, false, d->span);
+            if (d->type_def.is_transparent) make_transparent(&tc, target, d->span);
             // C11 allows repeating a typedef with the same type, which headers do
             HirType *earlier = find_typedef(&tc, d->name);
             if (earlier) {
