@@ -5337,6 +5337,91 @@ static PointerOrigin pointer_origin(const MirBody *body, MirOperand op) {
     return none;
 }
 
+// For each local pointer, the parameter whose memory it ends up in, or -1. zlib's
+// `s = ZALLOC(strm, ...); strm->state = s; s->strm = strm;` gives `s` the home `strm`: what is
+// stored in `*s` stays in memory that `strm` owns, as `node->next = node` does. Every use of the
+// value of `s` must be such a store, a comparison, or a call that neither keeps nor returns it.
+static void find_self_homes(const ResultFlows *flows, const MirBody *body, const bool *is_exposed, int *home) {
+    uint32_t n = body->local_count;
+    bool *bad = xcalloc(n, sizeof(bool));
+    bool *is_read = xcalloc(n, sizeof(bool));   // `memset(s, 0, n)` returns `s`, unused
+    for (uint32_t b = 0; b < body->block_count; b++) {
+        const MirBasicBlock *bb = &body->blocks[b];
+        for (int i = 0; i <= bb->stmt_count; i++) {
+            MirUses it = i < bb->stmt_count ? mir_stmt_uses(&bb->stmts[i]) : mir_terminator_uses(&bb->terminator);
+            for (MirUse use; mir_next_use(&it, &use);) {
+                if (use.kind != MIR_USE_SET) is_read[use.local] = true;
+            }
+        }
+    }
+    for (uint32_t l = 0; l < n; l++) {
+        home[l] = -1;
+        const MirLocalDecl *d = &body->locals[l];
+        bad[l] = d->is_param || d->global || is_exposed[l] || !type_is_pointer(d->type);
+    }
+    for (uint32_t b = 0; b < body->block_count; b++) {
+        const MirBasicBlock *bb = &body->blocks[b];
+        for (int i = 0; i < bb->stmt_count; i++) {
+            const MirStmt *st = &bb->stmts[i];
+            if (st->kind != MIR_STMT_ASSIGN) continue;
+            MirPlace lhs = st->assign.lhs;
+            const MirRvalue *rhs = &st->assign.rhs;
+            const HirType *lhs_ty = mir_place_type(body, lhs);
+            switch (rhs->kind) {
+                case MIR_RV_USE:
+                case MIR_RV_CAST: {
+                    MirOperand op = rhs->kind == MIR_RV_USE ? rhs->use : rhs->cast_from;
+                    if (op.kind != MIR_OP_COPY || op.place.deref || bad[op.place.local]) break;
+                    MirLocalId l = op.place.local;
+                    bool into_param = lhs.deref && body->locals[lhs.local].is_param;
+                    int p = into_param ? param_index(body, lhs.local) : 64;
+                    if (p >= 64 || (home[l] >= 0 && home[l] != p)) bad[l] = true;
+                    else home[l] = p;
+                    break;
+                }
+                case MIR_RV_BINARY:
+                    if (type_is_pointer(lhs_ty)) {   // `s + 1`; not `s->buf + n`
+                        MirOperand ops[2] = { rhs->binary.lhs, rhs->binary.rhs };
+                        for (int k = 0; k < 2; k++) {
+                            if (ops[k].kind == MIR_OP_COPY && !ops[k].place.deref) bad[ops[k].place.local] = true;
+                        }
+                    }
+                    break;
+                case MIR_RV_UNARY:
+                    break;
+                case MIR_RV_CALL:
+                    for (int a = 0; a < rhs->call.arg_count; a++) {
+                        MirOperand op = rhs->call.args[a];
+                        if (op.kind != MIR_OP_COPY || op.place.deref) continue;
+                        ArgUse au = arg_use(flows, rhs, a);
+                        bool result_used = lhs.deref || is_read[lhs.local] || !body->locals[lhs.local].is_temp;
+                        if (au.kept || au.numbered || (au.returned && may_hold_pointer(lhs_ty) && result_used)) {
+                            bad[op.place.local] = true;
+                        }
+                    }
+                    break;
+                case MIR_RV_REF:   // `&s->field` lets what is in `*s` out
+                    if (rhs->ref_place.deref) bad[rhs->ref_place.local] = true;
+                    break;
+                default:
+                    if (rhs->kind == MIR_RV_VA_START || rhs->kind == MIR_RV_VA_ARG) {
+                        if (rhs->va_ap.kind == MIR_OP_COPY && !rhs->va_ap.place.deref) bad[rhs->va_ap.place.local] = true;
+                    }
+                    break;
+            }
+        }
+        const MirTerminator *term = &bb->terminator;
+        if (term->kind == MIR_TERM_RETURN && term->has_return_val && term->return_val.kind == MIR_OP_COPY) {
+            bad[term->return_val.place.local] = true;
+        }
+    }
+    for (uint32_t l = 0; l < n; l++) {
+        if (bad[l]) home[l] = -1;
+    }
+    free(bad);
+    free(is_read);
+}
+
 static PointerUse compute_pointer_use(const ResultFlows *flows, const MirBody *body,
                                       const MirStmt *const *calls, int call_count) {
     uint32_t n = body->local_count;
@@ -5352,6 +5437,11 @@ static PointerUse compute_pointer_use(const ResultFlows *flows, const MirBody *b
             if (st->kind != MIR_STMT_ASSIGN || st->assign.rhs.kind != MIR_RV_REF) continue;
             if (!st->assign.rhs.ref_place.deref) is_exposed[st->assign.rhs.ref_place.local] = true;
         }
+    }
+    int *home = NULL;   // See find_self_homes; only for the parameters' own bits
+    if (!calls) {
+        home = xmalloc(n * sizeof(int));
+        find_self_homes(flows, body, is_exposed, home);
     }
     for (uint32_t l = 0, param = 0; !calls && l < n && param < 64; l++) {
         if (!body->locals[l].is_param) continue;
@@ -5396,7 +5486,10 @@ static PointerUse compute_pointer_use(const ResultFlows *flows, const MirBody *b
                 if (rhs->kind == MIR_RV_VA_START || rhs->kind == MIR_RV_VA_ARG) use.written |= operand_flow(cur, rhs->va_ap);
                 if (becomes_number(flows, body, st)) use.numbered |= value;
                 if (!may_hold_pointer(mir_place_type(body, lhs))) value = 0;
-                if (!is_plain || is_exposed[lhs.local]) use.kept |= value;
+                // `s->strm = strm`, where `s` is new memory that only `strm` will hold
+                bool is_self_store = home && lhs.deref && home[lhs.local] >= 0 && cur[lhs.local] == 0 &&
+                                     value == (uint64_t)1 << home[lhs.local];
+                if ((!is_plain || is_exposed[lhs.local]) && !is_self_store) use.kept |= value;
                 if (is_plain) cur[lhs.local] = value;
             }
             if (bb->terminator.kind == MIR_TERM_RETURN && bb->terminator.has_return_val) {
@@ -5418,6 +5511,7 @@ static PointerUse compute_pointer_use(const ResultFlows *flows, const MirBody *b
     free(in);
     free(cur);
     free(is_exposed);
+    free(home);
     return use;
 }
 
