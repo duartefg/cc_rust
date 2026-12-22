@@ -3315,6 +3315,7 @@ typedef struct {
     uint32_t cw;
     uint32_t lw;              // 64-bit words per loan set
     uint32_t sw;              // 64-bit words per slot set
+    uint64_t *slot_sets;      // [5][sw]: working slot sets, see SCRATCH_*
     Loan *loans;
     int32_t **loan_at;        // [block][stmt]: the loan the statement creates, or -1
     uint32_t *borrow_src;     // Per local: the slot a borrow temp copied, else NO_SLOT
@@ -3605,17 +3606,22 @@ static int block_succs(const MirBasicBlock *bb, MirBlockId succs[2]) {
     return n;
 }
 
+// The working slot sets of BorrowCk's `slot_sets` that each function uses
+enum { SCRATCH_LIVE, SCRATCH_LIVE_DEFS, SCRATCH_USES, SCRATCH_DEFS, SCRATCH_HOLDERS };
+#define SCRATCH(bc, k) ((bc)->slot_sets + (size_t)(k) * (bc)->sw)
+
 static void compute_liveness(BorrowCk *bc) {
     uint32_t sw = bc->sw, nb = bc->n_blocks;
     uint64_t *live_in = calloc((size_t)nb * sw, sizeof(uint64_t));
-    uint64_t live[sw], defs[sw];
+    uint64_t *live = SCRATCH(bc, SCRATCH_LIVE), *defs = SCRATCH(bc, SCRATCH_LIVE_DEFS);
+    size_t set_size = sw * sizeof(uint64_t);
 
     bool changed = true;
     while (changed) {
         changed = false;
         for (uint32_t bi = nb; bi-- > 0;) {
             const MirBasicBlock *bb = &bc->body->blocks[bi];
-            memset(live, 0, sizeof(live));
+            memset(live, 0, set_size);
             MirBlockId succs[2];
             int n = block_succs(bb, succs);
             for (int k = 0; k < n; k++) {
@@ -3623,14 +3629,14 @@ static void compute_liveness(BorrowCk *bc) {
             }
             term_uses(bc, &bb->terminator, live);
             for (int i = bb->stmt_count; i-- > 0;) {
-                memcpy(bc->live_after[bi] + (size_t)i * sw, live, sizeof(live));
-                memset(defs, 0, sizeof(defs));
+                memcpy(bc->live_after[bi] + (size_t)i * sw, live, set_size);
+                memset(defs, 0, set_size);
                 stmt_defs(bc, &bb->stmts[i], defs);
                 for (uint32_t w = 0; w < sw; w++) live[w] &= ~defs[w];
                 stmt_uses(bc, &bb->stmts[i], live);
             }
-            if (memcmp(live, live_in + (size_t)bi * sw, sizeof(live)) != 0) {
-                memcpy(live_in + (size_t)bi * sw, live, sizeof(live));
+            if (memcmp(live, live_in + (size_t)bi * sw, set_size) != 0) {
+                memcpy(live_in + (size_t)bi * sw, live, set_size);
                 changed = true;
             }
         }
@@ -3875,6 +3881,7 @@ static BorrowCk *borrow_ck_new(const MirBody *body, const SlotTable *t, const Re
     bc->n_slots = t->n_slots;
     bc->n_blocks = body->block_count;
     bc->sw = (t->n_slots + 63) / 64;
+    bc->slot_sets = calloc((size_t)bc->sw * 5 + 1, sizeof(uint64_t));
 
     bc->temp_use = calloc((size_t)t->n_locals + 1, sizeof(uint8_t));
     find_temp_uses(bc);
@@ -3950,6 +3957,7 @@ static void borrow_ck_free(BorrowCk *bc) {
     }
     free(bc->loan_at);
     free(bc->live_after);
+    free(bc->slot_sets);
     free(bc->borrow_src);
     free(bc->temp_use);
     free(bc->loans);
@@ -4134,7 +4142,7 @@ static bool find_later_use(const BorrowCk *bc, uint32_t b, int i, const uint64_t
     bool *seen = calloc(bc->n_blocks, sizeof(bool));
     MirBlockId *queue = malloc(sizeof(MirBlockId) * (bc->n_blocks + 1));
     int head = 0, tail = 0;
-    uint64_t uses[sw];
+    uint64_t *uses = SCRATCH(bc, SCRATCH_USES);
     bool found = false;
     int start = i + 1;
     uint32_t cur_b = b;
@@ -4142,7 +4150,7 @@ static bool find_later_use(const BorrowCk *bc, uint32_t b, int i, const uint64_t
     for (;;) {
         const MirBasicBlock *bb = &bc->body->blocks[cur_b];
         for (int k = start; k < bb->stmt_count && !found; k++) {
-            memset(uses, 0, sizeof(uses));
+            memset(uses, 0, sw * sizeof(uint64_t));
             stmt_uses(bc, &bb->stmts[k], uses);
             for (uint32_t w = 0; w < sw; w++) {
                 if (uses[w] & holders[w]) {
@@ -4153,7 +4161,7 @@ static bool find_later_use(const BorrowCk *bc, uint32_t b, int i, const uint64_t
             }
         }
         if (!found) {
-            memset(uses, 0, sizeof(uses));
+            memset(uses, 0, sw * sizeof(uint64_t));
             term_uses(bc, &bb->terminator, uses);
             for (uint32_t w = 0; w < sw && !found; w++) {
                 if (uses[w] & holders[w]) {
@@ -4342,8 +4350,8 @@ static void borrow_check_stmt(BorrowCk *bc, uint32_t b, int i, const SlotInfo *s
     if (bc->n_loans == 0) return;
 
     uint32_t sw = bc->sw;
-    uint64_t defs[sw], holders[sw];
-    memset(defs, 0, sizeof(defs));
+    uint64_t *defs = SCRATCH(bc, SCRATCH_DEFS), *holders = SCRATCH(bc, SCRATCH_HOLDERS);
+    memset(defs, 0, sw * sizeof(uint64_t));
     stmt_defs(bc, st, defs);
 
     if (st->kind == MIR_STMT_STORAGE_DEAD) {
@@ -5906,8 +5914,8 @@ static bool const_int(MirOperand op, long long *v) {
 
 // Per local: an integer that is never negative, because it is only ever set to a constant that
 // is not, or counted up: `for (int i = 0; i < n; i++)`. Only `int` and wider ones, whose
-// overflow is undefined; a `short` wraps around to below 0. (Not inlined, as `links_on_edge`.)
-__attribute__((noinline)) static bool *find_never_negative(const MirBody *body, const SlotTable *t,
+// overflow is undefined; a `short` wraps around to below 0.
+static bool *find_never_negative(const MirBody *body, const SlotTable *t,
                                                            const bool *is_exposed) {
     bool *out = calloc(t->n_locals + 1, sizeof(bool));
     for (uint32_t l = 0; l < t->n_locals; l++) {
@@ -6151,8 +6159,8 @@ static bool is_dead_end(const MirBody *body, MirBlockId b) {
     return false;
 }
 
-// `ztests` and `n_ztests` get each block's tests of integers. (Not inlined, as `links_on_edge`.)
-__attribute__((noinline)) static LinkedSlots find_linked_slots(const CheckCtx *cx, ZeroTest (*ztests)[MAX_ZERO_TESTS], int *n_ztests) {
+// `ztests` and `n_ztests` get each block's tests of integers.
+static LinkedSlots find_linked_slots(const CheckCtx *cx, ZeroTest (*ztests)[MAX_ZERO_TESTS], int *n_ztests) {
     LinkedSlots out = { .body = cx->body };
     for (uint32_t b = 0; b < cx->body->block_count; b++) {
         const MirBasicBlock *bb = &cx->body->blocks[b];
@@ -6348,9 +6356,8 @@ static void apply_links(const LinkedSlots *ls, const NullLinks *links, SlotInfo 
 }
 
 // Updates `dst_in`, what holds where an edge leads, with what holds on the edge, given the tests
-// that decide it. Returns whether that changed `dst_in`. (Not inlined: `mir_check_body` would
-// then be too large for gcc to inline the small functions its loop calls.)
-__attribute__((noinline)) static bool links_on_edge(const LinkedSlots *ls, const NullLinks *links, SlotInfo *edge,
+// that decide it. Returns whether that changed `dst_in`.
+static bool links_on_edge(const LinkedSlots *ls, const NullLinks *links, SlotInfo *edge,
                                                     const NullTest *tests, int n_tests, const ZeroTest *ztests,
                                                     int n_ztests, bool then_edge, NullLinks *dst_in) {
     apply_links(ls, links, edge, tests, n_tests, then_edge);
@@ -6383,15 +6390,14 @@ static bool *find_exposed_slots(const MirBody *body, const SlotTable *t, uint32_
 }
 
 // Final diagnostic pass over `cx->body`, from the converged states `in_state` (`n_slots` per
-// block). (Not inlined: `mir_check_body` would then be too large for gcc to inline the small
-// functions its loop calls.)
-__attribute__((noinline)) static void report_body(const MirModule *mir, CheckCtx *cx, const SlotInfo *in_state,
+// block).
+static void report_body(const MirModule *mir, CheckCtx *cx, const SlotInfo *in_state,
                                                   uint32_t n_slots) {
     const MirBody *body = cx->body;
     BorrowCk *bc = borrow_ck_new(body, cx->t, mir->flows, cx->diag);
+    SlotInfo *cur = malloc(n_slots * sizeof(SlotInfo));
     for (uint32_t b = 0; b < body->block_count; b++) {
-        SlotInfo cur[n_slots];
-        memcpy(cur, &in_state[(size_t)b * n_slots], sizeof(cur));
+        memcpy(cur, &in_state[(size_t)b * n_slots], n_slots * sizeof(SlotInfo));
         borrow_begin_block(bc, b);
 
         const MirBasicBlock *bb = &body->blocks[b];
@@ -6399,10 +6405,11 @@ __attribute__((noinline)) static void report_body(const MirModule *mir, CheckCtx
             borrow_check_stmt(bc, b, s, cur);
             check_global_store(cx, cur, b, s);
             transfer_with_globals(cx, cur, &bb->stmts[s]);
-            if (stmt_is_noreturn(&bb->stmts[s])) memset(cur, 0, sizeof(cur));
+            if (stmt_is_noreturn(&bb->stmts[s])) memset(cur, 0, n_slots * sizeof(SlotInfo));
         }
         check_terminator(cx, cur, &bb->terminator);
     }
+    free(cur);
     borrow_ck_free(bc);
 }
 
@@ -6515,7 +6522,8 @@ static void mir_check_body(const MirModule *mir, const MirBody *body, DiagEngine
     }
     // Each block's state at its start. What leaves a block goes into its successors' at once,
     // so the iteration ends when no block's start changes.
-    SlotInfo (*in_state)[n_slots]  = calloc(n_blocks, sizeof(*in_state));
+    SlotInfo *in_state = calloc((size_t)n_blocks * n_slots, sizeof(SlotInfo));   // n_slots per block
+    SlotInfo *cur = malloc(n_slots * sizeof(SlotInfo)), *edge = malloc(n_slots * sizeof(SlotInfo));
 
     // Entry block `bb0`: parameters, aggregates and struct fields start INIT, scalars UNINIT
     for (uint32_t l = 0; l < n_slots; l++) {
@@ -6525,12 +6533,12 @@ static void mir_check_body(const MirModule *mir, const MirBody *body, DiagEngine
             bool is_aggregate = ty && (ty->kind == HIR_TY_ARRAY || ty->kind == HIR_TY_STRUCT);
             init = body->locals[l].is_param || is_aggregate;
         }
-        in_state[0][l].state = init ? STATE_INIT : STATE_UNINIT;
+        in_state[l].state = init ? STATE_INIT : STATE_UNINIT;
         if (l >= table.n_slots) {
             // Not null if it is so at every call of the function
             uint32_t id = global_ptrs[l - table.n_slots].id;
             bool set = id != NO_GLOBAL && bit_get(facts->entry + (size_t)body_index * facts->words, id);
-            in_state[0][l].null = set ? NULL_NONNULL : NULL_MAYBE;
+            in_state[l].null = set ? NULL_NONNULL : NULL_MAYBE;
         }
     }
 
@@ -6540,15 +6548,14 @@ static void mir_check_body(const MirModule *mir, const MirBody *body, DiagEngine
         changed = false;
 
         for (uint32_t b = 0; b < n_blocks; b++) {
-            SlotInfo cur[n_slots];
-            memcpy(cur, in_state[b], sizeof(cur));
+            memcpy(cur, in_state + (size_t)b * n_slots, n_slots * sizeof(SlotInfo));
 
             const MirBasicBlock *bb = &body->blocks[b];
             if (links_in) links = links_in[b];
             for (int s = 0; s < bb->stmt_count; s++) {
                 transfer_with_globals(&cx, cur, &bb->stmts[s]);
                 if (links_in) links_transfer(&linked, &links, &table, cur, &bb->stmts[s]);
-                if (stmt_is_noreturn(&bb->stmts[s])) memset(cur, 0, sizeof(cur));
+                if (stmt_is_noreturn(&bb->stmts[s])) memset(cur, 0, n_slots * sizeof(SlotInfo));
             }
 
             // Propagate the state at the end of the block into its successors
@@ -6566,18 +6573,17 @@ static void mir_check_body(const MirModule *mir, const MirBody *body, DiagEngine
 
             for (int k = 0; k < succ_count; k++) {
                 MirBlockId dst = succs[k];
-                SlotInfo edge[n_slots];
-                memcpy(edge, cur, sizeof(edge));
+                memcpy(edge, cur, n_slots * sizeof(SlotInfo));
                 if (n_tests > 0 && !apply_null_tests(&cx, edge, tests, n_tests, k == 0, bb->terminator.span)) continue;
                 if (links_in && edge[0].state != STATE_BOTTOM &&
                     links_on_edge(&linked, &links, edge, tests, n_tests, ztests[b], n_ztests[b], k == 0, &links_in[dst])) {
                     changed = true;
                 }
                 for (uint32_t l = 0; l < n_slots; l++) {
-                    if (memcmp(&edge[l], &in_state[dst][l], sizeof(SlotInfo)) == 0) continue;   // Most of them
-                    SlotInfo joined = join_slot(in_state[dst][l], edge[l]);
-                    if (memcmp(&joined, &in_state[dst][l], sizeof(SlotInfo)) != 0) {
-                        in_state[dst][l] = joined;
+                    if (memcmp(&edge[l], &in_state[(size_t)dst * n_slots + l], sizeof(SlotInfo)) == 0) continue;   // Most of them
+                    SlotInfo joined = join_slot(in_state[(size_t)dst * n_slots + l], edge[l]);
+                    if (memcmp(&joined, &in_state[(size_t)dst * n_slots + l], sizeof(SlotInfo)) != 0) {
+                        in_state[(size_t)dst * n_slots + l] = joined;
                         changed = true;
                     }
                 }
@@ -6587,10 +6593,12 @@ static void mir_check_body(const MirModule *mir, const MirBody *body, DiagEngine
 
     if (never_null_out || summary) {
         for (uint32_t b = 0; b < n_blocks; b++) {
-            if (never_null_out) forget_block_stores(&cx, never_null_out, in_state[b], &body->blocks[b]);
-            else summarize_block(&cx, in_state[b], &body->blocks[b], summary);
+            if (never_null_out) forget_block_stores(&cx, never_null_out, in_state + (size_t)b * n_slots, &body->blocks[b]);
+            else summarize_block(&cx, in_state + (size_t)b * n_slots, &body->blocks[b], summary);
         }
         free(in_state);
+        free(cur);
+        free(edge);
         free(spans.spans);
         free(spans.slots);
         free(cx.reported);
@@ -6606,8 +6614,10 @@ static void mir_check_body(const MirModule *mir, const MirBody *body, DiagEngine
     }
 
     cx.emit_errors = true;
-    report_body(mir, &cx, &in_state[0][0], n_slots);
+    report_body(mir, &cx, in_state, n_slots);
     free(in_state);
+    free(cur);
+    free(edge);
     free(spans.spans);
     free(spans.slots);
     free(cx.reported);
@@ -7690,12 +7700,16 @@ static void elaborate_drops_body(MirBody *body, Arena *arena, StringInterner *in
     const SlotTable *t = &table;
     uint32_t n_slots = table.n_slots;
 
-    OwnershipState (*in_own)[n_slots]  = calloc(orig_blocks, sizeof(*in_own));
-    OwnershipState (*out_own)[n_slots] = calloc(orig_blocks, sizeof(*out_own));
+    // Per block, `n_slots` states each
+    OwnershipState *in_own = calloc((size_t)orig_blocks * n_slots, sizeof(OwnershipState));
+    OwnershipState *out_own = calloc((size_t)orig_blocks * n_slots, sizeof(OwnershipState));
+    OwnershipState *cur = malloc(n_slots * sizeof(OwnershipState));
+    size_t row = n_slots * sizeof(OwnershipState);
+    #define OWN_ROW(states, b) ((states) + (size_t)(b) * n_slots)
     MirLocalId *drop_flags = malloc(sizeof(MirLocalId) * n_slots);
     for (uint32_t s = 0; s < n_slots; s++) {
         drop_flags[s] = UINT32_MAX;
-        in_own[0][s] = OWN_NONE;
+        in_own[s] = OWN_NONE;
     }
 
     HirType *int_ty = ARENA_NEW(arena, HirType);
@@ -7710,17 +7724,16 @@ static void elaborate_drops_body(MirBody *body, Arena *arena, StringInterner *in
     while (changed) {
         changed = false;
         for (uint32_t b = 0; b < orig_blocks; b++) {
-            if (in_own[b][0] == OWN_BOTTOM) continue;  // Not (yet) reachable
-            OwnershipState cur[n_slots];
-            memcpy(cur, in_own[b], sizeof(cur));
+            if (OWN_ROW(in_own, b)[0] == OWN_BOTTOM) continue;  // Not (yet) reachable
+            memcpy(cur, OWN_ROW(in_own, b), row);
 
             const MirBasicBlock *bb = &body->blocks[b];
             for (int s = 0; s < bb->stmt_count; s++) {
                 drop_transfer_stmt(&dc, cur, bb->stmts[s]);
             }
 
-            if (memcmp(cur, out_own[b], sizeof(cur)) != 0) {
-                memcpy(out_own[b], cur, sizeof(cur));
+            if (memcmp(cur, OWN_ROW(out_own, b), row) != 0) {
+                memcpy(OWN_ROW(out_own, b), cur, row);
                 changed = true;
             }
 
@@ -7736,9 +7749,9 @@ static void elaborate_drops_body(MirBody *body, Arena *arena, StringInterner *in
             for (int k = 0; k < sc; k++) {
                 MirBlockId dst = succs[k];
                 for (uint32_t s = 0; s < n_slots; s++) {
-                    OwnershipState joined = join_ownership(in_own[dst][s], out_own[b][s]);
-                    if (joined != in_own[dst][s]) {
-                        in_own[dst][s] = joined;
+                    OwnershipState joined = join_ownership(OWN_ROW(in_own, dst)[s], OWN_ROW(out_own, b)[s]);
+                    if (joined != OWN_ROW(in_own, dst)[s]) {
+                        OWN_ROW(in_own, dst)[s] = joined;
                         changed = true;
                     }
                 }
@@ -7757,9 +7770,8 @@ static void elaborate_drops_body(MirBody *body, Arena *arena, StringInterner *in
     // StorageDead, or when it is copied to another slot
     dc.flag_alloc = &builder;
     for (uint32_t b = 0; b < orig_blocks; b++) {
-        if (in_own[b][0] == OWN_BOTTOM) continue;
-        OwnershipState cur[n_slots];
-        memcpy(cur, in_own[b], sizeof(cur));
+        if (OWN_ROW(in_own, b)[0] == OWN_BOTTOM) continue;
+        memcpy(cur, OWN_ROW(in_own, b), row);
         const MirBasicBlock *bb = &body->blocks[b];
         for (int s = 0; s < bb->stmt_count; s++) {
             MirStmt st = bb->stmts[s];
@@ -7780,8 +7792,7 @@ static void elaborate_drops_body(MirBody *body, Arena *arena, StringInterner *in
 
     // Step 3: Rewrite each original block to maintain drop flags & inject free()
     for (uint32_t b = 0; b < orig_blocks; b++) {
-        OwnershipState cur[n_slots];
-        memcpy(cur, in_own[b], sizeof(cur));
+        memcpy(cur, OWN_ROW(in_own, b), row);
 
         MirBasicBlock *bb = &body->blocks[b];
         MirStmt *old_stmts = bb->stmts;
@@ -7809,7 +7820,7 @@ static void elaborate_drops_body(MirBody *body, Arena *arena, StringInterner *in
             dc.b = NULL;
         }
 
-        bool reachable = in_own[b][0] != OWN_BOTTOM;
+        bool reachable = OWN_ROW(in_own, b)[0] != OWN_BOTTOM;
         for (int s = 0; s < old_count; s++) {
             MirStmt st = old_stmts[s];
 
@@ -7839,8 +7850,10 @@ static void elaborate_drops_body(MirBody *body, Arena *arena, StringInterner *in
         mir_terminate(&builder, old_term);
     }
 
+    #undef OWN_ROW
     free(in_own);
     free(out_own);
+    free(cur);
     free(drop_flags);
     slot_table_free(&table);
 }

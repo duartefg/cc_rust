@@ -1,5 +1,5 @@
 CC       := gcc
-CFLAGS   := -Wall -Wextra -std=c11 -g -O1 -fsanitize=address,undefined -pthread -Iinclude
+CFLAGS   := -std=c11 -pedantic-errors -Wall -Wextra -Wvla -g -O1 -fsanitize=address,undefined -pthread -Iinclude
 DEPFLAGS := -MMD -MP
 
 SRC_DIR  := src

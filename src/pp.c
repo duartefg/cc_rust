@@ -14,8 +14,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/stat.h>
 #include <time.h>
+#include "platform.h"
 
 // Stands for the compiler's own headers in the include search list
 static const char BUILTIN_DIR[] = "<built-in>";
@@ -114,7 +114,7 @@ static const char PREDEFINED[] =
 // 1. Helpers
 // ============================================================================
 
-__attribute__((format(printf, 2, 3), nonnull(2)))
+PRINTF_LIKE(2, 3)
 static const char *pp_format(Preprocessor *pp, const char *format, ...) {
     va_list ap;
     va_start(ap, format);
@@ -167,8 +167,7 @@ static Token token_with_text(Preprocessor *pp, Token like, TokenType type, const
 }
 
 static char *read_file_into_arena(Arena *arena, const char *path) {
-    struct stat st;
-    if (stat(path, &st) != 0 || !S_ISREG(st.st_mode)) return NULL;
+    if (!platform_is_file(path)) return NULL;
     FILE *f = fopen(path, "rb");
     if (!f) return NULL;
 
@@ -1824,8 +1823,7 @@ static void pp_start(Preprocessor *pp) {
         "/usr/local/include", "/usr/include/x86_64-linux-gnu", "/usr/include",
     };
     for (size_t i = 0; i < sizeof(system_dirs) / sizeof(system_dirs[0]); i++) {
-        struct stat st;
-        if (stat(system_dirs[i], &st) == 0 && S_ISDIR(st.st_mode)) {
+        if (platform_is_dir(system_dirs[i])) {
             ARENA_VEC_PUSH(pp->arena, pp->include_dirs, InternedStr) = intern_cstr(pp->interner, system_dirs[i]);
         }
     }

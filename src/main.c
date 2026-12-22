@@ -2,8 +2,6 @@
 #include <stdlib.h>
 #include <stdbool.h>
 #include <string.h>
-#include <unistd.h>
-#include <pthread.h>
 #include "arena.h"
 #include "lexer.h"
 #include "pp.h"
@@ -12,6 +10,7 @@
 #include "hir.h"
 #include "mir.h"
 #include "codegen.h"
+#include "platform.h"
 
 typedef struct {
     const char *input_file;
@@ -167,7 +166,7 @@ static int compile(int argc, char **argv) {
     interner_init(&interner, 256);
 
     DiagEngine diag;
-    bool use_color = !opts.no_color && isatty(STDERR_FILENO);
+    bool use_color = !opts.no_color && platform_stderr_is_terminal();
     diag_init(&diag, use_color);
 
     char *source = read_source_file(&ast_arena, opts.input_file);
@@ -247,7 +246,7 @@ static int compile(int argc, char **argv) {
         }
     } else {
         char tmp_asm[256];
-        snprintf(tmp_asm, sizeof(tmp_asm), "/tmp/cc_rust_%d.s", getpid());
+        snprintf(tmp_asm, sizeof(tmp_asm), "/tmp/cc_rust_%lu.s", platform_process_id());
 
         if (!codegen_emit_x86_64(mir, tmp_asm)) {
             diag.error_count++;
@@ -292,24 +291,16 @@ typedef struct {
     int status;
 } CompileJob;
 
-static void *compile_thread(void *arg) {
+static void compile_job(void *arg) {
     CompileJob *job = arg;
     job->status = compile(job->argc, job->argv);
-    return NULL;
 }
 
 int main(int argc, char **argv) {
     CompileJob job = { argc, argv, 1 };
-    pthread_attr_t attr;
-    pthread_t thread;
-    bool started = pthread_attr_init(&attr) == 0 &&
-                   pthread_attr_setstacksize(&attr, COMPILER_STACK_SIZE) == 0 &&
-                   pthread_create(&thread, &attr, compile_thread, &job) == 0;
-    if (!started) {
+    if (!platform_run_with_stack(compile_job, &job, COMPILER_STACK_SIZE)) {
         // No large stack available: compile on the main stack, as deep as it allows
-        return compile(argc, argv);
+        compile_job(&job);
     }
-    pthread_join(thread, NULL);
-    pthread_attr_destroy(&attr);
     return job.status;
 }
