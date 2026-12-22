@@ -3,6 +3,11 @@
 #include <stdlib.h>
 #include <string.h>
 
+_Noreturn void out_of_memory(void) {
+    fputs("cc_rust: out of memory\n", stderr);
+    exit(1);
+}
+
 void arena_init(Arena *arena, size_t block_size) {
     arena->head = NULL;
     arena->default_block_size = block_size > 0 ? block_size : ARENA_DEFAULT_BLOCK_SIZE;
@@ -24,19 +29,15 @@ void *arena_alloc_aligned(Arena *arena, size_t size, size_t align) {
         size_t cap = arena->default_block_size;
         if (size + align > cap) cap = size + align;
 
-        ArenaBlock *new_block = malloc(sizeof(ArenaBlock) + cap);
-        if (!new_block) {
-            fprintf(stderr, "Fatal: Out of memory in arena_alloc\n");
-            exit(1);
-        }
+        ArenaBlock *new_block = xmalloc(sizeof(ArenaBlock) + cap);
 
         new_block->capacity = cap;
         new_block->used = 0;
         new_block->next = arena->head;
-        arena->head = new_block;
+        arena->head = new_block;   // The arena owns it now
         arena->total_allocated += cap;
 
-        block = new_block;
+        block = arena->head;
         aligned_offset = 0;
     }
 
@@ -93,7 +94,7 @@ void interner_init(StringInterner *interner, size_t initial_capacity) {
     size_t cap = 64;
     while (cap < initial_capacity) cap *= 2;
 
-    interner->entries = calloc(cap, sizeof(InternEntry));
+    interner->entries = xcalloc(cap, sizeof(InternEntry));
     interner->capacity = cap;
     interner->count = 0;
     arena_init(&interner->str_arena, ARENA_DEFAULT_BLOCK_SIZE);
@@ -101,7 +102,7 @@ void interner_init(StringInterner *interner, size_t initial_capacity) {
 
 static void interner_grow(StringInterner *interner) {
     size_t new_cap = interner->capacity * 2;
-    InternEntry *new_entries = calloc(new_cap, sizeof(InternEntry));
+    InternEntry *new_entries = xcalloc(new_cap, sizeof(InternEntry));
     size_t mask = new_cap - 1;
 
     for (size_t i = 0; i < interner->capacity; i++) {

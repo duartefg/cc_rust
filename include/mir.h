@@ -88,6 +88,8 @@ typedef struct {
             int atomic_op;         // A HirAtomicOp: codegen expands the built-in
             bool calls_back;       // A library function that may run code of the program that it
                                    // is not given, as `raise` runs a signal handler
+            bool allocates;        // A function of the file that returns new memory, as `malloc`
+                                   // does (see find_allocators)
         } call;
     };
 } MirRvalue;
@@ -201,7 +203,7 @@ typedef struct {
     int global_count;
     const HirAlias *aliases;
     int alias_count;
-    const struct ResultFlows *flows;   // What functions do with their pointer parameters
+    struct ResultFlows *flows;   // What functions do with their pointer parameters
 } MirModule;
 
 // ============================================================================

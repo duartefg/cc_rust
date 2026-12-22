@@ -197,8 +197,8 @@ static void find_members(Ctx *cx) {
 // ---- States ----
 
 static State new_state(const MirBody *body) {
-    return (State){ .holds = calloc((size_t)body->local_count + 1, sizeof(uint64_t)),
-                    .stale = calloc((size_t)body->local_count + 1, sizeof(uint8_t)) };
+    return (State){ .holds = xcalloc((size_t)body->local_count + 1, sizeof(uint64_t)),
+                    .stale = xcalloc((size_t)body->local_count + 1, sizeof(uint8_t)) };
 }
 
 static void free_state(State *st) {
@@ -624,14 +624,14 @@ static Summary check_body(const MirModule *mir, const Summary *summaries, const 
     Ctx cx = { .mir = mir, .summaries = summaries, .body = body };
     Summary out = {0};
     out.stores_little = find_stored(&cx, &out);
-    cx.same_as = malloc(((size_t)locals + 1) * sizeof(MirLocalId));
-    cx.in_memory = calloc((size_t)locals + 1, sizeof(bool));
-    cx.sets = calloc((size_t)locals + 1, sizeof(int));
-    cx.reported = calloc((size_t)locals + 1, sizeof(bool));
+    cx.same_as = xmalloc(((size_t)locals + 1) * sizeof(MirLocalId));
+    cx.in_memory = xcalloc((size_t)locals + 1, sizeof(bool));
+    cx.sets = xcalloc((size_t)locals + 1, sizeof(int));
+    cx.reported = xcalloc((size_t)locals + 1, sizeof(bool));
     find_members(&cx);
 
     if (cx.member_count > 0) {
-        State *in = malloc(n * sizeof(State)), cur = new_state(body), edge = new_state(body);
+        State *in = xmalloc(n * sizeof(State)), cur = new_state(body), edge = new_state(body);
         for (uint32_t b = 0; b < n; b++) in[b] = new_state(body);
         in[0].is_reached = true;
         in[0].original = ~(uint64_t)0;
@@ -716,7 +716,7 @@ static bool same_members(const ParamMembers *a, const ParamMembers *b) {
 }
 
 void mir_check_freed_members(const MirModule *mir, DiagEngine *diag) {
-    Summary *summaries = calloc((size_t)mir->body_count + 1, sizeof(Summary));
+    Summary *summaries = xcalloc((size_t)mir->body_count + 1, sizeof(Summary));
     // A function may call others that come later. A few rounds are enough for real programs,
     // and with less known, less is reported.
     bool changed = true;

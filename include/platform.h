@@ -8,9 +8,9 @@
 #include <stddef.h>
 
 // Has gcc and clang check the calls of a printf-like function, whose format is parameter
-// `fmt` and whose values start at parameter `first`; other compilers skip the check
+// `fmt`, never null, and whose values start at parameter `first`; other compilers skip the check
 #if defined(__GNUC__)
-#define PRINTF_LIKE(fmt, first) __attribute__((format(printf, fmt, first)))
+#define PRINTF_LIKE(fmt, first) __attribute__((format(printf, fmt, first), nonnull(fmt)))
 #else
 #define PRINTF_LIKE(fmt, first)
 #endif

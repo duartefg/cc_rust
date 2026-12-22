@@ -25,7 +25,7 @@ void diag_register_source(DiagEngine *diag, InternedStr filename, const char *so
     }
     if (diag->file_count == diag->file_cap) {
         int cap = diag->file_cap ? diag->file_cap * 2 : 32;
-        SourceFile *grown = realloc(diag->files, sizeof(SourceFile) * (size_t)cap);
+        SourceFile *grown = xrealloc(diag->files, sizeof(SourceFile) * (size_t)cap);
         if (!grown) return;   // Diagnostics for this file will lack a source snippet
         diag->files = grown;
         diag->file_cap = cap;

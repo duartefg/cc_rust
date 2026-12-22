@@ -208,7 +208,7 @@ static bool is_pure(const MirBody *body, const MirRvalue *rhs) {
 }
 
 static void optimize_body(MirBody *body) {
-    LocalInfo *info = calloc((size_t)body->local_count + 1, sizeof(LocalInfo));
+    LocalInfo *info = xcalloc((size_t)body->local_count + 1, sizeof(LocalInfo));
     count_uses(body, info);
 
     // One constant may make another, so go on until there are no new ones

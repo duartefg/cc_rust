@@ -10,7 +10,8 @@ int *make_box(int val) {
 }
 
 int process(int flag) {
-    int *a = make_box(10); // Doesn't even need to be malloc directly if tracked, or use malloc:
+    int *a = make_box(10); // Owned, as if from malloc: make_box returns new memory, or null
+    if (!a) return 1;
     int *b = malloc(4);
     if (!b) return 1;
     *b = 25;

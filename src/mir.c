@@ -1706,6 +1706,8 @@ static void lower_stmt(MirBuilder *b, const HirStmt *stmt) {
 
 static void infer_borrowed_args(MirModule *mir, Arena *arena);
 static bool is_malloc_call(MirRvalue rhs);
+struct ResultFlows;
+static bool allocator_is_nonnull(const struct ResultFlows *flows, const MirRvalue *call);
 static bool is_free_call(MirRvalue rhs);
 
 // Library functions that may run code of the program that they are not given as an argument:
@@ -1886,13 +1888,13 @@ static void slot_table_add_fields(SlotTable *t, const HirType *ty, size_t base, 
         const HirField *f = &def->fields[i];
         const char *name = f->name ? f->name : "";   // An anonymous member adds no name
         size_t len = strlen(prefix) + strlen(name) + 2;
-        char *path = malloc(len);
+        char *path = xmalloc(len);
         snprintf(path, len, "%s%s%s", prefix, f->name ? "." : "", name);
         if (f->type && f->type->kind == HIR_TY_POINTER) {
             if (t->n_slots == t->cap) {
                 t->cap *= 2;
-                t->field = realloc(t->field, sizeof(HirField) * t->cap);
-                t->name = realloc(t->name, sizeof(char *) * t->cap);
+                t->field = xrealloc(t->field, sizeof(HirField) * t->cap);
+                t->name = xrealloc(t->name, sizeof(char *) * t->cap);
             }
             uint32_t s = t->n_slots++;
             t->field[s] = *f;
@@ -1910,10 +1912,10 @@ static SlotTable slot_table_build(const MirBody *body) {
     t.n_locals = body->local_count;
     t.n_slots = t.n_locals;
     t.cap = t.n_locals + 8;
-    t.field = calloc(t.cap, sizeof(HirField));
-    t.name = calloc(t.cap, sizeof(char *));
-    t.first = calloc(t.n_locals ? t.n_locals : 1, sizeof(uint32_t));
-    t.count = calloc(t.n_locals ? t.n_locals : 1, sizeof(uint32_t));
+    t.field = xcalloc(t.cap, sizeof(HirField));
+    t.name = xcalloc(t.cap, sizeof(char *));
+    t.first = xcalloc(t.n_locals ? t.n_locals : 1, sizeof(uint32_t));
+    t.count = xcalloc(t.n_locals ? t.n_locals : 1, sizeof(uint32_t));
     for (uint32_t l = 0; l < t.n_locals; l++) {
         t.first[l] = t.n_slots;
         slot_table_add_fields(&t, body->locals[l].type, 0, body->locals[l].name);
@@ -2033,6 +2035,8 @@ typedef struct {
     uint64_t reached;    // The result may point into these, or into what they lead to
     bool is_loaded;      // The result may be a pointer read from memory
     bool may_free;       // It may free memory, or call a function that does
+    bool allocates;      // It returns new memory, see find_allocators
+    bool nonnull;        // An allocator whose result is never null, see find_allocator_nulls
 } ResultFlow;
 
 // A pointer in a global variable, `offset` bytes from its start
@@ -2167,7 +2171,7 @@ static uint32_t span_id(SpanTable *t, Span sp) {
     if (!t || !sp.file) return 0;
     if (2 * (t->count + 1) >= t->n_slots) {   // Grow, at most half full
         uint32_t n = t->n_slots ? 2 * t->n_slots : 256;
-        uint32_t *slots = calloc(n, sizeof(uint32_t));
+        uint32_t *slots = xcalloc(n, sizeof(uint32_t));
         for (uint32_t id = 1; id < t->count + 1 && t->count; id++) {
             uint32_t k = hash_span(&t->spans[id]) & (n - 1);
             while (slots[k]) k = (k + 1) & (n - 1);
@@ -2183,7 +2187,7 @@ static uint32_t span_id(SpanTable *t, Span sp) {
     }
     if (t->count + 2 > t->cap) {
         t->cap = t->cap ? 2 * t->cap : 256;
-        t->spans = realloc(t->spans, t->cap * sizeof(Span));
+        t->spans = xrealloc(t->spans, t->cap * sizeof(Span));
     }
     uint32_t id = ++t->count;
     t->spans[id] = sp;
@@ -2646,7 +2650,7 @@ static void null_transfer(const CheckCtx *cx, const SlotInfo *slots, SlotInfo *f
             if (slot_is_pointer(cx->body, t, dst)) set_null(cx, fresh, dst, span);
             return;
         case MIR_RV_CALL:
-            if (is_alloc_func(rhs->call.func_name)) {
+            if (is_alloc_func(rhs->call.func_name) || (rhs->call.allocates && !allocator_is_nonnull(cx->flows, rhs))) {
                 fresh->null = NULL_MAYBE;
                 fresh->null_span = span_id(cx->spans, span);
                 fresh->null_fn = rhs->call.func_name;
@@ -2712,6 +2716,12 @@ static const ResultFlow *find_flow(const ResultFlows *flows, const MirRvalue *ca
         if (flows->items[i].body->name == call->call.func_name) return &flows->items[i];
     }
     return NULL;
+}
+
+// Whether `call`, of an allocator, never returns null
+static bool allocator_is_nonnull(const ResultFlows *flows, const MirRvalue *call) {
+    const ResultFlow *flow = find_flow(flows, call);
+    return flow && flow->nonnull;
 }
 
 // The index of the called function in `borrowing_libc`, or -1
@@ -3178,9 +3188,7 @@ static void transfer_stmt(const CheckCtx *cx, SlotInfo *slots, const MirStmt *st
                 if (has_moved) slot_give_to(cx, slots, src, dst, span);
             }
         }
-    } else if (rhs.kind == MIR_RV_CALL &&
-               (strcmp(rhs.call.func_name, "malloc") == 0 ||
-                strcmp(rhs.call.func_name, "calloc") == 0)) {
+    } else if (is_malloc_call(rhs)) {
         fresh.prov = PROV_HEAP;
     }
     MirLocalId target;
@@ -3612,7 +3620,7 @@ enum { SCRATCH_LIVE, SCRATCH_LIVE_DEFS, SCRATCH_USES, SCRATCH_DEFS, SCRATCH_HOLD
 
 static void compute_liveness(BorrowCk *bc) {
     uint32_t sw = bc->sw, nb = bc->n_blocks;
-    uint64_t *live_in = calloc((size_t)nb * sw, sizeof(uint64_t));
+    uint64_t *live_in = xcalloc((size_t)nb * sw, sizeof(uint64_t));
     uint64_t *live = SCRATCH(bc, SCRATCH_LIVE), *defs = SCRATCH(bc, SCRATCH_LIVE_DEFS);
     size_t set_size = sw * sizeof(uint64_t);
 
@@ -3845,7 +3853,7 @@ static void holds_transfer(const BorrowCk *bc, uint64_t *H, const MirStmt *st, i
 static void compute_holds(BorrowCk *bc) {
     uint32_t nb = bc->n_blocks;
     size_t block_words = (size_t)bc->n_rows * bc->lw;
-    uint64_t *H = malloc(block_words * sizeof(uint64_t));
+    uint64_t *H = xmalloc(block_words * sizeof(uint64_t));
     bool changed = true;
     while (changed) {
         changed = false;
@@ -3873,7 +3881,7 @@ static void compute_holds(BorrowCk *bc) {
 }
 
 static BorrowCk *borrow_ck_new(const MirBody *body, const SlotTable *t, const ResultFlows *flows, DiagEngine *diag) {
-    BorrowCk *bc = calloc(1, sizeof(BorrowCk));
+    BorrowCk *bc = xcalloc(1, sizeof(BorrowCk));
     bc->body = body;
     bc->t = t;
     bc->flows = flows;
@@ -3881,22 +3889,22 @@ static BorrowCk *borrow_ck_new(const MirBody *body, const SlotTable *t, const Re
     bc->n_slots = t->n_slots;
     bc->n_blocks = body->block_count;
     bc->sw = (t->n_slots + 63) / 64;
-    bc->slot_sets = calloc((size_t)bc->sw * 5 + 1, sizeof(uint64_t));
+    bc->slot_sets = xcalloc((size_t)bc->sw * 5 + 1, sizeof(uint64_t));
 
-    bc->temp_use = calloc((size_t)t->n_locals + 1, sizeof(uint8_t));
+    bc->temp_use = xcalloc((size_t)t->n_locals + 1, sizeof(uint8_t));
     find_temp_uses(bc);
-    bc->borrow_src = malloc(sizeof(uint32_t) * t->n_locals);
+    bc->borrow_src = xmalloc(sizeof(uint32_t) * t->n_locals);
     for (uint32_t l = 0; l < t->n_locals; l++) bc->borrow_src[l] = NO_SLOT;
 
     uint32_t cap = 16;
-    bc->loans = malloc(sizeof(Loan) * cap);
-    bc->loan_at = calloc(bc->n_blocks, sizeof(int32_t *));
-    bc->live_after = calloc(bc->n_blocks, sizeof(uint64_t *));
+    bc->loans = xmalloc(sizeof(Loan) * cap);
+    bc->loan_at = xcalloc(bc->n_blocks, sizeof(int32_t *));
+    bc->live_after = xcalloc(bc->n_blocks, sizeof(uint64_t *));
     for (uint32_t b = 0; b < bc->n_blocks; b++) {
         const MirBasicBlock *bb = &body->blocks[b];
         int n = bb->stmt_count;
-        bc->loan_at[b] = malloc(sizeof(int32_t) * (n ? n : 1));
-        bc->live_after[b] = calloc((size_t)(n ? n : 1) * bc->sw, sizeof(uint64_t));
+        bc->loan_at[b] = xmalloc(sizeof(int32_t) * (n ? n : 1));
+        bc->live_after[b] = xcalloc((size_t)(n ? n : 1) * bc->sw, sizeof(uint64_t));
         for (int i = 0; i < n; i++) {
             const MirStmt *st = &bb->stmts[i];
             // Borrow temps (`_b = s.buf` for `*s.buf`) are assigned exactly once
@@ -3915,7 +3923,7 @@ static BorrowCk *borrow_ck_new(const MirBody *body, const SlotTable *t, const Re
             if (stmt_creates_loan(bc, &bb->stmts[i], &loan)) {
                 if (bc->n_loans == cap) {
                     cap *= 2;
-                    bc->loans = realloc(bc->loans, sizeof(Loan) * cap);
+                    bc->loans = xrealloc(bc->loans, sizeof(Loan) * cap);
                 }
                 bc->loan_at[b][i] = (int32_t)bc->n_loans;
                 bc->loans[bc->n_loans++] = loan;
@@ -3926,22 +3934,22 @@ static BorrowCk *borrow_ck_new(const MirBody *body, const SlotTable *t, const Re
     bc->cw = (bc->n_loans + 63) / 64;
     if (bc->cw == 0) bc->cw = 1;
     bc->lw = HOLD_CLASSES * bc->cw;
-    bc->has_deref_loan = calloc(bc->n_slots ? bc->n_slots : 1, sizeof(bool));
+    bc->has_deref_loan = xcalloc(bc->n_slots ? bc->n_slots : 1, sizeof(bool));
     for (uint32_t l = 0; l < bc->n_loans; l++) {
         if (bc->loans[l].place.deref && bc->loans[l].place.key < bc->n_slots) {
             bc->has_deref_loan[bc->loans[l].place.key] = true;
         }
     }
-    bc->row = malloc(((size_t)bc->n_slots + 1) * sizeof(uint32_t));
+    bc->row = xmalloc(((size_t)bc->n_slots + 1) * sizeof(uint32_t));
     for (uint32_t s = 0; s < bc->n_slots; s++) {
         bc->row[s] = may_hold_loans(body, t, s) ? bc->n_rows++ : NO_SLOT;
     }
-    bc->untracked = calloc(bc->lw, sizeof(uint64_t));
+    bc->untracked = xcalloc(bc->lw, sizeof(uint64_t));
     size_t block_words = (size_t)bc->n_rows * bc->lw;
-    bc->hold_in = calloc(bc->n_blocks * block_words, sizeof(uint64_t));
-    bc->cur = calloc(block_words, sizeof(uint64_t));
-    bc->scratch = calloc(bc->lw, sizeof(uint64_t));
-    bc->loan_reported = calloc(bc->n_loans ? bc->n_loans : 1, sizeof(bool));
+    bc->hold_in = xcalloc(bc->n_blocks * block_words, sizeof(uint64_t));
+    bc->cur = xcalloc(block_words, sizeof(uint64_t));
+    bc->scratch = xcalloc(bc->lw, sizeof(uint64_t));
+    bc->loan_reported = xcalloc(bc->n_loans ? bc->n_loans : 1, sizeof(bool));
 
     if (bc->n_loans > 0) {
         compute_liveness(bc);
@@ -3981,7 +3989,7 @@ static void borrow_begin_block(BorrowCk *bc, uint32_t b) {
 static void add_access(AccessList *list, BorrowPlace place, AccessKind kind, const char *name) {
     if (list->count == list->cap) {
         list->cap = list->cap ? list->cap * 2 : 16;
-        list->items = realloc(list->items, sizeof(Access) * (size_t)list->cap);
+        list->items = xrealloc(list->items, sizeof(Access) * (size_t)list->cap);
         if (!list->items) {
             fprintf(stderr, "Fatal: out of memory in borrow checker\n");
             exit(1);
@@ -4139,8 +4147,8 @@ static bool access_conflicts(AccessKind kind, bool loan_mut) {
 // The first place after statement `i` of block `b` that uses a slot in `holders`
 static bool find_later_use(const BorrowCk *bc, uint32_t b, int i, const uint64_t *holders, Span *out) {
     uint32_t sw = bc->sw;
-    bool *seen = calloc(bc->n_blocks, sizeof(bool));
-    MirBlockId *queue = malloc(sizeof(MirBlockId) * (bc->n_blocks + 1));
+    bool *seen = xcalloc(bc->n_blocks, sizeof(bool));
+    MirBlockId *queue = xmalloc(sizeof(MirBlockId) * (bc->n_blocks + 1));
     int head = 0, tail = 0;
     uint64_t *uses = SCRATCH(bc, SCRATCH_USES);
     bool found = false;
@@ -4601,7 +4609,7 @@ static GlobalPtr *find_global_ptrs(const CheckCtx *cx, uint32_t *count) {
                 if (!g) continue;
                 if (n == cap) {
                     cap = cap ? cap * 2 : 8;
-                    out = realloc(out, cap * sizeof(GlobalPtr));
+                    out = xrealloc(out, cap * sizeof(GlobalPtr));
                 }
                 out[n++] = (GlobalPtr){ symbol, offset, g, places[p].field, has_union(g->type), NO_GLOBAL };
             }
@@ -4878,8 +4886,8 @@ static bool only_return_follows(const MirBasicBlock *bb, int at) {
 // `from`, still holds its address
 static bool outlives_local(const MirBody *body, MirBlockId from, int at, GlobalPlace stored, MirLocalId target) {
     bool is_main = strcmp(body->name, "main") == 0;   // The program ends with it
-    bool *seen = calloc(body->block_count, sizeof(bool));
-    MirBlockId *work = malloc((body->block_count + 1) * sizeof(MirBlockId));
+    bool *seen = xcalloc(body->block_count, sizeof(bool));
+    MirBlockId *work = xmalloc((body->block_count + 1) * sizeof(MirBlockId));
     uint32_t n = 0;
     bool found = false;
     work[n++] = from;
@@ -5007,8 +5015,8 @@ static uint64_t compute_result_flow(const ResultFlows *flows, const MirBody *bod
     if (!type_is_pointer(body->return_type)) return 0;
     uint32_t n = body->local_count;
     size_t row = n * sizeof(uint64_t);
-    uint64_t *in = calloc(body->block_count, row);
-    uint64_t *cur = malloc(row);
+    uint64_t *in = xcalloc(body->block_count, row);
+    uint64_t *cur = xmalloc(row);
     uint64_t result = 0;
     for (uint32_t l = 0, param = 0; l < n && param < 64; l++) {
         if (body->locals[l].is_param) in[l] = (uint64_t)1 << param++;
@@ -5093,9 +5101,9 @@ static PointerUse compute_pointer_use(const ResultFlows *flows, const MirBody *b
     uint32_t n = body->local_count;
     size_t row = n * sizeof(uint64_t);
     PointerUse use = {0};
-    uint64_t *in = calloc(body->block_count, row);
-    uint64_t *cur = malloc(row);
-    bool *is_exposed = calloc(n, sizeof(bool));
+    uint64_t *in = xcalloc(body->block_count, row);
+    uint64_t *cur = xmalloc(row);
+    bool *is_exposed = xcalloc(n, sizeof(bool));
     for (uint32_t b = 0; b < body->block_count; b++) {
         const MirBasicBlock *bb = &body->blocks[b];
         for (int i = 0; i < bb->stmt_count; i++) {
@@ -5180,8 +5188,8 @@ static bool compute_reach(const ResultFlows *flows, ResultFlow *flow) {
     const MirBody *body = flow->body;
     if (!may_hold_pointer(body->return_type)) return false;
     uint32_t n = body->local_count;
-    uint64_t *of = calloc(n, sizeof(uint64_t));   // What each local may lead to, anywhere in the function
-    bool *was_loaded = calloc(n, sizeof(bool));
+    uint64_t *of = xcalloc(n, sizeof(uint64_t));   // What each local may lead to, anywhere in the function
+    bool *was_loaded = xcalloc(n, sizeof(bool));
     uint64_t stored = 0, reached = 0;
     bool result_loaded = false;
     for (uint32_t l = 0, param = 0; l < n; l++) {
@@ -5483,7 +5491,7 @@ static bool mark_slot(bool *set, uint32_t s) {
 static void find_store_owners(StoreCtx *sc) {
     const MirBody *body = sc->body;
     uint32_t n_slots = sc->t->n_slots;
-    bool *is_owner = calloc(n_slots, sizeof(bool));
+    bool *is_owner = xcalloc(n_slots, sizeof(bool));
     for (int pass = 0; pass < 2; pass++) {       // First `is_stored`, then the owners
         for (bool changed = true; changed;) {
             changed = false;
@@ -5565,14 +5573,14 @@ static void find_given_up(const ResultFlows *flows, MirBody *body, Arena *arena)
     }
     StoreCtx sc = {
         .flows = flows, .body = body, .t = &table,
-        .sources = malloc((size_t)max_args * (1 + max_fields) * sizeof(PointerSource)),
-        .is_stored = calloc(n, sizeof(bool)),
-        .owner_index = malloc(n * sizeof(int32_t)),
+        .sources = xmalloc((size_t)max_args * (1 + max_fields) * sizeof(PointerSource)),
+        .is_stored = xcalloc(n, sizeof(bool)),
+        .owner_index = xmalloc(n * sizeof(int32_t)),
     };
     find_store_owners(&sc);
     size_t row = n * sizeof(uint64_t);
-    uint64_t *in = sc.owner_count ? malloc(body->block_count * row) : NULL;
-    uint64_t *cur = malloc(row), numbered;
+    uint64_t *in = sc.owner_count ? xmalloc(body->block_count * row) : NULL;
+    uint64_t *cur = xmalloc(row), numbered;
     for (int first = 0; first < sc.owner_count; first += 64) {
         memset(in, 0, body->block_count * row);
         for (bool changed = true; changed;) {
@@ -5627,8 +5635,8 @@ static bool casts_int_to_pointer(const MirBody *body) {
 
 // Whether the end of `body`, or a `return`, can be reached
 static bool can_return(const MirBody *body) {
-    bool *seen = calloc(body->block_count, sizeof(bool));
-    MirBlockId *work = malloc(body->block_count * sizeof(MirBlockId));
+    bool *seen = xcalloc(body->block_count, sizeof(bool));
+    MirBlockId *work = xmalloc(body->block_count * sizeof(MirBlockId));
     uint32_t n = 0;
     bool found = false;
     seen[0] = true;
@@ -5659,7 +5667,7 @@ static bool can_return(const MirBody *body) {
 
 // Marks the calls of functions in this file that never return, like `die("...")`
 static void find_noreturn_calls(MirModule *mir) {
-    bool *is_known = calloc((size_t)mir->body_count + 1, sizeof(bool));
+    bool *is_known = xcalloc((size_t)mir->body_count + 1, sizeof(bool));
     for (bool changed = true; changed;) {
         changed = false;
         for (int f = 0; f < mir->body_count; f++) {
@@ -5692,6 +5700,156 @@ static bool calls_what_may_free(const ResultFlows *flows, const MirBody *body) {
         }
     }
     return false;
+}
+
+// ----------------------------------------------------------------------------
+// Allocators: functions of the file that return new memory, as `malloc` does
+// ----------------------------------------------------------------------------
+//
+// A function is an allocator if every value it returns is null or new memory, from `malloc`,
+// `calloc` or another allocator, and it keeps no other pointer to that memory: `xmalloc`,
+// which stops the program when `malloc` fails, or a constructor that allocates a struct and
+// fills it in. Its caller then owns the result, as it owns what `malloc` returns: it is freed
+// automatically, and checked for use after free and after a move. Whether the result may be
+// null is worked out later, by the safety checks of the function itself (find_allocator_nulls).
+// `realloc` is not one: its result is not tracked, as the old memory may live on in it.
+
+// Where a local's value may come from, as bits
+enum { FROM_NEW = 1, FROM_NULL = 2, FROM_OTHER = 4 };
+
+static bool is_new_memory_call(const ResultFlows *flows, const MirRvalue *rhs) {
+    if (rhs->kind != MIR_RV_CALL || rhs->call.is_indirect) return false;
+    if (strcmp(rhs->call.func_name, "malloc") == 0 || strcmp(rhs->call.func_name, "calloc") == 0) return true;
+    const ResultFlow *flow = find_flow(flows, rhs);
+    return flow && flow->allocates;
+}
+
+static uint8_t new_memory_source(const uint8_t *cur, const bool *is_exposed, MirOperand op) {
+    if (op.kind == MIR_OP_CONST_INT && op.int_val == 0) return FROM_NULL;
+    if (op.kind != MIR_OP_COPY || op.place.deref || op.place.field || is_exposed[op.place.local]) return FROM_OTHER;
+    return cur[op.place.local];
+}
+
+// Whether `body` is an allocator, given what is known of the others in `flows`
+static bool returns_new_memory(const ResultFlows *flows, const MirBody *body) {
+    uint32_t n = body->local_count, nb = body->block_count;
+    bool result = false;
+    uint8_t *in = xcalloc((size_t)nb * n + 1, 1), *cur = xmalloc(n + 1);
+    bool *reached = xcalloc(nb, sizeof(bool)), *is_exposed = xcalloc(n + 1, sizeof(bool));
+    const MirStmt **calls = xmalloc(64 * sizeof(*calls));
+    if (!in || !cur || !reached || !is_exposed || !calls) goto done;
+
+    // The calls whose results may be returned, and the locals whose address is taken
+    int call_count = 0;
+    for (uint32_t b = 0; b < nb; b++) {
+        for (int i = 0; i < body->blocks[b].stmt_count; i++) {
+            const MirStmt *st = &body->blocks[b].stmts[i];
+            if (st->kind != MIR_STMT_ASSIGN) continue;
+            if (st->assign.rhs.kind == MIR_RV_REF && !st->assign.rhs.ref_place.deref) {
+                is_exposed[st->assign.rhs.ref_place.local] = true;
+            }
+            if (is_new_memory_call(flows, &st->assign.rhs)) {
+                if (call_count == 64) goto done;
+                calls[call_count++] = st;
+            }
+        }
+    }
+    if (call_count == 0) goto done;
+
+    for (uint32_t l = 0; l < n; l++) {
+        if (body->locals[l].is_param || is_exposed[l]) in[l] = FROM_OTHER;
+    }
+    reached[0] = true;
+    bool returns_new = false, returns_other = false;
+    for (bool changed = true; changed;) {
+        changed = false;
+        returns_new = returns_other = false;
+        for (uint32_t b = 0; b < nb; b++) {
+            if (!reached[b]) continue;
+            const MirBasicBlock *bb = &body->blocks[b];
+            memcpy(cur, in + (size_t)b * n, n);
+            bool ends = false;
+            for (int i = 0; i < bb->stmt_count && !ends; i++) {
+                const MirStmt *st = &bb->stmts[i];
+                if (st->kind != MIR_STMT_ASSIGN) continue;
+                const MirRvalue *rhs = &st->assign.rhs;
+                if (rhs->kind == MIR_RV_CALL && rhs->call.is_noreturn) ends = true;
+                MirPlace lhs = st->assign.lhs;
+                if (lhs.deref || lhs.field || is_exposed[lhs.local]) continue;
+                uint8_t from = FROM_OTHER;
+                if (is_new_memory_call(flows, rhs)) from = FROM_NEW;
+                else if (rhs->kind == MIR_RV_USE) from = new_memory_source(cur, is_exposed, rhs->use);
+                else if (rhs->kind == MIR_RV_CAST) from = new_memory_source(cur, is_exposed, rhs->cast_from);
+                cur[lhs.local] = from;
+            }
+            if (ends) continue;
+            if (bb->terminator.kind == MIR_TERM_RETURN) {
+                uint8_t from = bb->terminator.has_return_val
+                                   ? new_memory_source(cur, is_exposed, bb->terminator.return_val) : FROM_OTHER;
+                returns_new |= (from & FROM_NEW) != 0;
+                returns_other |= (from & FROM_OTHER) != 0 || from == 0;
+            }
+            MirBlockId succs[2];
+            int sc = 0;
+            if (bb->terminator.kind == MIR_TERM_GOTO) {
+                succs[sc++] = bb->terminator.goto_target;
+            } else if (bb->terminator.kind == MIR_TERM_SWITCH_INT) {
+                succs[sc++] = bb->terminator.switch_int.then_bb;
+                succs[sc++] = bb->terminator.switch_int.else_bb;
+            }
+            for (int k = 0; k < sc; k++) {
+                uint8_t *dst = in + (size_t)succs[k] * n;
+                if (!reached[succs[k]]) {
+                    reached[succs[k]] = changed = true;
+                    memcpy(dst, cur, n);
+                    continue;
+                }
+                for (uint32_t l = 0; l < n; l++) {
+                    if ((dst[l] | cur[l]) != dst[l]) {
+                        dst[l] |= cur[l];
+                        changed = true;
+                    }
+                }
+            }
+        }
+    }
+    if (!returns_new || returns_other) goto done;
+
+    // No other pointer to the memory it returns may be kept, nor may it be freed
+    PointerUse use = compute_pointer_use(flows, body, calls, call_count);
+    result = ((use.kept | use.numbered) & use.returned) == 0;
+done:
+    free(in);
+    free(cur);
+    free(reached);
+    free(is_exposed);
+    free(calls);
+    return result;
+}
+
+static void find_allocators(MirModule *mir, ResultFlows *flows) {
+    // An allocator may call another: callees are found first
+    for (bool changed = true; changed;) {
+        changed = false;
+        for (int i = 0; i < flows->count; i++) {
+            ResultFlow *flow = &flows->items[i];
+            const HirType *ret = flow->body->return_type;
+            if (flow->allocates || !ret || ret->kind != HIR_TY_POINTER) continue;
+            if (returns_new_memory(flows, flow->body)) flow->allocates = changed = true;
+        }
+    }
+    for (int i = 0; i < mir->body_count; i++) {
+        MirBody *body = mir->bodies[i];
+        for (uint32_t b = 0; b < body->block_count; b++) {
+            for (int s = 0; s < body->blocks[b].stmt_count; s++) {
+                MirStmt *st = &body->blocks[b].stmts[s];
+                if (st->kind != MIR_STMT_ASSIGN || st->assign.rhs.kind != MIR_RV_CALL) continue;
+                MirRvalue *call = &st->assign.rhs;
+                const ResultFlow *flow = find_flow(flows, call);
+                call->call.allocates = flow && flow->allocates;
+            }
+        }
+    }
 }
 
 static void infer_borrowed_args(MirModule *mir, Arena *arena) {
@@ -5736,6 +5894,7 @@ static void infer_borrowed_args(MirModule *mir, Arena *arena) {
             flow->may_free = changed = true;
         }
     }
+    find_allocators(mir, flows);
     for (int i = 0; i < mir->body_count; i++) {
         if (mir->bodies[i]->block_count == 0) continue;
         mark_borrowed_args(flows, mir->bodies[i]);
@@ -5850,7 +6009,7 @@ static void forget_global_store(const CheckCtx *cx, bool *is_set, const SlotInfo
 // The same for each store in `bb`, which starts with the slots in state `in`
 static void forget_block_stores(const CheckCtx *cx, bool *is_set, const SlotInfo *in, const MirBasicBlock *bb) {
     uint32_t n = cx->t->n_slots + cx->n_global_ptrs;
-    SlotInfo *cur = malloc(n * sizeof(SlotInfo));
+    SlotInfo *cur = xmalloc(n * sizeof(SlotInfo));
     memcpy(cur, in, n * sizeof(SlotInfo));
     for (int s = 0; s < bb->stmt_count; s++) {
         forget_global_store(cx, is_set, cur, &bb->stmts[s]);
@@ -5917,7 +6076,7 @@ static bool const_int(MirOperand op, long long *v) {
 // overflow is undefined; a `short` wraps around to below 0.
 static bool *find_never_negative(const MirBody *body, const SlotTable *t,
                                                            const bool *is_exposed) {
-    bool *out = calloc(t->n_locals + 1, sizeof(bool));
+    bool *out = xcalloc(t->n_locals + 1, sizeof(bool));
     for (uint32_t l = 0; l < t->n_locals; l++) {
         const HirType *ty = body->locals[l].type;
         out[l] = ty && hir_is_integer(ty) && ty->size >= 4 && !body->locals[l].is_param && !is_exposed[l];
@@ -6375,7 +6534,7 @@ static bool links_on_edge(const LinkedSlots *ls, const NullLinks *links, SlotInf
 
 // Per slot: whether the address of its variable is taken, so that it can change unseen
 static bool *find_exposed_slots(const MirBody *body, const SlotTable *t, uint32_t n_slots) {
-    bool *out = calloc(n_slots, sizeof(bool));
+    bool *out = xcalloc(n_slots, sizeof(bool));
     for (uint32_t b = 0; b < body->block_count; b++) {
         const MirBasicBlock *bb = &body->blocks[b];
         for (int i = 0; i < bb->stmt_count; i++) {
@@ -6395,7 +6554,7 @@ static void report_body(const MirModule *mir, CheckCtx *cx, const SlotInfo *in_s
                                                   uint32_t n_slots) {
     const MirBody *body = cx->body;
     BorrowCk *bc = borrow_ck_new(body, cx->t, mir->flows, cx->diag);
-    SlotInfo *cur = malloc(n_slots * sizeof(SlotInfo));
+    SlotInfo *cur = xmalloc(n_slots * sizeof(SlotInfo));
     for (uint32_t b = 0; b < body->block_count; b++) {
         memcpy(cur, &in_state[(size_t)b * n_slots], n_slots * sizeof(SlotInfo));
         borrow_begin_block(bc, b);
@@ -6436,9 +6595,9 @@ static void summarize_store(const CheckCtx *cx, const SlotInfo *cur, const MirSt
 static void summarize_block(const CheckCtx *cx, const SlotInfo *in, const MirBasicBlock *bb, GlobalSummary *out) {
     const GlobalFacts *facts = cx->facts;
     uint32_t n = cx->t->n_slots + cx->n_global_ptrs, w = facts->words;
-    SlotInfo *cur = malloc(n * sizeof(SlotInfo));
+    SlotInfo *cur = xmalloc(n * sizeof(SlotInfo));
     memcpy(cur, in, n * sizeof(SlotInfo));
-    uint64_t *here = malloc(w * sizeof(uint64_t));
+    uint64_t *here = xmalloc(w * sizeof(uint64_t));
     const uint64_t *entry = facts->entry + (size_t)cx->body_index * w;
     const uint64_t *may_null = facts->may_null + (size_t)cx->body_index * w;
     for (int s = 0; s < bb->stmt_count; s++) {
@@ -6476,11 +6635,33 @@ static void summarize_block(const CheckCtx *cx, const SlotInfo *in, const MirBas
     free(cur);
 }
 
+// Whether every value that `cx->body` returns is never null, from the converged states
+// `in_state` (`n_slots` per block); `cur` is room for one block's
+static bool returns_nonnull_value(const CheckCtx *cx, const SlotInfo *in_state, uint32_t n_slots, SlotInfo *cur) {
+    const MirBody *body = cx->body;
+    for (uint32_t b = 0; b < body->block_count; b++) {
+        const MirBasicBlock *bb = &body->blocks[b];
+        if (bb->terminator.kind != MIR_TERM_RETURN || !bb->terminator.has_return_val) continue;
+        memcpy(cur, in_state + (size_t)b * n_slots, n_slots * sizeof(SlotInfo));
+        for (int s = 0; s < bb->stmt_count && cur[0].state != STATE_BOTTOM; s++) {
+            transfer_with_globals(cx, cur, &bb->stmts[s]);
+            if (stmt_is_noreturn(&bb->stmts[s])) memset(cur, 0, n_slots * sizeof(SlotInfo));
+        }
+        if (cur[0].state == STATE_BOTTOM) continue;   // Not reached
+        MirOperand rv = bb->terminator.return_val;
+        uint32_t s = rv.kind == MIR_OP_COPY ? slot_of_place(cx->t, rv.place) : NO_SLOT;
+        if (s == NO_SLOT || cur[s].null != NULL_NONNULL) return false;
+    }
+    return true;
+}
+
 // Checks `body`. With `never_null_out`, reports nothing, and only clears the entries of the
 // global pointers that `body` may set to null. With `summary`, reports nothing either, and
-// only fills it in.
+// only fills it in. With `returns_nonnull`, reports nothing, and only sets it to whether the
+// value the function returns is never null.
 static void mir_check_body(const MirModule *mir, const MirBody *body, DiagEngine *diag, const NeverNull *never_null,
-                           bool *never_null_out, const GlobalFacts *facts, int body_index, GlobalSummary *summary) {
+                           bool *never_null_out, const GlobalFacts *facts, int body_index, GlobalSummary *summary,
+                           bool *returns_nonnull) {
     uint32_t n_blocks = body->block_count;
     if (n_blocks == 0 || body->local_count == 0) return;
 
@@ -6506,24 +6687,24 @@ static void mir_check_body(const MirModule *mir, const MirBody *body, DiagEngine
     }
 
     uint32_t n_slots = table.n_slots + cx.n_global_ptrs;
-    cx.reported = calloc(n_slots, sizeof(bool));
-    cx.null_reported = calloc(n_slots, sizeof(bool));
+    cx.reported = xcalloc(n_slots, sizeof(bool));
+    cx.null_reported = xcalloc(n_slots, sizeof(bool));
     bool *is_exposed = find_exposed_slots(body, &table, n_slots);
     cx.is_exposed = is_exposed;
     bool *never_negative = find_never_negative(body, &table, is_exposed);
     cx.never_negative = never_negative;
-    ZeroTest (*ztests)[MAX_ZERO_TESTS] = malloc(n_blocks * sizeof(*ztests));
-    int *n_ztests = malloc(n_blocks * sizeof(int));
+    ZeroTest (*ztests)[MAX_ZERO_TESTS] = xmalloc(n_blocks * sizeof(*ztests));
+    int *n_ztests = xmalloc(n_blocks * sizeof(int));
     LinkedSlots linked = find_linked_slots(&cx, ztests, n_ztests);
-    NullLinks *links_in = linked.count ? malloc(n_blocks * sizeof(NullLinks)) : NULL, links = {0};
+    NullLinks *links_in = linked.count ? xmalloc(n_blocks * sizeof(NullLinks)) : NULL, links = {0};
     if (links_in) {
         memset(links_in, 0xff, n_blocks * sizeof(NullLinks));
         links_in[0] = links;
     }
     // Each block's state at its start. What leaves a block goes into its successors' at once,
     // so the iteration ends when no block's start changes.
-    SlotInfo *in_state = calloc((size_t)n_blocks * n_slots, sizeof(SlotInfo));   // n_slots per block
-    SlotInfo *cur = malloc(n_slots * sizeof(SlotInfo)), *edge = malloc(n_slots * sizeof(SlotInfo));
+    SlotInfo *in_state = xcalloc((size_t)n_blocks * n_slots, sizeof(SlotInfo));   // n_slots per block
+    SlotInfo *cur = xmalloc(n_slots * sizeof(SlotInfo)), *edge = xmalloc(n_slots * sizeof(SlotInfo));
 
     // Entry block `bb0`: parameters, aggregates and struct fields start INIT, scalars UNINIT
     for (uint32_t l = 0; l < n_slots; l++) {
@@ -6591,8 +6772,9 @@ static void mir_check_body(const MirModule *mir, const MirBody *body, DiagEngine
         }
     }
 
-    if (never_null_out || summary) {
-        for (uint32_t b = 0; b < n_blocks; b++) {
+    if (never_null_out || summary || returns_nonnull) {
+        if (returns_nonnull) *returns_nonnull = returns_nonnull_value(&cx, in_state, n_slots, cur);
+        for (uint32_t b = 0; b < n_blocks && !returns_nonnull; b++) {
             if (never_null_out) forget_block_stores(&cx, never_null_out, in_state + (size_t)b * n_slots, &body->blocks[b]);
             else summarize_block(&cx, in_state + (size_t)b * n_slots, &body->blocks[b], summary);
         }
@@ -6659,15 +6841,15 @@ static bool starts_set(const HirGlobal *g, size_t offset) {
 // nothing in the file may store null in them. The caller frees the lists.
 static NeverNull find_never_null(const MirModule *mir, DiagEngine *diag) {
     int n = mir->global_count, count = 0;
-    NeverNull never = { .first = malloc(((size_t)n + 1) * sizeof(int)) };
+    NeverNull never = { .first = xmalloc(((size_t)n + 1) * sizeof(int)) };
     for (int i = 0; i < n; i++) {
         const HirGlobal *g = &mir->globals[i];
         never.first[i] = count;
         if (g->is_static && !g->is_extern && g->init_count > 0) count += list_pointers(g->type, 0, NULL);
     }
     never.first[n] = count;
-    never.offset = calloc((size_t)count + 1, sizeof(size_t));
-    never.is_set = calloc((size_t)count + 1, sizeof(bool));
+    never.offset = xcalloc((size_t)count + 1, sizeof(size_t));
+    never.is_set = xcalloc((size_t)count + 1, sizeof(bool));
     if (count == 0) return never;
     for (int i = 0; i < n; i++) {
         if (never.first[i] == never.first[i + 1]) continue;
@@ -6685,7 +6867,7 @@ static NeverNull find_never_null(const MirModule *mir, DiagEngine *diag) {
             if (g->inits[k].kind == HIR_INIT_ADDR) forget_global(&all, find_global(&all, g->inits[k].str_val));
         }
     }
-    bool *stores = calloc((size_t)mir->body_count + 1, sizeof(bool));
+    bool *stores = xcalloc((size_t)mir->body_count + 1, sizeof(bool));
     for (int i = 0; i < mir->body_count; i++) {
         const MirBody *body = mir->bodies[i];
         CheckCtx cx = all;
@@ -6702,10 +6884,10 @@ static NeverNull find_never_null(const MirModule *mir, DiagEngine *diag) {
     // One such pointer may be set from another, so go on until none is dropped
     for (bool changed = true; changed;) {
         NeverNull before = never;
-        before.is_set = malloc((size_t)count);
+        before.is_set = xmalloc((size_t)count);
         memcpy(before.is_set, never.is_set, (size_t)count);
         for (int i = 0; i < mir->body_count; i++) {
-            if (stores[i]) mir_check_body(mir, mir->bodies[i], diag, &before, never.is_set, NULL, -1, NULL);
+            if (stores[i]) mir_check_body(mir, mir->bodies[i], diag, &before, never.is_set, NULL, -1, NULL, NULL);
         }
         changed = memcmp(before.is_set, never.is_set, (size_t)count) != 0;
         free(before.is_set);
@@ -6819,8 +7001,8 @@ static bool find_global_facts(const MirModule *mir, DiagEngine *diag, const Neve
     // The pointers that functions read
     GlobalPtrKey *keys = NULL;
     size_t n_keys = 0, cap = 0;
-    bool *reads = calloc((size_t)n_bodies + 1, sizeof(bool));
-    size_t *first_key = malloc(((size_t)n_bodies + 1) * sizeof(size_t));
+    bool *reads = xcalloc((size_t)n_bodies + 1, sizeof(bool));
+    size_t *first_key = xmalloc(((size_t)n_bodies + 1) * sizeof(size_t));
     for (int i = 0; i < n_bodies; i++) {
         CheckCtx cx = all;
         cx.body = mir->bodies[i];
@@ -6831,7 +7013,7 @@ static bool find_global_facts(const MirModule *mir, DiagEngine *diag, const Neve
             if (ptrs[k].in_union) continue;
             if (n_keys == cap) {
                 cap = cap ? cap * 2 : 64;
-                keys = realloc(keys, cap * sizeof(GlobalPtrKey));
+                keys = xrealloc(keys, cap * sizeof(GlobalPtrKey));
             }
             keys[n_keys++] = (GlobalPtrKey){ ptrs[k].symbol, ptrs[k].offset };
             reads[i] = true;
@@ -6844,7 +7026,7 @@ static bool find_global_facts(const MirModule *mir, DiagEngine *diag, const Neve
         free(first_key);
         return false;
     }
-    GlobalPtrKey *body_keys = malloc(n_keys * sizeof(GlobalPtrKey));   // In body order
+    GlobalPtrKey *body_keys = xmalloc(n_keys * sizeof(GlobalPtrKey));   // In body order
     memcpy(body_keys, keys, n_keys * sizeof(GlobalPtrKey));
     qsort(keys, n_keys, sizeof(GlobalPtrKey), compare_keys);
     uint32_t count = 0;
@@ -6854,15 +7036,15 @@ static bool find_global_facts(const MirModule *mir, DiagEngine *diag, const Neve
     uint32_t w = (count + 63) / 64;
     f->count = count;
     f->words = w;
-    f->symbol = malloc(count * sizeof(InternedStr));
-    f->offset = malloc(count * sizeof(size_t));
+    f->symbol = xmalloc(count * sizeof(InternedStr));
+    f->offset = xmalloc(count * sizeof(size_t));
     for (uint32_t k = 0; k < count; k++) {
         f->symbol[k] = keys[k].symbol;
         f->offset[k] = keys[k].offset;
     }
     free(keys);
     // The pointers each body has slots for: only facts about these need its dataflow
-    uint64_t *tracked = calloc((size_t)n_bodies * w + 1, sizeof(uint64_t));
+    uint64_t *tracked = xcalloc((size_t)n_bodies * w + 1, sizeof(uint64_t));
     for (int i = 0; i < n_bodies; i++) {
         for (size_t k = first_key[i]; k < first_key[i + 1]; k++) {
             uint32_t id = facts_find(f, body_keys[k].symbol, body_keys[k].offset);
@@ -6879,8 +7061,8 @@ static bool find_global_facts(const MirModule *mir, DiagEngine *diag, const Neve
     }
 
     // Calls by name
-    f->names = malloc(((size_t)n_bodies + 1) * sizeof(InternedStr));
-    f->name_body = malloc(((size_t)n_bodies + 1) * sizeof(int));
+    f->names = xmalloc(((size_t)n_bodies + 1) * sizeof(InternedStr));
+    f->name_body = xmalloc(((size_t)n_bodies + 1) * sizeof(int));
     for (int i = 0; i < n_bodies; i++) {
         const MirBody *b = mir->bodies[i];
         if (is_defined_body(b) && !b->is_weak) f->names[f->n_names++] = b->name;
@@ -6894,7 +7076,7 @@ static bool find_global_facts(const MirModule *mir, DiagEngine *diag, const Neve
     }
 
     // Functions outside the file that call none of its code
-    f->quiet = malloc(64 * sizeof(InternedStr));
+    f->quiet = xmalloc(64 * sizeof(InternedStr));
     int cap_quiet = 64;
     for (int i = 0; i < n_bodies; i++) {
         const MirBody *body = mir->bodies[i];
@@ -6907,7 +7089,7 @@ static bool find_global_facts(const MirModule *mir, DiagEngine *diag, const Neve
                 if (!calls_no_program_code(rhs)) continue;
                 if (f->n_quiet == cap_quiet) {
                     cap_quiet *= 2;
-                    f->quiet = realloc(f->quiet, (size_t)cap_quiet * sizeof(InternedStr));
+                    f->quiet = xrealloc(f->quiet, (size_t)cap_quiet * sizeof(InternedStr));
                 }
                 f->quiet[f->n_quiet++] = rhs->call.func_name;
             }
@@ -6916,13 +7098,13 @@ static bool find_global_facts(const MirModule *mir, DiagEngine *diag, const Neve
     qsort(f->quiet, (size_t)f->n_quiet, sizeof(InternedStr), compare_ptr_ids);
 
     // Globals whose address is passed on, and functions whose address is taken
-    bool *escaped = calloc((size_t)mir->global_count + 1, sizeof(bool));
+    bool *escaped = xcalloc((size_t)mir->global_count + 1, sizeof(bool));
     const char **addressed = NULL;
     size_t n_addressed = 0, cap_addressed = 0;
     #define ADD_ADDRESSED(name) do { \
         if (n_addressed == cap_addressed) { \
             cap_addressed = cap_addressed ? cap_addressed * 2 : 64; \
-            addressed = realloc(addressed, cap_addressed * sizeof(char *)); \
+            addressed = xrealloc(addressed, cap_addressed * sizeof(char *)); \
         } \
         addressed[n_addressed++] = (name); \
     } while (0)
@@ -6941,8 +7123,8 @@ static bool find_global_facts(const MirModule *mir, DiagEngine *diag, const Neve
         if (to) escaped[to - mir->globals] = true;
         else ADD_ADDRESSED(mir->aliases[i].target);
     }
-    BodyGlobalUse *use = calloc((size_t)n_bodies + 1, sizeof(BodyGlobalUse));
-    uint64_t *stores = calloc((size_t)n_bodies * w + 1, sizeof(uint64_t));   // Set to what may be null
+    BodyGlobalUse *use = xcalloc((size_t)n_bodies + 1, sizeof(BodyGlobalUse));
+    uint64_t *stores = xcalloc((size_t)n_bodies * w + 1, sizeof(uint64_t));   // Set to what may be null
     for (int i = 0; i < n_bodies; i++) {
         const MirBody *body = mir->bodies[i];
         BodyGlobalUse *u = &use[i];
@@ -6951,11 +7133,11 @@ static bool find_global_facts(const MirModule *mir, DiagEngine *diag, const Neve
         cx.escaped_globals = escaped;
         int cap_callees = 0;
         uint32_t n_events = 0, cap_events = 0;
-        u->first_event = malloc(((size_t)body->block_count + 1) * sizeof(uint32_t));
+        u->first_event = xmalloc(((size_t)body->block_count + 1) * sizeof(uint32_t));
         #define ADD_EVENT(k, a) do { \
             if (n_events == cap_events) { \
                 cap_events = cap_events ? cap_events * 2 : 16; \
-                u->events = realloc(u->events, cap_events * sizeof(GlobalEvent)); \
+                u->events = xrealloc(u->events, cap_events * sizeof(GlobalEvent)); \
             } \
             u->events[n_events++] = (GlobalEvent){ (k), (a) }; \
         } while (0)
@@ -6975,7 +7157,7 @@ static bool find_global_facts(const MirModule *mir, DiagEngine *diag, const Neve
                         if (c == u->n_callees) {
                             if (u->n_callees == cap_callees) {
                                 cap_callees = cap_callees ? cap_callees * 2 : 8;
-                                u->callees = realloc(u->callees, (size_t)cap_callees * sizeof(int));
+                                u->callees = xrealloc(u->callees, (size_t)cap_callees * sizeof(int));
                             }
                             u->callees[u->n_callees++] = callee;
                         }
@@ -7027,8 +7209,8 @@ static bool find_global_facts(const MirModule *mir, DiagEngine *diag, const Neve
 
     // The functions that may run first, and those that code outside the file may call. One
     // that nothing calls counts as running first too: it is checked as if it were called.
-    f->is_root = calloc((size_t)n_bodies + 1, sizeof(bool));
-    bool *from_outside = calloc((size_t)n_bodies + 1, sizeof(bool)), *called = calloc((size_t)n_bodies + 1, sizeof(bool));
+    f->is_root = xcalloc((size_t)n_bodies + 1, sizeof(bool));
+    bool *from_outside = xcalloc((size_t)n_bodies + 1, sizeof(bool)), *called = xcalloc((size_t)n_bodies + 1, sizeof(bool));
     for (int i = 0; i < n_bodies; i++) {
         for (int c = 0; c < use[i].n_callees; c++) {
             if (use[i].callees[c] != i) called[use[i].callees[c]] = true;
@@ -7046,7 +7228,7 @@ static bool find_global_facts(const MirModule *mir, DiagEngine *diag, const Neve
     free(called);
     free(addressed);
 
-    f->escaped = calloc(w, sizeof(uint64_t));
+    f->escaped = xcalloc(w, sizeof(uint64_t));
     for (uint32_t k = 0; k < count; k++) {
         const HirGlobal *g = find_global(&all, f->symbol[k]);
         if (!g || escaped[g - mir->globals]) bit_set(f->escaped, k);
@@ -7056,50 +7238,50 @@ static bool find_global_facts(const MirModule *mir, DiagEngine *diag, const Neve
     // From the most that may be known, down to what is. A body that sets global pointers runs
     // its dataflow again only when what that depends on has changed.
     size_t size = (size_t)n_bodies * w, n_edges = 0;
-    size_t *first_edge = malloc(((size_t)n_bodies + 1) * sizeof(size_t));
+    size_t *first_edge = xmalloc(((size_t)n_bodies + 1) * sizeof(size_t));
     for (int i = 0; i < n_bodies; i++) {
         first_edge[i] = n_edges;
         n_edges += (size_t)use[i].n_callees;
     }
     first_edge[n_bodies] = n_edges;
-    f->outside = calloc(w, sizeof(uint64_t));
-    f->entry = malloc((size + 1) * sizeof(uint64_t));
-    f->may_null = calloc(size + 1, sizeof(uint64_t));
-    f->exit = malloc((size + 1) * sizeof(uint64_t));
+    f->outside = xcalloc(w, sizeof(uint64_t));
+    f->entry = xmalloc((size + 1) * sizeof(uint64_t));
+    f->may_null = xcalloc(size + 1, sizeof(uint64_t));
+    f->exit = xmalloc((size + 1) * sizeof(uint64_t));
     #define ROW(set, i) ((set) + (size_t)(i) * w)
     #define ONES(p, n) memset((p), 0xff, (size_t)(n) * w * sizeof(uint64_t))
     ONES(f->exit, n_bodies);
     for (int i = 0; i < n_bodies; i++) memset(ROW(f->entry, i), f->is_root[i] ? 0 : 0xff, w * sizeof(uint64_t));
-    uint64_t *calls = malloc((n_edges * w + 1) * sizeof(uint64_t));   // At the calls of each callee
+    uint64_t *calls = xmalloc((n_edges * w + 1) * sizeof(uint64_t));   // At the calls of each callee
     ONES(calls, n_edges);
-    uint64_t *full_exit = malloc((size + 1) * sizeof(uint64_t)), *full_calls = malloc((n_edges * w + 1) * sizeof(uint64_t));
+    uint64_t *full_exit = xmalloc((size + 1) * sizeof(uint64_t)), *full_calls = xmalloc((n_edges * w + 1) * sizeof(uint64_t));
     ONES(full_exit, n_bodies);
     ONES(full_calls, n_edges);
-    uint64_t *static_stores = malloc((size + 1) * sizeof(uint64_t));
+    uint64_t *static_stores = xmalloc((size + 1) * sizeof(uint64_t));
     memcpy(static_stores, stores, size * sizeof(uint64_t));
     uint64_t *tracked_all = tracked;
-    uint64_t *scratch = malloc((size + 1) * sizeof(uint64_t));
-    uint64_t *old = malloc((size + 1) * sizeof(uint64_t));
+    uint64_t *scratch = xmalloc((size + 1) * sizeof(uint64_t));
+    uint64_t *old = xmalloc((size + 1) * sizeof(uint64_t));
     // What each dataflow ran with: its entry, its callees' may_null and exit, and outside
-    uint64_t *seen_entry = calloc(size + 1, sizeof(uint64_t)), *seen_outside = calloc(size + 1, sizeof(uint64_t));
-    uint64_t *seen_may_null = calloc(n_edges * w + 1, sizeof(uint64_t)), *seen_exit = calloc(n_edges * w + 1, sizeof(uint64_t));
-    bool *has_run = calloc((size_t)n_bodies + 1, sizeof(bool));
+    uint64_t *seen_entry = xcalloc(size + 1, sizeof(uint64_t)), *seen_outside = xcalloc(size + 1, sizeof(uint64_t));
+    uint64_t *seen_may_null = xcalloc(n_edges * w + 1, sizeof(uint64_t)), *seen_exit = xcalloc(n_edges * w + 1, sizeof(uint64_t));
+    bool *has_run = xcalloc((size_t)n_bodies + 1, sizeof(bool));
     uint32_t max_blocks = 1;
     for (int i = 0; i < n_bodies; i++) {
         if (mir->bodies[i]->block_count > max_blocks) max_blocks = mir->bodies[i]->block_count;
     }
-    uint64_t *in = malloc(((size_t)max_blocks * w + 1) * sizeof(uint64_t)), *cur = malloc((w + 1) * sizeof(uint64_t));
+    uint64_t *in = xmalloc(((size_t)max_blocks * w + 1) * sizeof(uint64_t)), *cur = xmalloc((w + 1) * sizeof(uint64_t));
     int max_callees = 0;
     for (int i = 0; i < n_bodies; i++) {
         if (use[i].n_callees > max_callees) max_callees = use[i].n_callees;
     }
-    uint64_t *old_calls = malloc(((size_t)max_callees * w + 1) * sizeof(uint64_t));
+    uint64_t *old_calls = xmalloc(((size_t)max_callees * w + 1) * sizeof(uint64_t));
 
     // Callees before their callers, so that what a body leaves set reaches its callers at once
-    int *order = malloc(((size_t)n_bodies + 1) * sizeof(int)), n_order = 0;
+    int *order = xmalloc(((size_t)n_bodies + 1) * sizeof(int)), n_order = 0;
     {
-        int *stack = malloc(((size_t)n_bodies + 1) * 2 * sizeof(int)), top = 0;
-        bool *seen = calloc((size_t)n_bodies + 1, sizeof(bool));
+        int *stack = xmalloc(((size_t)n_bodies + 1) * 2 * sizeof(int)), top = 0;
+        bool *seen = xcalloc((size_t)n_bodies + 1, sizeof(bool));
         for (int r = 0; r < n_bodies; r++) {
             if (seen[r]) continue;
             seen[r] = true;
@@ -7244,7 +7426,7 @@ static bool find_global_facts(const MirModule *mir, DiagEngine *diag, const Neve
             memcpy(ROW(stores, i), ROW(static_stores, i), w * sizeof(uint64_t));
             ONES(ROW(full_exit, i), 1);
             GlobalSummary one = { .stores = ROW(stores, i), .entry = scratch, .exit = ROW(full_exit, i) };
-            mir_check_body(mir, mir->bodies[i], diag, never_null, NULL, f, i, &one);
+            mir_check_body(mir, mir->bodies[i], diag, never_null, NULL, f, i, &one, NULL);
             for (int c = 0; c < u->n_callees; c++) {
                 memcpy(full_calls + (first_edge[i] + (size_t)c) * w, ROW(scratch, u->callees[c]), w * sizeof(uint64_t));
             }
@@ -7305,8 +7487,36 @@ static void free_global_facts(GlobalFacts *f) {
     free(f->is_root);
 }
 
+// Works out which allocators (see find_allocators) never return null, as `xmalloc` does when
+// it stops the program if `malloc` fails. Returns whether any does.
+static bool find_allocator_nulls(const MirModule *mir, DiagEngine *diag, const NeverNull *never_null) {
+    bool any = false;
+    // An allocator may return another's result: what is known of callees helps their callers
+    for (bool changed = true; changed;) {
+        changed = false;
+        for (int i = 0; i < mir->body_count; i++) {
+            ResultFlow *flow = NULL;
+            for (int k = 0; k < mir->flows->count; k++) {
+                if (mir->flows->items[k].body == mir->bodies[i]) flow = &mir->flows->items[k];
+            }
+            if (!flow || !flow->allocates || flow->nonnull) continue;
+            bool nonnull = false;
+            mir_check_body(mir, mir->bodies[i], diag, never_null, NULL, NULL, i, NULL, &nonnull);
+            if (nonnull) flow->nonnull = changed = any = true;
+        }
+    }
+    return any;
+}
+
 void mir_check_safety(const MirModule *mir, DiagEngine *diag) {
     NeverNull never_null = find_never_null(mir, diag);
+    if (find_allocator_nulls(mir, diag, &never_null)) {
+        // Global pointers set from them may now be known never to be null
+        free(never_null.first);
+        free(never_null.offset);
+        free(never_null.is_set);
+        never_null = find_never_null(mir, diag);
+    }
     GlobalFacts facts;
     bool has_facts = find_global_facts(mir, diag, &never_null, &facts);
     for (int i = 0; i < mir->body_count; i++) {
@@ -7317,7 +7527,7 @@ void mir_check_safety(const MirModule *mir, DiagEngine *diag) {
             snprintf(msg, sizeof(msg), "`%s` is declared `noreturn`, but it may return", body->name);
             diag_emit(diag, DIAG_ERROR, body->span, msg, "null checks that call it rely on this");
         }
-        mir_check_body(mir, body, diag, &never_null, NULL, has_facts ? &facts : NULL, i, NULL);
+        mir_check_body(mir, body, diag, &never_null, NULL, has_facts ? &facts : NULL, i, NULL, NULL);
     }
     if (has_facts) free_global_facts(&facts);
     free(never_null.first);
@@ -7473,9 +7683,11 @@ static bool own_is_owning(OwnershipState s) {
     return s == OWN_LIVE || s == OWN_MAYBE;
 }
 
+// A call that returns new memory, which the caller owns: `malloc`, `calloc`, or an allocator
+// of the file (see find_allocators)
 static bool is_malloc_call(MirRvalue rhs) {
-    return rhs.kind == MIR_RV_CALL &&
-           (strcmp(rhs.call.func_name, "malloc") == 0 ||
+    return rhs.kind == MIR_RV_CALL && !rhs.call.is_indirect &&
+           (rhs.call.allocates || strcmp(rhs.call.func_name, "malloc") == 0 ||
             strcmp(rhs.call.func_name, "calloc") == 0);
 }
 
@@ -7701,12 +7913,12 @@ static void elaborate_drops_body(MirBody *body, Arena *arena, StringInterner *in
     uint32_t n_slots = table.n_slots;
 
     // Per block, `n_slots` states each
-    OwnershipState *in_own = calloc((size_t)orig_blocks * n_slots, sizeof(OwnershipState));
-    OwnershipState *out_own = calloc((size_t)orig_blocks * n_slots, sizeof(OwnershipState));
-    OwnershipState *cur = malloc(n_slots * sizeof(OwnershipState));
+    OwnershipState *in_own = xcalloc((size_t)orig_blocks * n_slots, sizeof(OwnershipState));
+    OwnershipState *out_own = xcalloc((size_t)orig_blocks * n_slots, sizeof(OwnershipState));
+    OwnershipState *cur = xmalloc(n_slots * sizeof(OwnershipState));
     size_t row = n_slots * sizeof(OwnershipState);
     #define OWN_ROW(states, b) ((states) + (size_t)(b) * n_slots)
-    MirLocalId *drop_flags = malloc(sizeof(MirLocalId) * n_slots);
+    MirLocalId *drop_flags = xmalloc(sizeof(MirLocalId) * n_slots);
     for (uint32_t s = 0; s < n_slots; s++) {
         drop_flags[s] = UINT32_MAX;
         in_own[s] = OWN_NONE;

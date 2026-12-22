@@ -1151,7 +1151,7 @@ static void emit_atomic(CodegenCtx *cg, MirPlace lhs, const HirType *lhs_ty, Mir
 
 static void emit_call(CodegenCtx *cg, MirPlace lhs, const HirType *lhs_ty, MirRvalue rhs) {
     int argc = rhs.call.arg_count;
-    ArgLoc *locs = calloc(argc > 0 ? (size_t)argc : 1, sizeof(ArgLoc));
+    ArgLoc *locs = xcalloc(argc > 0 ? (size_t)argc : 1, sizeof(ArgLoc));
     bool sret = returns_in_memory(lhs_ty);
     ArgSummary sum = classify_args(argc, rhs.call.args, NULL, sret, locs);
 
@@ -1712,7 +1712,7 @@ static void emit_dispatch(CodegenCtx *cg, const SwitchCase *cases, int n, MirBlo
 static void emit_switch(CodegenCtx *cg, const MirBasicBlock *first, bool *is_done) {
     int n = 0;
     for (const MirBasicBlock *bb = first; bb; bb = next_case_test(cg->body, bb)) n++;
-    SwitchCase *cases = malloc((size_t)n * sizeof(SwitchCase));
+    SwitchCase *cases = xmalloc((size_t)n * sizeof(SwitchCase));
     const MirBasicBlock *last = first;
     n = 0;
     for (const MirBasicBlock *bb = first; bb; bb = next_case_test(cg->body, bb)) {
@@ -1829,7 +1829,7 @@ static int terminator_targets(const MirTerminator *term, MirBlockId out[2]) {
 static bool *find_reachable(CodegenCtx *cg) {
     const MirBody *body = cg->body;
     uint32_t n = body->block_count;
-    cg->jump_to = malloc(((size_t)n + 1) * sizeof(MirBlockId));
+    cg->jump_to = xmalloc(((size_t)n + 1) * sizeof(MirBlockId));
     for (uint32_t b = 0; b < n; b++) {
         MirBlockId to = b;
         for (uint32_t hops = 0; hops < n && body->blocks[to].stmt_count == 0 &&
@@ -1838,8 +1838,8 @@ static bool *find_reachable(CodegenCtx *cg) {
         }
         cg->jump_to[b] = to;
     }
-    bool *is_reached = calloc((size_t)n + 1, sizeof(bool));
-    MirBlockId *work = malloc(((size_t)n + 1) * sizeof(MirBlockId));
+    bool *is_reached = xcalloc((size_t)n + 1, sizeof(bool));
+    MirBlockId *work = xmalloc(((size_t)n + 1) * sizeof(MirBlockId));
     uint32_t count = 0;
     is_reached[0] = true;
     work[count++] = 0;
@@ -1904,7 +1904,7 @@ static void scan_use(void *ctx, MirLocalId local, MirUseKind kind) {
 // need not survive a call. Sets `needs_slot` for the others that are used at all.
 static void assign_registers(CodegenCtx *cg, const bool *is_reached, bool *needs_slot) {
     const MirBody *body = cg->body;
-    UseScan scan = { .uses = calloc((size_t)body->local_count + 1, sizeof(LocalUse)) };
+    UseScan scan = { .uses = xcalloc((size_t)body->local_count + 1, sizeof(LocalUse)) };
     for (uint32_t b = 0; b < body->block_count; b++) {
         if (!is_reached[b]) continue;
         const MirBasicBlock *bb = &body->blocks[b];
@@ -2076,10 +2076,10 @@ static void emit_function(CodegenCtx *cg, const MirBody *body) {
     }
 
     cg->body = body;
-    cg->local_offsets = calloc(body->local_count > 0 ? body->local_count : 1, sizeof(int));
-    cg->local_regs = calloc((size_t)body->local_count + 1, sizeof(Reg));
+    cg->local_offsets = xcalloc(body->local_count > 0 ? body->local_count : 1, sizeof(int));
+    cg->local_regs = xcalloc((size_t)body->local_count + 1, sizeof(Reg));
     bool *is_reached = find_reachable(cg);
-    bool *needs_slot = calloc((size_t)body->local_count + 1, sizeof(bool));
+    bool *needs_slot = xcalloc((size_t)body->local_count + 1, sizeof(bool));
     assign_registers(cg, is_reached, needs_slot);
 
     // Assign stack offsets from %rbp for every local and parameter
@@ -2144,8 +2144,8 @@ static void emit_function(CodegenCtx *cg, const MirBody *body) {
     // Spill incoming parameters into their stack slots: GPR and SSE registers first,
     // then stack-passed ones from the caller's frame
     int pc = body->param_count;
-    HirType **ptypes = calloc(pc > 0 ? (size_t)pc : 1, sizeof(HirType *));
-    ArgLoc *plocs = calloc(pc > 0 ? (size_t)pc : 1, sizeof(ArgLoc));
+    HirType **ptypes = xcalloc(pc > 0 ? (size_t)pc : 1, sizeof(HirType *));
+    ArgLoc *plocs = xcalloc(pc > 0 ? (size_t)pc : 1, sizeof(ArgLoc));
     for (int p = 0; p < pc; p++) ptypes[p] = body->locals[p].type;
     ArgSummary sum = classify_args(pc, NULL, ptypes, sret, plocs);
     if (sret) fprintf(cg->out, "    movq %%rdi, %d(%%rbp)\n", cg->sret_off);
@@ -2200,7 +2200,7 @@ static void emit_function(CodegenCtx *cg, const MirBody *body) {
     free(plocs);
 
     // Emit each MIR basic block in sequence. Of a `switch`, only the first test is emitted.
-    bool *is_done = calloc((size_t)body->block_count + 1, sizeof(bool));
+    bool *is_done = xcalloc((size_t)body->block_count + 1, sizeof(bool));
     for (uint32_t b = 0; b < body->block_count; b++) {
         const MirBasicBlock *bb = &body->blocks[b];
         if (!is_reached[b] || is_done[b]) continue;
