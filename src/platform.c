@@ -40,9 +40,12 @@ bool platform_run_with_stack(void (*fn)(void *), void *arg, size_t stack_size) {
     pthread_attr_t attr;
     if (pthread_attr_init(&attr) != 0) return false;
     pthread_t thread;
-    bool started = pthread_attr_setstacksize(&attr, stack_size) == 0 &&
-                   pthread_create(&thread, &attr, run_thread, &start) == 0;
+    if (pthread_attr_setstacksize(&attr, stack_size) != 0 ||
+        pthread_create(&thread, &attr, run_thread, &start) != 0) {
+        pthread_attr_destroy(&attr);
+        return false;
+    }
     pthread_attr_destroy(&attr);
-    if (started) pthread_join(thread, NULL);
-    return started;
+    pthread_join(thread, NULL);
+    return true;
 }

@@ -785,7 +785,7 @@ typedef struct {
 // that raises it does not change how the struct is passed.
 static size_t arg_align(const HirType *t) {
     if (t && (t->kind == HIR_TY_INT128 || t->kind == HIR_TY_LONG_DOUBLE)) return 16;
-    return is_struct(t) && t->struct_def->align > 8 ? t->struct_def->align : 8;
+    return t && is_struct(t) && t->struct_def->align > 8 ? t->struct_def->align : 8;
 }
 
 // Assigns every argument its registers or stack space. A struct goes in registers whole
@@ -1515,7 +1515,7 @@ static void emit_stmt(CodegenCtx *cg, MirStmt stmt) {
                 const HirType *ft = (lt && lt->kind == HIR_TY_DOUBLE) || (rt && rt->kind == HIR_TY_DOUBLE)
                                         ? (lt && lt->kind == HIR_TY_DOUBLE ? lt : rt)
                                         : (is_fp(lt) ? lt : rt);
-                bool is_double = ft->kind == HIR_TY_DOUBLE;
+                bool is_double = ft && ft->kind == HIR_TY_DOUBLE;   // One of the two is a float type
                 const char *sfx = is_double ? "sd" : "ss";
                 const char *ucom = is_double ? "ucomisd" : "ucomiss";
 

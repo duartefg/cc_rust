@@ -1428,7 +1428,9 @@ static HirExpr *check_number_builtin(TypeChecker *tc, const AstExpr *expr, HirEx
     for (size_t k = 0; k < sizeof(compares) / sizeof(compares[0]); k++) {
         if (strcmp(base, compares[k].name) != 0) continue;
         if (!builtin_arg_count(tc, expr, 2, 2)) return out;
-        HirExpr *x = number_arg(tc, expr, 0, false), *y = x ? number_arg(tc, expr, 1, false) : NULL;
+        HirExpr *x = number_arg(tc, expr, 0, false);
+        if (!x) return out;
+        HirExpr *y = number_arg(tc, expr, 1, false);
         if (!y) return out;
         if (!is_float_type(x->type) && !is_float_type(y->type)) {
             char msg[128];
@@ -1706,7 +1708,7 @@ static HirExpr *check_atomic_builtin(TypeChecker *tc, const AstExpr *expr, HirEx
         atomic_error(tc, expr->span, name, what, "wrong number of arguments");
         return out;
     }
-    HirExpr **args = want ? ARENA_ARRAY(tc->arena, HirExpr *, (size_t)want) : NULL;
+    HirExpr **args = ARENA_ARRAY(tc->arena, HirExpr *, (size_t)want + 1);   // One more: never empty
     for (int i = 0; i < want; i++) {
         args[i] = check_expr(tc, expr->call.args[i]);
         if (args[i]->type->kind == HIR_TY_ERROR) return out;
@@ -3556,7 +3558,7 @@ static void clear_init_bits(InitCtx *ic, size_t lo_bit, size_t hi_bit) {
         else if (is_char_array(items[i].type) && (a < lo || b > hi)) split = items[i];
     }
     ic->items->len = kept;
-    for (size_t i = 0; split.value && i < split.type->size && i < split.value->str_len; i++) {
+    for (size_t i = 0; split.value && split.type && i < split.type->size && i < split.value->str_len; i++) {
         size_t at = split.offset + i;
         if (at >= lo && at < hi) continue;
         HirExpr *c = ARENA_NEW(ic->tc->arena, HirExpr);
@@ -3734,9 +3736,17 @@ static void init_list_items(InitCtx *ic, HirType *ty, size_t off, const AstExpr 
         }
 
         const AstExpr *value = item->value;
-        const HirField *field = is_array ? NULL : &ty->struct_def->fields[next];
-        HirType *mty = is_array ? ty->array.elem : completed_type(ic->tc, field->type);
-        size_t moff = off + (is_array ? (size_t)next * mty->size : field->offset);
+        const HirField *field = NULL;   // The member, in a struct
+        HirType *mty;
+        size_t moff;
+        if (is_array) {
+            mty = ty->array.elem;
+            moff = off + (size_t)next * mty->size;
+        } else {
+            field = &ty->struct_def->fields[next];
+            mty = completed_type(ic->tc, field->type);
+            moff = off + field->offset;
+        }
         bool deeper = item->step_count > used;   // More designators, for a part of this member
 
         // `value` sets the member as a whole, or only its first part if its braces were left out
@@ -5443,7 +5453,7 @@ static void fold_global_init(TypeChecker *tc, const AstExpr *init, bool is_unsiz
     // Only bit-fields can share a byte
     HirConstInit *inits = folded.data;
     size_t kept = 0;
-    for (size_t i = 0; i < folded.len; i++) {
+    for (size_t i = 0; inits && i < folded.len; i++) {
         if (kept > 0 && inits[kept - 1].offset == inits[i].offset) inits[kept - 1].int_val |= inits[i].int_val;
         else inits[kept++] = inits[i];
     }
@@ -5656,7 +5666,7 @@ static void check_symbol_attributes(TypeChecker *tc, HirFunction **funcs, int fn
         }
         const Placed *seen = placed.data;
         bool conflict = false;
-        for (size_t k = 0; k < placed.len && !conflict; k++) {
+        for (size_t k = 0; seen && k < placed.len && !conflict; k++) {
             if (seen[k].section != p.section || strcmp(seen[k].flags, p.flags) == 0) continue;
             static const char *const kinds[][2] = {
                 { "\"ax\",@progbits", "code" }, { "\"a\",@progbits", "read-only data" },

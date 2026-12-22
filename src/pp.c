@@ -479,8 +479,9 @@ static void append(Preprocessor *pp, ArenaVec *out, PPToken t, bool paste_to_las
 // object-like macro.
 static ArenaVec substitute(Preprocessor *pp, Macro *m, ArenaVec *args) {
     ArenaVec out = {0};
-    ArenaVec *expanded = m->param_count ? ARENA_ARRAY(pp->arena, ArenaVec, (size_t)m->param_count) : NULL;
-    bool *is_expanded = m->param_count ? ARENA_ARRAY(pp->arena, bool, (size_t)m->param_count) : NULL;
+    // Per parameter; one more, so that they are never empty
+    ArenaVec *expanded = ARENA_ARRAY(pp->arena, ArenaVec, (size_t)m->param_count + 1);
+    bool *is_expanded = ARENA_ARRAY(pp->arena, bool, (size_t)m->param_count + 1);
     bool paste_next = false;
     int n = m->body_count;
     int va = m->is_variadic ? m->param_count - 1 : -1;
@@ -554,7 +555,7 @@ static ArenaVec substitute(Preprocessor *pp, Macro *m, ArenaVec *args) {
     // Placemarkers only stand in for nothing while pasting
     PPToken *toks = out.data;
     size_t kept = 0;
-    for (size_t i = 0; i < out.len; i++) {
+    for (size_t i = 0; toks && i < out.len; i++) {
         if (!toks[i].is_placemarker) toks[kept++] = toks[i];
     }
     out.len = kept;
@@ -983,7 +984,8 @@ static PPValue if_binary(IfParser *ip, int min_prec, bool eval) {
     PPValue lhs = if_unary(ip, eval);
     for (;;) {
         const Token *op = if_peek(ip);
-        int prec = op ? binary_prec(op->type) : 0;
+        if (!op) return lhs;
+        int prec = binary_prec(op->type);
         if (prec == 0 || prec < min_prec) return lhs;
         ip->pos++;
         bool rhs_eval = eval;
@@ -1274,8 +1276,9 @@ static void handle_define(Preprocessor *pp, Token directive) {
                     pp_error(pp, p.span, "`__VA_ARGS__` can only name the `...` arguments",
                              "use `...` instead");
                 }
-                for (size_t i = 0; i < params.len; i++) {
-                    if (((InternedStr *)params.data)[i] == pname) {
+                const InternedStr *names = params.data;
+                for (size_t i = 0; names && i < params.len; i++) {
+                    if (names[i] == pname) {
                         pp_error(pp, p.span, pp_format(pp, "duplicate macro parameter `%s`", pname),
                                  "already a parameter");
                     }
@@ -1490,7 +1493,7 @@ static void handle_line(Preprocessor *pp, Token directive, PPToken *first, bool 
     ArenaVec exp = is_marker ? v : expand_list(pp, v.data, v.len);
     const PPToken *toks = exp.data;
 
-    bool ok = exp.len >= 1 && toks[0].tok.type == TOKEN_NUMBER;
+    bool ok = toks && exp.len >= 1 && toks[0].tok.type == TOKEN_NUMBER;
     for (int k = 0; ok && k < toks[0].tok.length; k++) ok = isdigit((unsigned char)toks[0].tok.start[k]);
     if (!ok || (exp.len >= 2 && toks[1].tok.type != TOKEN_STRING) || (!is_marker && exp.len > 2)) {
         pp_error(pp, directive.span, "`#line` expects a line number and an optional file name",

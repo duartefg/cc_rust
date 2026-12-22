@@ -2210,7 +2210,8 @@ static AstStmt *parse_local_declaration(Parser *p) {
     }
     consume(p, TOKEN_SEMICOLON, "expected `;` after variable declaration", "expected `;`");
 
-    if (decls.len == 1) return ((AstStmt **)decls.data)[0];
+    AstStmt **items = decls.data;
+    if (items && decls.len == 1) return items[0];
     AstStmt *group = ARENA_NEW(p->arena, AstStmt);
     group->kind = STMT_BLOCK;
     group->span = start_span;
@@ -2534,8 +2535,9 @@ static AstStmt *parse_statement_node(Parser *p) {
         // `case` labels inside statements become arms that jump to them, after the others,
         // which now end with a `break` rather than run into these
         if (nested.len > 0) {
-            if (cases.len > 0 && (cases.len > 1 || !((AstSwitchCase *)cases.data)[0].is_unlabeled)) {
-                AstSwitchCase *last = &((AstSwitchCase *)cases.data)[cases.len - 1];
+            AstSwitchCase *arms = cases.data;
+            if (arms && cases.len > 0 && (cases.len > 1 || !arms[0].is_unlabeled)) {
+                AstSwitchCase *last = &arms[cases.len - 1];
                 AstStmt **stmts = ARENA_ARRAY(p->arena, AstStmt *, (size_t)last->stmt_count + 1);
                 for (int i = 0; i < last->stmt_count; i++) stmts[i] = last->stmts[i];
                 AstStmt *brk = ARENA_NEW(p->arena, AstStmt);

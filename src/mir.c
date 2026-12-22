@@ -959,7 +959,7 @@ static MirOperand lower_expr_to_operand(MirBuilder *b, const HirExpr *expr) {
                 // type differs (in kind or signedness), convert there and back
                 bool numeric_op = op_ty && (hir_is_integer(op_ty) || op_ty->kind == HIR_TY_FLOAT ||
                                             op_ty->kind == HIR_TY_DOUBLE || op_ty->kind == HIR_TY_LONG_DOUBLE);
-                bool widen = expr->type && numeric_op &&
+                bool widen = expr->type && op_ty && numeric_op &&
                              (expr->type->kind != op_ty->kind ||
                               expr->type->is_unsigned != op_ty->is_unsigned) &&
                              expr->type->kind != HIR_TY_POINTER && expr->type->kind != HIR_TY_ARRAY;
@@ -3191,7 +3191,7 @@ static void transfer_stmt(const CheckCtx *cx, SlotInfo *slots, const MirStmt *st
     } else if (is_malloc_call(rhs)) {
         fresh.prov = PROV_HEAP;
     }
-    MirLocalId target;
+    MirLocalId target = NO_SLOT;   // Set when `prov` is not PROV_UNKNOWN
     PtrProvenance prov = type_is_pointer(lhs_ty) ? rvalue_target(cx, slots, &rhs, &target) : PROV_UNKNOWN;
     if (prov == PROV_LOCAL_STACK || (prov == PROV_LOCAL_LOAN && fresh.prov != PROV_LOCAL_STACK)) {
         fresh.prov = prov;
@@ -3811,8 +3811,8 @@ static void holds_transfer(const BorrowCk *bc, uint64_t *H, const MirStmt *st, i
             break;
         case MIR_RV_CALL:
             // Like Rust's lifetime elision: a returned pointer may borrow from any pointer
-            // argument. A function pointer borrows nothing.
-            if (dst_ty->pointee && dst_ty->pointee->kind == HIR_TY_FUNC) break;
+            // argument. A function pointer borrows nothing. (`dst_ty` is a pointer here.)
+            if (!dst_ty || (dst_ty->pointee && dst_ty->pointee->kind == HIR_TY_FUNC)) break;
             for (int a = 0; a < rhs.call.arg_count; a++) {
                 // `strdup(p)` is known to be new memory
                 const ResultFlow *flow = find_flow(bc->flows, &rhs);
@@ -4584,8 +4584,8 @@ static bool has_union(const HirType *ty) {
 // Lists the pointers that `cx->body` reads from global variables, or sets; the caller frees
 // them. The reads are those that null_from_global looks at.
 static GlobalPtr *find_global_ptrs(const CheckCtx *cx, uint32_t *count) {
-    GlobalPtr *out = NULL;
-    uint32_t n = 0, cap = 0;
+    uint32_t n = 0, cap = 8;
+    GlobalPtr *out = xmalloc(cap * sizeof(GlobalPtr));
     for (uint32_t b = 0; b < cx->body->block_count; b++) {
         const MirBasicBlock *bb = &cx->body->blocks[b];
         for (int i = 0; i < bb->stmt_count; i++) {
@@ -4608,7 +4608,7 @@ static GlobalPtr *find_global_ptrs(const CheckCtx *cx, uint32_t *count) {
                 const HirGlobal *g = find_global(cx, symbol);
                 if (!g) continue;
                 if (n == cap) {
-                    cap = cap ? cap * 2 : 8;
+                    cap *= 2;
                     out = xrealloc(out, cap * sizeof(GlobalPtr));
                 }
                 out[n++] = (GlobalPtr){ symbol, offset, g, places[p].field, has_union(g->type), NO_GLOBAL };
@@ -5578,8 +5578,15 @@ static void find_given_up(const ResultFlows *flows, MirBody *body, Arena *arena)
         .owner_index = xmalloc(n * sizeof(int32_t)),
     };
     find_store_owners(&sc);
+    if (sc.owner_count == 0) {   // No slot has a pointer computed from it that may be stored
+        free(sc.sources);
+        free(sc.is_stored);
+        free(sc.owner_index);
+        slot_table_free(&table);
+        return;
+    }
     size_t row = n * sizeof(uint64_t);
-    uint64_t *in = sc.owner_count ? xmalloc(body->block_count * row) : NULL;
+    uint64_t *in = xmalloc(body->block_count * row);
     uint64_t *cur = xmalloc(row), numbered;
     for (int first = 0; first < sc.owner_count; first += 64) {
         memset(in, 0, body->block_count * row);
@@ -6283,7 +6290,18 @@ static int block_zero_tests(const CheckCtx *cx, const MirBasicBlock *bb, ZeroTes
 
 typedef struct {
     uint32_t implies[MAX_LINKED];   // Bit `b` of entry `a`: if `a` is not null, neither is `b`
+    // Bit `a`: entry `a` is surely null here, or an integer surely not above 0, so it implies
+    // anything until it changes. In `p = n > 0 ? get(n) : NULL;`, setting `p` to null where
+    // `n` is not above 0 keeps "`n` above 0 implies `p`" true, which the join then keeps.
+    uint32_t never;
 } NullLinks;
+
+// Entries that are never true imply anything
+static void keep_never(const LinkedSlots *ls, NullLinks *links) {
+    for (int a = 0; a < ls->count; a++) {
+        if (links->never >> a & 1) links->implies[a] = UINT32_MAX;
+    }
+}
 
 static int linked_index(const LinkedSlots *ls, uint32_t slot) {
     for (int k = 0; k < ls->count; k++) {
@@ -6301,7 +6319,8 @@ static void add_linked(LinkedSlots *ls, uint32_t s, bool is_int) {
 }
 
 static bool int_slot_nonneg(const CheckCtx *cx, uint32_t s) {
-    return cx->body->locals[s].type->is_unsigned || (cx->never_negative && cx->never_negative[s]);
+    const HirType *ty = cx->body->locals[s].type;
+    return ty->is_unsigned || ty->kind == HIR_TY_BOOL || (cx->never_negative && cx->never_negative[s]);
 }
 
 // Whether the path from block `b` ends without joining another: `if (!p) return 0;`
@@ -6321,15 +6340,36 @@ static bool is_dead_end(const MirBody *body, MirBlockId b) {
 // `ztests` and `n_ztests` get each block's tests of integers.
 static LinkedSlots find_linked_slots(const CheckCtx *cx, ZeroTest (*ztests)[MAX_ZERO_TESTS], int *n_ztests) {
     LinkedSlots out = { .body = cx->body };
-    for (uint32_t b = 0; b < cx->body->block_count; b++) {
-        const MirBasicBlock *bb = &cx->body->blocks[b];
-        for (int i = 0; i < bb->stmt_count; i++) {
-            const MirStmt *st = &bb->stmts[i];
-            if (st->kind != MIR_STMT_ASSIGN || st->assign.lhs.deref || st->assign.lhs.field) continue;
-            uint32_t s = st->assign.lhs.local;
-            if (st->assign.rhs.kind != MIR_RV_USE || !is_null_const(st->assign.rhs.use) || out.count == MAX_LINKED ||
-                cx->body->locals[s].is_temp || !slot_is_pointer(cx->body, cx->t, s) || cx->is_exposed[s]) continue;
-            add_linked(&out, s, false);
+    // Pointers set to null: variables, then the temporaries of `n > 0 ? get(n) : NULL`
+    for (int temps = 0; temps < 2; temps++) {
+        for (uint32_t b = 0; b < cx->body->block_count; b++) {
+            const MirBasicBlock *bb = &cx->body->blocks[b];
+            for (int i = 0; i < bb->stmt_count; i++) {
+                const MirStmt *st = &bb->stmts[i];
+                if (st->kind != MIR_STMT_ASSIGN || st->assign.lhs.deref || st->assign.lhs.field) continue;
+                uint32_t s = st->assign.lhs.local;
+                if (st->assign.rhs.kind != MIR_RV_USE || !is_null_const(st->assign.rhs.use) || out.count == MAX_LINKED ||
+                    cx->body->locals[s].is_temp != (temps == 1) || !slot_is_pointer(cx->body, cx->t, s) ||
+                    cx->is_exposed[s]) continue;
+                add_linked(&out, s, false);
+            }
+        }
+    }
+    // And the variables those are copied to: `p` in `int *p = n > 0 ? get(n) : NULL;`
+    for (int before = -1; before != out.count;) {
+        before = out.count;
+        for (uint32_t b = 0; b < cx->body->block_count; b++) {
+            const MirBasicBlock *bb = &cx->body->blocks[b];
+            for (int i = 0; i < bb->stmt_count; i++) {
+                const MirStmt *st = &bb->stmts[i];
+                if (st->kind != MIR_STMT_ASSIGN || st->assign.lhs.deref || st->assign.lhs.field) continue;
+                const MirRvalue *rv = &st->assign.rhs;
+                uint32_t s = st->assign.lhs.local;
+                if (rv->kind != MIR_RV_USE || rv->use.kind != MIR_OP_COPY || rv->use.place.deref || rv->use.place.field ||
+                    linked_index(&out, rv->use.place.local) < 0 || (out.ints >> linked_index(&out, rv->use.place.local) & 1) ||
+                    !slot_is_pointer(cx->body, cx->t, s) || cx->is_exposed[s]) continue;
+                add_linked(&out, s, false);
+            }
         }
     }
     // Pointers tested for null, with the integers tested for 0, which may tell about them
@@ -6342,6 +6382,29 @@ static LinkedSlots find_linked_slots(const CheckCtx *cx, ZeroTest (*ztests)[MAX_
             int x = linked_index(&out, zt[k].slot);
             if (x >= 0 && int_slot_nonneg(cx, zt[k].slot)) out.nonneg |= (uint32_t)1 << x;
             any_int = true;
+        }
+    }
+    // And the integers whose value they take: in `bool ok = t && t->kind == 1;`, `ok` is a copy
+    // of a temporary that is set to 0 or 1 on each path
+    for (int before = -1; any_int && before != out.count;) {
+        before = out.count;
+        for (uint32_t b = 0; b < cx->body->block_count; b++) {
+            const MirBasicBlock *bb = &cx->body->blocks[b];
+            for (int i = 0; i < bb->stmt_count; i++) {
+                const MirStmt *st = &bb->stmts[i];
+                if (st->kind != MIR_STMT_ASSIGN || st->assign.lhs.deref || st->assign.lhs.field) continue;
+                int x = linked_index(&out, st->assign.lhs.local);
+                if (x < 0 || !(out.ints >> x & 1)) continue;
+                const MirRvalue *rv = &st->assign.rhs;
+                MirOperand from = rv->kind == MIR_RV_USE ? rv->use : rv->kind == MIR_RV_CAST ? rv->cast_from
+                                                                    : (MirOperand){ .kind = MIR_OP_CONST_INT };
+                if (from.kind != MIR_OP_COPY || from.place.deref || from.place.field) continue;
+                uint32_t y = from.place.local;
+                if (!is_linkable_int(cx, y) || linked_index(&out, y) >= 0) continue;
+                add_linked(&out, y, true);
+                int k = linked_index(&out, y);
+                if (k >= 0 && int_slot_nonneg(cx, y)) out.nonneg |= (uint32_t)1 << k;
+            }
         }
     }
     if (any_int) {
@@ -6368,8 +6431,9 @@ static LinkedSlots find_linked_slots(const CheckCtx *cx, ZeroTest (*ztests)[MAX_
 }
 
 // On an edge where `tests` say an integer is not above 0, it being above 0 implies anything;
-// where they say it is above 0, the pointers it implies are not null
-static void apply_zero_tests(const LinkedSlots *ls, NullLinks *links, SlotInfo *edge, const ZeroTest *tests, int n,
+// where they say it is above 0, the pointers it implies are not null. Returns false if the edge
+// cannot be taken: the integer is above 0 on it, but surely not on every path that reaches it.
+static bool apply_zero_tests(const LinkedSlots *ls, NullLinks *links, SlotInfo *edge, const ZeroTest *tests, int n,
                              bool then_edge) {
     for (int k = 0; k < n; k++) {
         int a = linked_index(ls, tests[k].slot);
@@ -6377,9 +6441,11 @@ static void apply_zero_tests(const LinkedSlots *ls, NullLinks *links, SlotInfo *
         IntFact f = then_edge ? tests[k].if_true : tests[k].if_false;
         if (f == FACT_ZERO || f == FACT_NONPOS) {
             links->implies[a] = UINT32_MAX;
+            links->never |= (uint32_t)1 << a;
             continue;
         }
         if (f != FACT_POS && !(f == FACT_NONZERO && (ls->nonneg >> a & 1))) continue;
+        if (links->never >> a & 1) return false;
         for (int b = 0; b < ls->count; b++) {
             links->implies[b] |= (uint32_t)1 << a;
             SlotInfo *si = &edge[ls->slot[b]];
@@ -6392,6 +6458,7 @@ static void apply_zero_tests(const LinkedSlots *ls, NullLinks *links, SlotInfo *
             si->null_src = 0;
         }
     }
+    return true;
 }
 
 static bool is_surely_null(const SlotInfo *si) { return si->state == STATE_INIT && si->null == NULL_IS; }
@@ -6405,8 +6472,14 @@ static void links_from_state(const LinkedSlots *ls, NullLinks *links, const Slot
         if (!(ls->ints >> k & 1)) set |= (uint32_t)is_surely_set(&slots[ls->slot[k]]) << k;
     }
     for (int k = 0; k < ls->count; k++) {
-        if (ls->ints >> k & 1) links->implies[k] |= set;   // What its state says is not kept
-        else links->implies[k] |= is_surely_null(&slots[ls->slot[k]]) ? UINT32_MAX : set;
+        if (ls->ints >> k & 1) {
+            links->implies[k] |= set;   // What its state says is not kept
+        } else if (is_surely_null(&slots[ls->slot[k]])) {
+            links->implies[k] = UINT32_MAX;
+            links->never |= (uint32_t)1 << k;
+        } else {
+            links->implies[k] |= set;
+        }
     }
 }
 
@@ -6434,10 +6507,8 @@ static int nonzero_operands(const MirBody *body, uint32_t x, const MirRvalue *rv
     }
 }
 
-// Updates `links` for `st`, which has led to the state `after`
-static void links_transfer(const LinkedSlots *ls, NullLinks *links, const SlotTable *t, const SlotInfo *after,
-                           const MirStmt *st) {
-    if (ls->count == 0) return;
+static void links_transfer_inner(const LinkedSlots *ls, NullLinks *links, const SlotTable *t, const SlotInfo *after,
+                                 const MirStmt *st) {
     bool is_dead = st->kind == MIR_STMT_STORAGE_DEAD;
     if (!is_dead && (st->kind != MIR_STMT_ASSIGN || st->assign.lhs.deref || st->assign.lhs.field)) return;
     int x = linked_index(ls, is_dead ? st->dead_local : st->assign.lhs.local), y = -1;
@@ -6450,7 +6521,11 @@ static void links_transfer(const LinkedSlots *ls, NullLinks *links, const SlotTa
         if (st->assign.rhs.kind == MIR_RV_USE && const_int(st->assign.rhs.use, &c)) {
             bool is_pos = (ls->nonneg >> x & 1) ? c != 0 : c > 0;
             links->implies[x] = is_pos ? bit : UINT32_MAX;
-            if (is_pos) for (int a = 0; a < ls->count; a++) links->implies[a] |= bit;
+            if (!is_pos) links->never |= bit;
+            if (is_pos) {
+                for (int a = 0; a < ls->count; a++) links->implies[a] |= bit;
+                links_from_state(ls, links, after);   // The pointers set here, as `t` in `t && ...`
+            }
             return;
         }
         if (!(st->assign.rhs.kind == MIR_RV_USE && st->assign.rhs.use.kind == MIR_OP_COPY &&
@@ -6496,6 +6571,32 @@ static void links_transfer(const LinkedSlots *ls, NullLinks *links, const SlotTa
     if (!is_dead) links_from_state(ls, links, after);
 }
 
+// Updates `links` for `st`, which has led to the state `after`
+static void links_transfer(const LinkedSlots *ls, NullLinks *links, const SlotTable *t, const SlotInfo *after,
+                           const MirStmt *st) {
+    if (ls->count == 0) return;
+    bool is_dead = st->kind == MIR_STMT_STORAGE_DEAD;
+    if (!is_dead && (st->kind != MIR_STMT_ASSIGN || st->assign.lhs.deref || st->assign.lhs.field)) return;
+    int x = linked_index(ls, is_dead ? st->dead_local : st->assign.lhs.local);
+    if (x < 0) return;
+    // It changes. A copy of what is never true is not true either, nor a cast of an integer that
+    // is 0 for sure: one never below 0 and not above it.
+    bool copies_never = false;
+    if (!is_dead) {
+        const MirRvalue *rv = &st->assign.rhs;
+        bool is_cast = rv->kind == MIR_RV_CAST;
+        MirOperand from = rv->kind == MIR_RV_USE ? rv->use : is_cast ? rv->cast_from
+                                                            : (MirOperand){ .kind = MIR_OP_CONST_INT };
+        int y = from.kind == MIR_OP_COPY && !from.place.deref && !from.place.field
+                    ? linked_index(ls, slot_of_place(t, from.place)) : -1;
+        copies_never = y >= 0 && (links->never >> y & 1) && (!is_cast || ((ls->ints >> y & 1) && (ls->nonneg >> y & 1)));
+    }
+    links->never &= ~((uint32_t)1 << x);
+    links_transfer_inner(ls, links, t, after, st);
+    if (copies_never) links->never |= (uint32_t)1 << x;
+    keep_never(ls, links);
+}
+
 // On the edge where `tests` say that some pointers are not null, neither are those linked to them
 static void apply_links(const LinkedSlots *ls, const NullLinks *links, SlotInfo *edge, const NullTest *tests, int n,
                         bool then_edge) {
@@ -6515,18 +6616,26 @@ static void apply_links(const LinkedSlots *ls, const NullLinks *links, SlotInfo 
 }
 
 // Updates `dst_in`, what holds where an edge leads, with what holds on the edge, given the tests
-// that decide it. Returns whether that changed `dst_in`.
+// that decide it. Returns whether that changed `dst_in`. Sets `*dead` if the edge cannot be taken.
 static bool links_on_edge(const LinkedSlots *ls, const NullLinks *links, SlotInfo *edge,
                                                     const NullTest *tests, int n_tests, const ZeroTest *ztests,
-                                                    int n_ztests, bool then_edge, NullLinks *dst_in) {
+                                                    int n_ztests, bool then_edge, NullLinks *dst_in, bool *dead) {
     apply_links(ls, links, edge, tests, n_tests, then_edge);
     NullLinks to = *links;
-    if (ls->ints) apply_zero_tests(ls, &to, edge, ztests, n_ztests, then_edge);
+    if (ls->ints && !apply_zero_tests(ls, &to, edge, ztests, n_ztests, then_edge)) {
+        *dead = true;
+        return false;
+    }
     links_from_state(ls, &to, edge);
+    keep_never(ls, &to);
     bool changed = false;
     for (int a = 0; a < ls->count; a++) {
         if (!(dst_in->implies[a] & ~to.implies[a])) continue;
         dst_in->implies[a] &= to.implies[a];
+        changed = true;
+    }
+    if (dst_in->never & ~to.never) {
+        dst_in->never &= to.never;
         changed = true;
     }
     return changed;
@@ -6718,7 +6827,7 @@ static void mir_check_body(const MirModule *mir, const MirBody *body, DiagEngine
         if (l >= table.n_slots) {
             // Not null if it is so at every call of the function
             uint32_t id = global_ptrs[l - table.n_slots].id;
-            bool set = id != NO_GLOBAL && bit_get(facts->entry + (size_t)body_index * facts->words, id);
+            bool set = facts && id != NO_GLOBAL && bit_get(facts->entry + (size_t)body_index * facts->words, id);
             in_state[l].null = set ? NULL_NONNULL : NULL_MAYBE;
         }
     }
@@ -6756,10 +6865,13 @@ static void mir_check_body(const MirModule *mir, const MirBody *body, DiagEngine
                 MirBlockId dst = succs[k];
                 memcpy(edge, cur, n_slots * sizeof(SlotInfo));
                 if (n_tests > 0 && !apply_null_tests(&cx, edge, tests, n_tests, k == 0, bb->terminator.span)) continue;
+                bool dead = false;
                 if (links_in && edge[0].state != STATE_BOTTOM &&
-                    links_on_edge(&linked, &links, edge, tests, n_tests, ztests[b], n_ztests[b], k == 0, &links_in[dst])) {
+                    links_on_edge(&linked, &links, edge, tests, n_tests, ztests[b], n_ztests[b], k == 0, &links_in[dst],
+                                  &dead)) {
                     changed = true;
                 }
+                if (dead) continue;   // Its test contradicts what holds on every path to it
                 for (uint32_t l = 0; l < n_slots; l++) {
                     if (memcmp(&edge[l], &in_state[(size_t)dst * n_slots + l], sizeof(SlotInfo)) == 0) continue;   // Most of them
                     SlotInfo joined = join_slot(in_state[(size_t)dst * n_slots + l], edge[l]);
@@ -6999,8 +7111,8 @@ static bool find_global_facts(const MirModule *mir, DiagEngine *diag, const Neve
     CheckCtx all = { .globals = mir->globals, .global_count = mir->global_count, .flows = mir->flows };
 
     // The pointers that functions read
-    GlobalPtrKey *keys = NULL;
-    size_t n_keys = 0, cap = 0;
+    size_t n_keys = 0, cap = 64;
+    GlobalPtrKey *keys = xmalloc(cap * sizeof(GlobalPtrKey));
     bool *reads = xcalloc((size_t)n_bodies + 1, sizeof(bool));
     size_t *first_key = xmalloc(((size_t)n_bodies + 1) * sizeof(size_t));
     for (int i = 0; i < n_bodies; i++) {
@@ -7012,7 +7124,7 @@ static bool find_global_facts(const MirModule *mir, DiagEngine *diag, const Neve
         for (uint32_t k = 0; k < n; k++) {
             if (ptrs[k].in_union) continue;
             if (n_keys == cap) {
-                cap = cap ? cap * 2 : 64;
+                cap *= 2;
                 keys = xrealloc(keys, cap * sizeof(GlobalPtrKey));
             }
             keys[n_keys++] = (GlobalPtrKey){ ptrs[k].symbol, ptrs[k].offset };
@@ -7022,6 +7134,7 @@ static bool find_global_facts(const MirModule *mir, DiagEngine *diag, const Neve
     }
     first_key[n_bodies] = n_keys;
     if (n_keys == 0) {
+        free(keys);
         free(reads);
         free(first_key);
         return false;
@@ -7099,11 +7212,11 @@ static bool find_global_facts(const MirModule *mir, DiagEngine *diag, const Neve
 
     // Globals whose address is passed on, and functions whose address is taken
     bool *escaped = xcalloc((size_t)mir->global_count + 1, sizeof(bool));
-    const char **addressed = NULL;
-    size_t n_addressed = 0, cap_addressed = 0;
+    size_t n_addressed = 0, cap_addressed = 64;
+    const char **addressed = xmalloc(cap_addressed * sizeof(char *));
     #define ADD_ADDRESSED(name) do { \
         if (n_addressed == cap_addressed) { \
-            cap_addressed = cap_addressed ? cap_addressed * 2 : 64; \
+            cap_addressed *= 2; \
             addressed = xrealloc(addressed, cap_addressed * sizeof(char *)); \
         } \
         addressed[n_addressed++] = (name); \
