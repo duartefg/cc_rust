@@ -75,6 +75,7 @@ typedef struct {
     HirType *ty_float;
     HirType *ty_double;
     HirType *ty_long_double;
+    HirType *ty_float128;
     HirType *ty_complex[3];   // `float _Complex`, `double _Complex`, `long double _Complex`, made on first use
     HirStructDef *va_tag;    // Built-in `struct __va_list_tag` (System V AMD64 layout)
 
@@ -529,6 +530,7 @@ static void format_type_name_unqual(const HirType *t, char *buf, size_t cap) {
         case HIR_TY_FLOAT:  snprintf(buf, cap, "float"); break;
         case HIR_TY_DOUBLE: snprintf(buf, cap, "double"); break;
         case HIR_TY_LONG_DOUBLE: snprintf(buf, cap, "long double"); break;
+        case HIR_TY_FLOAT128: snprintf(buf, cap, "__float128"); break;
         case HIR_TY_STRUCT:
             if (t->struct_def->is_anonymous || t->struct_def->is_complex) snprintf(buf, cap, "%s", t->struct_def->name);
             else if (t->struct_def->in_block)   // Tell it from an outer one of that name
@@ -893,6 +895,7 @@ static HirType *resolve_ast_type_inner(TypeChecker *tc, const AstType *ast_ty, S
         case TYPE_FLOAT:  base = tc->ty_float; break;
         case TYPE_DOUBLE: base = tc->ty_double; break;
         case TYPE_LONG_DOUBLE: base = tc->ty_long_double; break;
+        case TYPE_FLOAT128: base = tc->ty_float128; break;
 
         case TYPE_POINTER: {
             HirType *inner = resolve_ast_type(tc, ast_ty->pointee, span);
@@ -1554,14 +1557,36 @@ static HirType *int_literal_type(TypeChecker *tc, const AstExpr *expr) {
     return tc->ty_ulong;
 }
 
-// `long double` (x87 extended precision) can be declared, so headers that mention it
-// compile, but no value of it can be computed yet. False (and an error) for that type.
+// `long double` (x87 extended precision) and `__float128` can be declared, so headers that
+// mention them compile, but no value of them can be computed yet. False (and an error) for
+// those types; `label` names the type with `%s`.
 static bool reject_long_double(TypeChecker *tc, const HirType *ty, Span span, const char *label) {
     if (!ty || tc->in_dead_code) return true;
-    if (ty->kind != HIR_TY_LONG_DOUBLE && !(is_complex_type(ty) && complex_elem(ty)->kind == HIR_TY_LONG_DOUBLE)) {
-        return true;
+    const HirType *real = is_complex_type(ty) ? complex_elem(ty) : ty;
+    if (real->kind != HIR_TY_LONG_DOUBLE && real->kind != HIR_TY_FLOAT128) return true;
+    const char *name = real->kind == HIR_TY_FLOAT128 ? "__float128" : "long double";
+    char msg[96], where[160];
+    snprintf(msg, sizeof(msg), "`%s` values are not supported yet", name);
+    snprintf(where, sizeof(where), label, name);
+    diag_emit(tc->diag, DIAG_ERROR, span, msg, where);
+    return false;
+}
+
+// Whether struct or array `t` has a `__float128` inside, which the ABI passes in one SSE
+// register, as no other type is: such a struct cannot be passed or returned by value yet
+static bool has_float128(const HirType *t) {
+    if (t->kind == HIR_TY_FLOAT128) return true;
+    if (t->kind == HIR_TY_ARRAY) return has_float128(t->array.elem);
+    if (t->kind != HIR_TY_STRUCT || !t->struct_def->is_complete) return false;
+    for (int i = 0; i < t->struct_def->field_count; i++) {
+        if (has_float128(t->struct_def->fields[i].type)) return true;
     }
-    diag_emit(tc->diag, DIAG_ERROR, span, "`long double` values are not supported yet", label);
+    return false;
+}
+
+static bool reject_float128_struct(TypeChecker *tc, const HirType *ty, Span span, const char *label) {
+    if (!ty || ty->kind != HIR_TY_STRUCT || !has_float128(ty)) return true;
+    diag_emit(tc->diag, DIAG_ERROR, span, "a struct with a `__float128` inside cannot be passed by value yet", label);
     return false;
 }
 
@@ -1587,7 +1612,7 @@ static HirExpr *decay_function(TypeChecker *tc, HirExpr *e) {
 
 static HirExpr *check_expr(TypeChecker *tc, const AstExpr *expr) {
     HirExpr *out = decay_function(tc, check_expr_kind(tc, expr));
-    if (!reject_long_double(tc, out->type, expr->span, "this has type `long double`")) {
+    if (!reject_long_double(tc, out->type, expr->span, "this has type `%s`")) {
         out->type = tc->ty_error;
     }
     return out;
@@ -1924,8 +1949,8 @@ static HirExpr *check_expr_kind(TypeChecker *tc, const AstExpr *expr) {
             if (operand->type->kind == HIR_TY_ERROR) return out;
 
             if (is_addr) {
+                // `&q.x` of a `long double` or `__float128` member computes no value of it
                 if (operand->type->kind == HIR_TY_FUNC) return decay_function(tc, operand);
-                if (!reject_long_double(tc, operand->type, expr->span, "this has type `long double`")) return out;
                 if (operand->kind == HIR_EXPR_FIELD && operand->field.field->bit_width) {
                     char msg[160];
                     snprintf(msg, sizeof(msg), "cannot take the address of bit-field `%s`", operand->field.field->name);
@@ -2510,6 +2535,10 @@ static HirExpr *check_expr_kind(TypeChecker *tc, const AstExpr *expr) {
                 return out;
             }
             HirType *ret = fn->func.ret;
+            if (!reject_float128_struct(tc, ret, expr->span, "this call returns one")) return out;
+            for (int i = 0; i < param_count; i++) {
+                if (!reject_float128_struct(tc, fn->func.params[i], expr->call.args[i]->span, "this argument")) return out;
+            }
             if (ret->kind == HIR_TY_STRUCT) {
                 if (is_incomplete(ret)) {
                     report_incomplete(tc, ret, expr->span, "the return type needs to be complete");
@@ -2543,9 +2572,10 @@ static HirExpr *check_expr_kind(TypeChecker *tc, const AstExpr *expr) {
                         continue;
                     }
                     if (tc->in_dead_code && is_numeric_type(args[i]->type) &&
-                        fn->func.params[i]->kind == HIR_TY_LONG_DOUBLE) continue;   // Never passed
+                        (fn->func.params[i]->kind == HIR_TY_LONG_DOUBLE ||
+                         fn->func.params[i]->kind == HIR_TY_FLOAT128)) continue;   // Never passed
                     if (!reject_long_double(tc, fn->func.params[i], expr->call.args[i]->span,
-                                            "this parameter has type `long double`")) {
+                                            "this parameter has type `%s`")) {
                         continue;
                     }
                     if (!is_assignable(fn->func.params[i], expr->call.args[i], args[i]->type)) {
@@ -2727,7 +2757,7 @@ static HirExpr *check_expr_kind(TypeChecker *tc, const AstExpr *expr) {
                     diag_emit(tc->diag, DIAG_ERROR, expr->span, msg, "its size is not a number of bytes");
                     return out;
                 }
-                if (!reject_long_double(tc, ty, operand->span, "this has type `long double`")) return out;
+                if (!reject_long_double(tc, ty, operand->span, "this has type `%s`")) return out;
             }
             if (ty->kind == HIR_TY_ERROR) return out;
             if (ty->kind == HIR_TY_VOID || ty->size == 0) {
@@ -2995,7 +3025,7 @@ static HirExpr *peek_init_value(InitCtx *ic, const AstExpr *ast) {
 }
 
 static void init_scalar(InitCtx *ic, HirType *ty, size_t off, const AstExpr *ast) {
-    if (!reject_long_double(ic->tc, ty, ast->span, "this initializes a `long double`")) {
+    if (!reject_long_double(ic->tc, ty, ast->span, "this initializes a `%s`")) {
         ic->ok = false;
         return;
     }
@@ -3258,7 +3288,7 @@ static HirExpr *check_compound(TypeChecker *tc, const AstExpr *expr, HirExpr *ou
     bool is_unsized = ast_ty->kind == TYPE_ARRAY && !ast_ty->array.length;
     HirType *ty = is_unsized ? resolve_unsized_array(tc, ast_ty, expr->span)
                              : completed_type(tc, resolve_ast_type(tc, ast_ty, expr->span));
-    if (ty->kind == HIR_TY_ERROR || !reject_long_double(tc, ty, expr->span, "this has type `long double`")) return out;
+    if (ty->kind == HIR_TY_ERROR || !reject_long_double(tc, ty, expr->span, "this has type `%s`")) return out;
     if (ty->kind == HIR_TY_VOID || ty->kind == HIR_TY_FUNC || is_incomplete(ty)) {
         char tbuf[128], msg[256];
         format_type_name(ty, tbuf, sizeof(tbuf));
@@ -3712,7 +3742,7 @@ static HirStmt *check_stmt(TypeChecker *tc, const AstStmt *stmt) {
                           "function declarations inside functions are not supported yet",
                           "declare it at file scope");
                 var_ty = tc->ty_error;
-            } else if (!reject_long_double(tc, var_ty, stmt->span, "a `long double` variable")) {
+            } else if (!reject_long_double(tc, var_ty, stmt->span, "a `%s` variable")) {
                 var_ty = tc->ty_error;
             } else if (is_incomplete(var_ty)) {
                 report_incomplete(tc, var_ty, stmt->span, "a variable needs a complete type");
@@ -4732,7 +4762,7 @@ static void check_global(TypeChecker *tc, const AstDecl *d) {
                   "declaring a function with a typedef of a function type is not supported yet",
                   "write out the parameter list");
         ty = tc->ty_error;
-    } else if (!is_extern && !reject_long_double(tc, ty, d->span, "a `long double` variable")) {
+    } else if (!is_extern && !reject_long_double(tc, ty, d->span, "a `%s` variable")) {
         ty = tc->ty_error;
     } else if (ty->kind != HIR_TY_ERROR && (ty->kind == HIR_TY_VOID || (!is_extern && is_incomplete(ty)))) {
         if (ty->kind == HIR_TY_VOID) {
@@ -4917,10 +4947,12 @@ static void check_definition_signature(TypeChecker *tc, const AstDecl *d, HirFun
         if (is_incomplete(fn->params[p].type)) {
             report_incomplete(tc, fn->params[p].type, param->span, "a parameter needs a complete type");
         }
-        reject_long_double(tc, fn->params[p].type, param->span, "a `long double` parameter");
+        reject_long_double(tc, fn->params[p].type, param->span, "a `%s` parameter");
+        reject_float128_struct(tc, fn->params[p].type, param->span, "this parameter");
     }
     const HirType *ret = fn->return_type;
-    reject_long_double(tc, ret, d->span, "returns `long double`");
+    reject_long_double(tc, ret, d->span, "returns `%s`");
+    reject_float128_struct(tc, ret, d->span, "the return value");
     if (ret->kind != HIR_TY_VOID && ret->kind != HIR_TY_ERROR && is_incomplete(ret)) {
         report_incomplete(tc, ret, d->span, "the return type needs to be complete");
     }
@@ -5062,6 +5094,7 @@ HirModule *typeck_lower_ast(const AstTranslationUnit *tu, Arena *hir_arena,
     tc.ty_float  = make_primitive_type(hir_arena, HIR_TY_FLOAT,  4, 4);
     tc.ty_double = make_primitive_type(hir_arena, HIR_TY_DOUBLE, 8, 8);
     tc.ty_long_double = make_primitive_type(hir_arena, HIR_TY_LONG_DOUBLE, 16, 16);
+    tc.ty_float128 = make_primitive_type(hir_arena, HIR_TY_FLOAT128, 16, 16);
 
     // Built-in `typedef struct __va_list_tag { ... } va_list[1];` with the System V layout,
     // so a `va_list` can be handed to libc's `vprintf` family

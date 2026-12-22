@@ -21,6 +21,7 @@ typedef enum {
     TYPE_FLOAT,
     TYPE_DOUBLE,
     TYPE_LONG_DOUBLE,
+    TYPE_FLOAT128,     // `__float128` or `_Float128`
     TYPE_STRUCT,       // `struct T` or `union T`
     TYPE_ENUM,         // `enum T`: an integer type chosen from its values
     TYPE_POINTER,

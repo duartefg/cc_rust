@@ -474,6 +474,10 @@ static InternedStr parse_asm_label(Parser *p) {
     return len > 0 ? intern_slice(p->interner, buf, len) : NULL;
 }
 
+static bool is_float128_word(Token tok) {
+    return token_is(tok, "__float128") || token_is(tok, "_Float128");
+}
+
 static bool is_complex_word(Token tok) {
     return token_is(tok, "_Complex") || token_is(tok, "__complex__");
 }
@@ -498,7 +502,7 @@ static bool is_type_start(const Parser *p) {
             return true;
         case TOKEN_IDENTIFIER:
             return is_typedef_name(p, p->current) || is_ignored_word(p->current) || is_typeof(p->current) ||
-                   token_is(p->current, "_Atomic") || is_complex_word(p->current) ||
+                   token_is(p->current, "_Atomic") || is_complex_word(p->current) || is_float128_word(p->current) ||
                    is_attribute_start(p->current) || is_alignas(p->current) || is_thread_word(p->current);
         case TOKEN_LBRACKET:
             return is_std_attribute_start((Parser *)p);   // Only reads ahead
@@ -891,6 +895,14 @@ static void parse_decl_specs(Parser *p, DeclSpecs *specs) {
             if (words == 0) w.first = p->current;
             advance(p);
             (*count)++;
+            words++;
+            continue;
+        }
+        if (is_float128_word(p->current)) {
+            if (words == 0) w.first = p->current;
+            advance(p);
+            type->kind = TYPE_FLOAT128;
+            w.n_other++;
             words++;
             continue;
         }
@@ -1326,6 +1338,10 @@ static double parse_float_literal(Parser *p, Token tok, int *flags) {
     }
     if ((end[0] == 'l' || end[0] == 'L') && end[1] == '\0') {
         parser_error_at(p, tok, "`long double` constants are not supported yet", "`L` suffix");
+        return v;
+    }
+    if (((end[0] == 'q' || end[0] == 'Q') && end[1] == '\0') || strcmp(end, "f128") == 0 || strcmp(end, "F128") == 0) {
+        parser_error_at(p, tok, "`__float128` constants are not supported yet", "`q` or `f128` suffix");
         return v;
     }
     if (end[0] != '\0') invalid_suffix(p, tok, end, "floating");
@@ -2540,6 +2556,7 @@ static void print_type(const AstType *t) {
         case TYPE_FLOAT:        printf("float"); break;
         case TYPE_DOUBLE:       printf("double"); break;
         case TYPE_LONG_DOUBLE:  printf("long double"); break;
+        case TYPE_FLOAT128:     printf("__float128"); break;
         case TYPE_STRUCT:       printf("%s %s", t->is_union ? "union" : "struct", t->struct_name); break;
         case TYPE_ENUM:         printf("enum %s", t->enum_def->tag ? t->enum_def->tag : "(anonymous)"); break;
         case TYPE_TYPEDEF_NAME: printf("%s", t->typedef_name); break;
