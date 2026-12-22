@@ -155,6 +155,19 @@ static void lower_cond(MirBuilder *b, const HirExpr *cond, MirBlockId then_bb,
                        MirBlockId else_bb, Span span);
 
 // Lowers a pointer that is about to be dereferenced or called to a local that holds it
+// Whether a place reached through a pointer of type `a` has the type it has through `b`
+static bool same_pointee(const HirType *a, const HirType *b) {
+    if (a == b) return true;
+    if (a->kind != HIR_TY_POINTER || b->kind != HIR_TY_POINTER) return false;
+    const HirType *x = a->pointee, *y = b->pointee;
+    if (x == y) return true;
+    if (x->kind != y->kind || x->size != y->size) return false;
+    if (x->kind == HIR_TY_STRUCT) return x->struct_def == y->struct_def;
+    if (x->kind == HIR_TY_ARRAY) return x->array.elem->kind == y->array.elem->kind &&
+                                        x->array.elem->size == y->array.elem->size;
+    return x->kind != HIR_TY_FUNC && x->kind != HIR_TY_VECTOR;
+}
+
 static MirLocalId lower_pointer_to_local(MirBuilder *b, const HirExpr *ptr) {
     MirOperand op = lower_expr_to_operand(b, ptr);
     HirType *ty = ptr->type;
@@ -163,7 +176,9 @@ static MirLocalId lower_pointer_to_local(MirBuilder *b, const HirExpr *ptr) {
         ty->kind = HIR_TY_POINTER;
         ty->size = ty->align = 8;
         ty->pointee = ptr->type->array.elem;
-    } else if (op.kind == MIR_OP_COPY && !op.place.deref && !op.place.field) {
+    } else if (op.kind == MIR_OP_COPY && !op.place.deref && !op.place.field &&
+               same_pointee(b->body->locals[op.place.local].type, ty)) {
+        // Not for `*(u16 *)p` with `char *p`: `(*p)` would be one byte
         return op.place.local;
     }
     // `*s.p` / `**pp`: copy the pointer into a borrow temp, which reads it without moving it
