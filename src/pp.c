@@ -719,6 +719,8 @@ static bool expand_macro(Preprocessor *pp, PPToken *name) {
         case MACRO_HAS_INCLUDE:
         case MACRO_HAS_INCLUDE_NEXT:
         case MACRO_HAS_BUILTIN:
+        case MACRO_HAS_ATTRIBUTE:
+        case MACRO_HAS_FEATURE:
             pp_error(pp, name->tok.span, pp_format(pp, "`%s` can only be used in `#if` and `#elif`", id),
                      "outside a conditional directive");
             return false;
@@ -1056,7 +1058,14 @@ static PPToken eval_has_include(Preprocessor *pp, const PPToken *name, bool is_n
 // The built-in functions and types this compiler has, for `__has_builtin`
 static const char *const BUILTINS[] = {
     "__builtin_unreachable", "__builtin_trap", "__builtin_expect", "__builtin_complex", "__builtin_constant_p",
-    "__builtin_ia32_pause",
+    "__builtin_ia32_pause", "__builtin_prefetch",
+    "__builtin_huge_val", "__builtin_huge_valf", "__builtin_inf", "__builtin_inff", "__builtin_nan", "__builtin_nanf",
+    "__builtin_nans", "__builtin_nansf", "__builtin_signbit", "__builtin_signbitf", "__builtin_isgreater",
+    "__builtin_isgreaterequal", "__builtin_isless", "__builtin_islessequal", "__builtin_islessgreater",
+    "__builtin_isunordered", "__builtin_clz", "__builtin_clzl", "__builtin_clzll", "__builtin_ctz", "__builtin_ctzl",
+    "__builtin_ctzll", "__builtin_popcount", "__builtin_popcountl", "__builtin_popcountll", "__builtin_ffs",
+    "__builtin_ffsl", "__builtin_ffsll", "__builtin_parity", "__builtin_parityl", "__builtin_parityll",
+    "__builtin_bswap16", "__builtin_bswap32", "__builtin_bswap64",
     "__builtin_offsetof", "__builtin_va_list",
     "__atomic_load_n", "__atomic_store_n", "__atomic_exchange_n", "__atomic_compare_exchange_n", "__atomic_load",
     "__atomic_store", "__atomic_exchange", "__atomic_compare_exchange", "__atomic_fetch_add", "__atomic_add_fetch",
@@ -1070,8 +1079,28 @@ static const char *const BUILTINS[] = {
     "__sync_val_compare_and_swap", "__sync_lock_test_and_set", "__sync_lock_release", "__sync_synchronize",
 };
 
-// `__has_builtin(name)`, read raw from the queue
-static PPToken eval_has_builtin(Preprocessor *pp, const PPToken *name) {
+// The attributes `__has_attribute` answers 1 for: those the compiler honors, and the hints
+// it may ignore without changing what the program does. Not `cleanup`, `constructor` or
+// others it would ignore wrongly, nor those it refuses (`vector_size`).
+static const char *const ATTRIBUTES[] = {
+    "packed", "aligned", "mode", "noreturn", "unused", "used", "deprecated", "unavailable", "noinline",
+    "always_inline", "cold", "hot", "pure", "const", "malloc", "alloc_size", "alloc_align", "assume_aligned",
+    "nonnull", "returns_nonnull", "nothrow", "leaf", "format", "format_arg", "sentinel", "warn_unused_result",
+    "may_alias", "fallthrough", "flatten", "artificial", "error", "warning", "nonstring", "access",
+    "no_sanitize", "no_sanitize_address", "no_sanitize_undefined", "no_instrument_function", "noclone", "noipa",
+    "optimize", "target", "visibility", "designated_init", "expected_throw", "counted_by", "copy",
+    "externally_visible", "no_reorder", "noplt", "retain", "maybe_unused", "nodiscard", "no_stack_protector",
+    "no_split_stack", "no_profile_instrument_function", "null_terminated_string_arg", "fd_arg", "fd_arg_read",
+    "fd_arg_write", "tainted_args",
+};
+
+// The C11 features `__has_feature` and `__has_extension` answer 1 for
+static const char *const FEATURES[] = {
+    "c_alignas", "c_alignof", "c_atomic", "c_generic_selections", "c_static_assert", "c_thread_local",
+};
+
+// `__has_builtin(name)` and the others, read raw from the queue: 1 if `name` is in `names`
+static PPToken eval_has_name(Preprocessor *pp, const PPToken *name, const char *const *names, size_t count) {
     PPToken result = { .tok = token_with_text(pp, name->tok, TOKEN_NUMBER, "0") };
     PPToken open = pp_read(pp);
     PPToken word = open.tok.type == TOKEN_LPAREN ? pp_read(pp) : open;
@@ -1080,11 +1109,21 @@ static PPToken eval_has_builtin(Preprocessor *pp, const PPToken *name) {
         // Up to the `)`, so that it gives one error
         while (open.tok.type == TOKEN_LPAREN && !close.is_sentinel && close.tok.type != TOKEN_RPAREN) close = pp_read(pp);
         if (close.is_sentinel) push_token(pp, close);
-        pp_error(pp, name->tok.span, "`__has_builtin` takes a parenthesized name", "expected `(name)`");
+        pp_error(pp, name->tok.span, pp_format(pp, "`%s` takes a parenthesized name", tok_name(pp, name->tok)),
+                 "expected `(name)`");
         return result;
     }
-    for (size_t i = 0; i < sizeof(BUILTINS) / sizeof(BUILTINS[0]); i++) {
-        if (tok_is(word.tok, BUILTINS[i])) result.tok = token_with_text(pp, name->tok, TOKEN_NUMBER, "1");
+    // `__packed__` is `packed`
+    const char *s = word.tok.start;
+    int len = word.tok.length;
+    if (names == ATTRIBUTES && len > 4 && s[0] == '_' && s[1] == '_' && s[len - 1] == '_' && s[len - 2] == '_') {
+        s += 2;
+        len -= 4;
+    }
+    for (size_t i = 0; i < count; i++) {
+        if ((int)strlen(names[i]) == len && memcmp(names[i], s, len) == 0) {
+            result.tok = token_with_text(pp, name->tok, TOKEN_NUMBER, "1");
+        }
     }
     return result;
 }
@@ -1138,7 +1177,11 @@ static bool eval_condition(Preprocessor *pp, Token directive) {
             } else if (m && (m->kind == MACRO_HAS_INCLUDE || m->kind == MACRO_HAS_INCLUDE_NEXT)) {
                 t = eval_has_include(pp, &t, m->kind == MACRO_HAS_INCLUDE_NEXT);
             } else if (m && m->kind == MACRO_HAS_BUILTIN) {
-                t = eval_has_builtin(pp, &t);
+                t = eval_has_name(pp, &t, BUILTINS, sizeof(BUILTINS) / sizeof(BUILTINS[0]));
+            } else if (m && m->kind == MACRO_HAS_ATTRIBUTE) {
+                t = eval_has_name(pp, &t, ATTRIBUTES, sizeof(ATTRIBUTES) / sizeof(ATTRIBUTES[0]));
+            } else if (m && m->kind == MACRO_HAS_FEATURE) {
+                t = eval_has_name(pp, &t, FEATURES, sizeof(FEATURES) / sizeof(FEATURES[0]));
             } else if (expand_macro(pp, &t)) {
                 continue;
             }
@@ -1718,6 +1761,9 @@ void pp_init(Preprocessor *pp, Arena *arena, StringInterner *interner,
     define_builtin(pp, "__has_include", MACRO_HAS_INCLUDE);
     define_builtin(pp, "__has_include_next", MACRO_HAS_INCLUDE_NEXT);
     define_builtin(pp, "__has_builtin", MACRO_HAS_BUILTIN);
+    define_builtin(pp, "__has_attribute", MACRO_HAS_ATTRIBUTE);
+    define_builtin(pp, "__has_feature", MACRO_HAS_FEATURE);
+    define_builtin(pp, "__has_extension", MACRO_HAS_FEATURE);
     define_builtin(pp, "_Pragma", MACRO_PRAGMA);
 
     push_file(pp, intern_cstr(interner, filename), source, -1, false, (Span){0});

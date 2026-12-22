@@ -205,6 +205,38 @@ static const char STDATOMIC_H[] =
     "#endif\n";
 
 // <complex.h> is the system's, which defines `CMPLX` only for gcc and clang
+// The compiler's half of <limits.h>, as gcc has one: glibc's takes the constants from it
+// when the compiler is gcc (`__GNUC__`), and adds `MB_LEN_MAX` and the C23 widths. Else
+// glibc's defines them all.
+static const char LIMITS_H[] =
+    "#if defined __GNUC__ && !defined _GCC_LIMITS_H_\n"
+    "#define _GCC_LIMITS_H_\n"
+    "#define CHAR_BIT 8\n"
+    "#define SCHAR_MIN (-SCHAR_MAX - 1)\n"
+    "#define SCHAR_MAX __SCHAR_MAX__\n"
+    "#define UCHAR_MAX (SCHAR_MAX * 2 + 1)\n"
+    "#define CHAR_MIN SCHAR_MIN\n"
+    "#define CHAR_MAX SCHAR_MAX\n"
+    "#define SHRT_MIN (-SHRT_MAX - 1)\n"
+    "#define SHRT_MAX __SHRT_MAX__\n"
+    "#define USHRT_MAX (SHRT_MAX * 2 + 1)\n"
+    "#define INT_MIN (-INT_MAX - 1)\n"
+    "#define INT_MAX __INT_MAX__\n"
+    "#define UINT_MAX (INT_MAX * 2U + 1U)\n"
+    "#define LONG_MIN (-LONG_MAX - 1L)\n"
+    "#define LONG_MAX __LONG_MAX__\n"
+    "#define ULONG_MAX (LONG_MAX * 2UL + 1UL)\n"
+    "#define LLONG_MIN (-LLONG_MAX - 1LL)\n"
+    "#define LLONG_MAX __LONG_LONG_MAX__\n"
+    "#define ULLONG_MAX (LLONG_MAX * 2ULL + 1ULL)\n"
+    "#endif\n"
+    "#include_next <limits.h>\n"
+    "#if defined __USE_GNU && !defined LONG_LONG_MAX\n"
+    "#define LONG_LONG_MIN (-LONG_LONG_MAX - 1LL)\n"
+    "#define LONG_LONG_MAX __LONG_LONG_MAX__\n"
+    "#define ULONG_LONG_MAX (LONG_LONG_MAX * 2ULL + 1ULL)\n"
+    "#endif\n";
+
 static const char COMPLEX_H[] =
     "#include_next <complex.h>\n"
     "#ifndef CMPLX\n"
@@ -303,6 +335,7 @@ static const struct {
     const char *text;
 } BUILTIN_HEADERS[] = {
     { "complex.h", COMPLEX_H },
+    { "limits.h", LIMITS_H },
     { "stdalign.h", STDALIGN_H },
     { "tgmath.h", TGMATH_H },
     { "stdatomic.h", STDATOMIC_H },

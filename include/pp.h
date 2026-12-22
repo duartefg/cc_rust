@@ -36,6 +36,8 @@ typedef enum {
     MACRO_HAS_INCLUDE,   // __has_include
     MACRO_HAS_INCLUDE_NEXT,
     MACRO_HAS_BUILTIN,      // `__has_builtin(__builtin_unreachable)`: whether this compiler has it
+    MACRO_HAS_ATTRIBUTE,    // `__has_attribute(packed)`: whether it is honored, or safe to ignore
+    MACRO_HAS_FEATURE,      // `__has_feature(x)` and `__has_extension(x)`: the C11 features it has
     MACRO_PRAGMA,        // _Pragma
 } MacroKind;
 

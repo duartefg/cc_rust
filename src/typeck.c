@@ -1078,8 +1078,341 @@ static HirExpr *check_expr(TypeChecker *tc, const AstExpr *expr);
 // `__builtin_trap()` call `abort()`, so that a path that
 // reaches one ends, also for the safety checks. `__builtin_expect(e, c)` is `e`, as a
 // `long`. NULL for another name.
+static HirExpr *plain_value(TypeChecker *tc, HirExpr *e, HirType **type);
+
+static HirExpr *new_node(TypeChecker *tc, HirExprKind kind, HirType *type, Span span) {
+    HirExpr *e = ARENA_NEW(tc->arena, HirExpr);
+    e->kind = kind;
+    e->type = type;
+    e->span = span;
+    return e;
+}
+
+static HirExpr *int_node(TypeChecker *tc, HirType *type, unsigned long long v, Span span) {
+    HirExpr *e = new_node(tc, HIR_EXPR_INT_LIT, type, span);
+    e->int_val = hir_int_normalize(type, v);
+    return e;
+}
+
+static HirExpr *binary_node(TypeChecker *tc, TokenType op, HirExpr *lhs, HirExpr *rhs, HirType *type) {
+    HirExpr *e = new_node(tc, HIR_EXPR_BINARY, type, lhs->span);
+    e->binary.op = op;
+    e->binary.lhs = lhs;
+    e->binary.rhs = rhs;
+    return e;
+}
+
+// A call of `symbol` in libgcc or libm, which needs no declaration: its arguments already
+// have the types of its parameters
+static HirExpr *runtime_call(TypeChecker *tc, const char *symbol, HirType *ret, HirExpr *arg, Span span) {
+    HirExpr *call = new_node(tc, HIR_EXPR_CALL, ret, span);
+    call->call.func_name = call->call.link_name = intern_cstr(tc->interner, symbol);
+    call->call.args = ARENA_ARRAY(tc->arena, HirExpr *, 1);
+    call->call.args[0] = arg;
+    call->call.arg_count = call->call.fixed_arg_count = 1;
+    return call;
+}
+
+// A local without a name, set to `value`, whose declaration is added to `stmts`: so that
+// `value` is computed once, and used more than once
+static HirExpr *temporary(TypeChecker *tc, HirExpr *value, ArenaVec *stmts) {
+    HirStmt *decl = ARENA_NEW(tc->arena, HirStmt);
+    decl->kind = HIR_STMT_LOCAL_DECL;
+    decl->span = value->span;
+    decl->local_decl.name = intern_cstr(tc->interner, "(temporary)");
+    decl->local_decl.local_id = tc->next_local_id++;
+    decl->local_decl.type = value->type;
+    decl->local_decl.init = value;
+    ARENA_VEC_PUSH(tc->arena, *stmts, HirStmt *) = decl;
+    HirExpr *var = new_node(tc, HIR_EXPR_VAR, value->type, value->span);
+    var->is_lvalue = true;
+    var->var.name = decl->local_decl.name;
+    var->var.local_id = decl->local_decl.local_id;
+    return var;
+}
+
+// False, with an error, unless the built-in has from `lo` to `hi` arguments
+static bool builtin_arg_count(TypeChecker *tc, const AstExpr *expr, int lo, int hi) {
+    int n = expr->call.arg_count;
+    if (n >= lo && n <= hi) return true;
+    char msg[128];
+    if (lo == hi) {
+        snprintf(msg, sizeof(msg), "`%s` takes %d argument%s", expr->call.callee->ident, lo, lo == 1 ? "" : "s");
+    } else {
+        snprintf(msg, sizeof(msg), "`%s` takes %d to %d arguments", expr->call.callee->ident, lo, hi);
+    }
+    diag_emit(tc->diag, DIAG_ERROR, expr->span, msg, "wrong number of arguments");
+    return false;
+}
+
+// Argument `i` of a built-in, checked: NULL, with an error, unless it is a real number
+// (an integer if `integer`)
+static HirExpr *number_arg(TypeChecker *tc, const AstExpr *expr, int i, bool integer) {
+    HirExpr *x = check_expr(tc, expr->call.args[i]);
+    if (x->type->kind == HIR_TY_ERROR) return NULL;
+    x = promote_bits(tc, x);
+    if (integer ? is_integer_type(x->type) : is_arith_type(x->type) && !is_complex_type(x->type)) return x;
+    char msg[160], tbuf[96];
+    format_type_name(x->type, tbuf, sizeof(tbuf));
+    snprintf(msg, sizeof(msg), "`%s` needs %s, not `%s`", expr->call.callee->ident,
+             integer ? "an integer" : "a real number", tbuf);
+    diag_emit(tc->diag, DIAG_ERROR, x->span, msg, "wrong type");
+    return NULL;
+}
+
+// The number of 1 bits, and of 0 bits below the lowest 1, in `u`
+static int count_ones(unsigned long long u) {
+    int n = 0;
+    for (; u; u &= u - 1) n++;
+    return n;
+}
+
+static int trailing_zeros(unsigned long long u) {
+    int n = 0;
+    for (; u && !(u & 1); u >>= 1) n++;
+    return n;
+}
+
+// The number of bits up to the highest 1 in `u`
+static int bit_width(unsigned long long u) {
+    int n = 0;
+    for (; u; u >>= 1) n++;
+    return n;
+}
+
+static unsigned long long swap_bytes(unsigned long long u, int bytes) {
+    unsigned long long r = 0;
+    for (int i = 0; i < bytes; i++) r |= ((u >> (8 * i)) & 0xff) << (8 * (bytes - 1 - i));
+    return r;
+}
+
+// gcc's built-ins for floating-point constants and tests, and for counting bits, which
+// <math.h> and <stdbit.h> use when the compiler is gcc. NULL if `name` is none of them.
+static HirExpr *check_number_builtin(TypeChecker *tc, const AstExpr *expr, HirExpr *out) {
+    const char *name = expr->call.callee->ident;
+    if (strncmp(name, "__builtin_", 10) != 0) return NULL;
+    const char *base = name + 10;
+    Span span = expr->span;
+    ConstVal v;
+    const char *why;
+
+    // `HUGE_VAL`, `INFINITY`, `NAN` and `SNAN`: `__builtin_nan("")`, with a `NaN`'s payload
+    static const char *const consts[] = { "huge_val", "inf", "nan", "nans" };
+    for (int k = 0; k < 4; k++) {
+        size_t n = strlen(consts[k]);
+        const char *suffix = base + n;
+        if (strncmp(base, consts[k], n) != 0 || (*suffix && strcmp(suffix, "f") != 0 && strcmp(suffix, "l") != 0)) {
+            continue;
+        }
+        bool is_nan = k >= 2, is_float = *suffix == 'f';
+        if (*suffix == 'l') {
+            // In an arm never taken, as glibc's `__MATH_TG` has for `long double`
+            if (!tc->in_dead_code) {
+                diag_emit(tc->diag, DIAG_ERROR, span, "`long double` values are not supported yet",
+                          "this has type `long double`");
+                return out;
+            }
+            out->kind = HIR_EXPR_FLOAT_LIT;
+            out->type = tc->ty_long_double;
+            return out;
+        }
+        if (!builtin_arg_count(tc, expr, is_nan, is_nan)) return out;
+        uint64_t bits = 0x7ff0000000000000ull;   // Infinity
+        if (is_nan) {
+            const AstExpr *arg = expr->call.args[0];
+            unsigned long long payload = 0;
+            char *end = "";
+            if (arg->kind == EXPR_STRING_LIT && arg->str_val[0]) payload = strtoull(arg->str_val, &end, 0);
+            if (arg->kind != EXPR_STRING_LIT || *end) {
+                diag_emit(tc->diag, DIAG_ERROR, arg->span, "a `NaN`'s payload must be a string with a number",
+                          "such as `\"\"` or `\"0x12\"`");
+                return out;
+            }
+            // The quiet bit set for `nan` and clear for `nans`, which then needs another bit.
+            // A `float` has the top 22 bits of a `double`'s payload: converting a signaling one
+            // to `float` makes it quiet.
+            uint64_t quiet = 1ull << 51;
+            payload = is_float ? (payload & 0x3fffff) << 29 : payload & (quiet - 1);
+            bits |= payload | (k == 2 ? quiet : payload ? 0 : quiet >> 1);
+        }
+        out->kind = HIR_EXPR_FLOAT_LIT;
+        out->type = is_float ? tc->ty_float : tc->ty_double;
+        memcpy(&out->float_val, &bits, sizeof(bits));
+        return out;
+    }
+
+    // `signbit(x)`, as gcc computes it: 1 for a constant or a `double`, and the sign bit
+    // itself for a `float`. `copysign` gives the sign of a zero or a `NaN` too.
+    if (strcmp(base, "signbit") == 0 || strcmp(base, "signbitf") == 0 || strcmp(base, "signbitl") == 0) {
+        if (!builtin_arg_count(tc, expr, 1, 1)) return out;
+        HirExpr *x = number_arg(tc, expr, 0, false);
+        if (!x) return out;
+        if (base[7] == 'l') {
+            if (!tc->in_dead_code) {
+                diag_emit(tc->diag, DIAG_ERROR, span, "`long double` values are not supported yet",
+                          "this has type `long double`");
+            }
+            return int_node(tc, tc->ty_int, 0, span);
+        }
+        bool is_float = base[7] == 'f';
+        HirType *ty = is_float ? tc->ty_float : tc->ty_double;
+        x = coerce_numeric(tc, x, ty);
+        if (eval_const(x, &v, &why) && v.is_float) {
+            uint64_t bits;
+            memcpy(&bits, &v.f, sizeof(bits));
+            return int_node(tc, tc->ty_int, bits >> 63, span);
+        }
+        HirExpr *one = new_node(tc, HIR_EXPR_FLOAT_LIT, ty, span);
+        one->float_val = 1.0;
+        HirExpr *call = new_node(tc, HIR_EXPR_CALL, ty, span);
+        call->call.func_name = call->call.link_name = intern_cstr(tc->interner, is_float ? "copysignf" : "copysign");
+        call->call.args = ARENA_ARRAY(tc->arena, HirExpr *, 2);
+        call->call.args[0] = one;
+        call->call.args[1] = x;
+        call->call.arg_count = call->call.fixed_arg_count = 2;
+        HirExpr *zero = new_node(tc, HIR_EXPR_FLOAT_LIT, ty, span);
+        HirExpr *neg = binary_node(tc, TOKEN_LT, call, zero, tc->ty_int);
+        if (!is_float) return neg;
+        out->kind = HIR_EXPR_CONDITIONAL;
+        out->type = tc->ty_int;
+        out->conditional.cond = neg;
+        out->conditional.then_expr = int_node(tc, tc->ty_int, 0x80000000u, span);
+        out->conditional.else_expr = int_node(tc, tc->ty_int, 0, span);
+        return out;
+    }
+
+    // `isgreater(x, y)` and the others in <math.h>: comparisons that are false for a `NaN`
+    static const struct { const char *name; TokenType op; } compares[] = {
+        { "isgreater", TOKEN_GT }, { "isgreaterequal", TOKEN_GT_EQUAL }, { "isless", TOKEN_LT },
+        { "islessequal", TOKEN_LT_EQUAL }, { "islessgreater", TOKEN_BANG_EQUAL }, { "isunordered", TOKEN_EQUAL_EQUAL },
+    };
+    for (size_t k = 0; k < sizeof(compares) / sizeof(compares[0]); k++) {
+        if (strcmp(base, compares[k].name) != 0) continue;
+        if (!builtin_arg_count(tc, expr, 2, 2)) return out;
+        HirExpr *x = number_arg(tc, expr, 0, false), *y = x ? number_arg(tc, expr, 1, false) : NULL;
+        if (!y) return out;
+        if (!is_float_type(x->type) && !is_float_type(y->type)) {
+            char msg[128];
+            snprintf(msg, sizeof(msg), "`%s` needs a floating-point argument", name);
+            diag_emit(tc->diag, DIAG_ERROR, span, msg, "both are integers");
+            return out;
+        }
+        HirType *common = arith_common_type(tc, x->type, y->type);
+        x = coerce_numeric(tc, x, common);
+        y = coerce_numeric(tc, y, common);
+        TokenType op = compares[k].op;
+        if (op != TOKEN_BANG_EQUAL && op != TOKEN_EQUAL_EQUAL) return binary_node(tc, op, x, y, tc->ty_int);
+        // `x < y || x > y`, and `x != x || y != y`, each operand computed once (in a function;
+        // outside one, they are constants)
+        ArenaVec stmts = {0};
+        if (tc->current_func) {
+            x = temporary(tc, x, &stmts);
+            y = temporary(tc, y, &stmts);
+        }
+        HirExpr *test = op == TOKEN_BANG_EQUAL
+            ? binary_node(tc, TOKEN_PIPE_PIPE, binary_node(tc, TOKEN_LT, x, y, tc->ty_int),
+                          binary_node(tc, TOKEN_GT, x, y, tc->ty_int), tc->ty_int)
+            : binary_node(tc, TOKEN_PIPE_PIPE, binary_node(tc, TOKEN_BANG_EQUAL, x, x, tc->ty_int),
+                          binary_node(tc, TOKEN_BANG_EQUAL, y, y, tc->ty_int), tc->ty_int);
+        if (!stmts.len) return test;
+        HirStmt *body = ARENA_NEW(tc->arena, HirStmt);
+        body->kind = HIR_STMT_BLOCK;
+        body->span = span;
+        body->block.stmts = stmts.data;
+        body->block.stmt_count = (int)stmts.len;
+        out->kind = HIR_EXPR_STMT;
+        out->type = tc->ty_int;
+        out->block.body = body;
+        out->block.value = test;
+        return out;
+    }
+
+    // Bits: `__builtin_clz(x)` and the others, which libgcc computes, as gcc has it do when
+    // the processor may not have `lzcnt` or `popcnt`. Constants are folded.
+    static const char *const bit_ops[] = { "clz", "ctz", "popcount", "ffs", "parity" };
+    for (int k = 0; k < 5; k++) {
+        size_t n = strlen(bit_ops[k]);
+        const char *suffix = base + n;
+        if (strncmp(base, bit_ops[k], n) != 0 || (*suffix && strcmp(suffix, "l") != 0 && strcmp(suffix, "ll") != 0)) {
+            continue;
+        }
+        if (!builtin_arg_count(tc, expr, 1, 1)) return out;
+        HirExpr *x = number_arg(tc, expr, 0, true);
+        if (!x) return out;
+        bool wide = *suffix != '\0';
+        x = coerce_numeric(tc, x, !wide ? tc->ty_uint : suffix[1] ? tc->ty_ullong : tc->ty_ulong);
+        if (eval_const(x, &v, &why) && !v.is_float && (v.i != 0 || k >= 2)) {
+            unsigned long long u = wide ? (unsigned long long)v.i : (unsigned)v.i;
+            int r = 0;
+            switch (k) {
+                case 0: r = (wide ? 64 : 32) - bit_width(u); break;
+                case 1: r = trailing_zeros(u); break;
+                case 2: r = count_ones(u); break;
+                case 3: r = u ? trailing_zeros(u) + 1 : 0; break;
+                default: r = count_ones(u) & 1; break;
+            }
+            return int_node(tc, tc->ty_int, (unsigned long long)r, span);
+        }
+        char symbol[24];
+        snprintf(symbol, sizeof(symbol), "__%sdi2", bit_ops[k]);
+        HirExpr *call = runtime_call(tc, symbol, tc->ty_int, coerce_numeric(tc, x, tc->ty_ulong), span);
+        // A 32-bit value has 32 more zeros above it in 64 bits
+        if (k == 0 && !wide) return binary_node(tc, TOKEN_MINUS, call, int_node(tc, tc->ty_int, 32, span), tc->ty_int);
+        return call;
+    }
+
+    // `__builtin_bswap32(x)`: its bytes in the other order
+    int swap_bits = strcmp(base, "bswap16") == 0 ? 16 : strcmp(base, "bswap32") == 0 ? 32
+                  : strcmp(base, "bswap64") == 0 ? 64 : 0;
+    if (swap_bits) {
+        if (!builtin_arg_count(tc, expr, 1, 1)) return out;
+        HirExpr *x = number_arg(tc, expr, 0, true);
+        if (!x) return out;
+        HirType *ty = swap_bits == 16 ? tc->ty_ushort : swap_bits == 32 ? tc->ty_uint : tc->ty_ulong;
+        x = coerce_numeric(tc, x, ty);
+        if (eval_const(x, &v, &why) && !v.is_float) {
+            return int_node(tc, ty, swap_bytes((unsigned long long)v.i, swap_bits / 8), span);
+        }
+        if (swap_bits == 64) return runtime_call(tc, "__bswapdi2", ty, x, span);
+        HirExpr *call = runtime_call(tc, "__bswapsi2", tc->ty_uint, coerce_numeric(tc, x, tc->ty_uint), span);
+        if (swap_bits == 32) return call;
+        // Two bytes end up at the top of four
+        return coerce_numeric(tc, binary_node(tc, TOKEN_RSHIFT, call, int_node(tc, tc->ty_int, 16, span), tc->ty_uint),
+                              ty);
+    }
+
+    // `__builtin_prefetch(p, rw, locality)`: only a hint, but `p` is computed
+    if (strcmp(base, "prefetch") == 0) {
+        if (!builtin_arg_count(tc, expr, 1, 3)) return out;
+        HirExpr *p = check_expr(tc, expr->call.args[0]);
+        if (p->type->kind == HIR_TY_ERROR) return out;
+        HirType *pty;
+        p = plain_value(tc, p, &pty);
+        if (p->type->kind != HIR_TY_POINTER) {
+            diag_emit(tc->diag, DIAG_ERROR, p->span, "`__builtin_prefetch` needs a pointer", "not a pointer");
+            return out;
+        }
+        for (int i = 1; i < expr->call.arg_count; i++) {
+            HirExpr *c = check_expr(tc, expr->call.args[i]);
+            if (c->type->kind == HIR_TY_ERROR) return out;
+            if (!is_integer_type(c->type) || !eval_const(c, &v, &why)) {
+                diag_emit(tc->diag, DIAG_ERROR, c->span, "`__builtin_prefetch` needs constant hints",
+                          "not an integer constant");
+                return out;
+            }
+        }
+        out->kind = HIR_EXPR_CAST;
+        out->type = tc->ty_void;
+        out->unary.operand = p;
+        return out;
+    }
+    return NULL;
+}
+
 static HirExpr *check_gnu_builtin(TypeChecker *tc, const AstExpr *expr, HirExpr *out) {
     InternedStr name = expr->call.callee->ident;
+    HirExpr *number = check_number_builtin(tc, expr, out);
+    if (number) return number;
     if (strcmp(name, "__builtin_constant_p") == 0) {
         // 1 for an integer constant expression; the operand is not evaluated
         if (expr->call.arg_count != 1) {
