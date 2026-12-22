@@ -2480,6 +2480,22 @@ static uint32_t heap_owner(const CheckCtx *cx, const SlotInfo *slots, const MirR
     }
 }
 
+// Whether parameter `p` is set anywhere in the function, so that `*p` may be other memory
+// at different times
+static bool is_param_set(const MirBody *body, MirLocalId p) {
+    for (uint32_t b = 0; b < body->block_count; b++) {
+        const MirBasicBlock *bb = &body->blocks[b];
+        for (int i = 0; i < bb->stmt_count; i++) {
+            const MirStmt *st = &bb->stmts[i];
+            if (st->kind == MIR_STMT_ASSIGN && !st->assign.lhs.deref && st->assign.lhs.local == p) return true;
+            // Its address may let something else set it
+            if (st->kind == MIR_STMT_ASSIGN && st->assign.rhs.kind == MIR_RV_REF &&
+                !st->assign.rhs.ref_place.deref && st->assign.rhs.ref_place.local == p) return true;
+        }
+    }
+    return false;
+}
+
 static void transfer_stmt(const CheckCtx *cx, SlotInfo *slots, const MirStmt *stmt) {
     const MirBody *body = cx->body;
     const SlotTable *t = cx->t;
@@ -2567,8 +2583,10 @@ static void transfer_stmt(const CheckCtx *cx, SlotInfo *slots, const MirStmt *st
             break;
     }
 
-    // Catch storing a stack-local borrow into an outliving pointer parameter (`*out_ptr = &local`)
-    if (cx->emit_errors && lhs.deref && body->locals[lhs.local].is_param &&
+    // Catch storing a stack-local borrow into an outliving pointer parameter (`*out_ptr = &local`).
+    // When the parameter is never changed, check_kept_address follows the store instead: it
+    // is fine if the function stores something else there while the local exists.
+    if (cx->emit_errors && lhs.deref && body->locals[lhs.local].is_param && is_param_set(body, lhs.local) &&
         rhs.kind == MIR_RV_USE && rhs.use.kind == MIR_OP_COPY) {
         MirLocalId target;
         if (operand_target(cx, slots, rhs.use, &target) != PROV_UNKNOWN) {
@@ -4208,19 +4226,31 @@ static bool apply_null_tests(const CheckCtx *cx, SlotInfo *slots, const NullTest
 }
 
 // ----------------------------------------------------------------------------
-// Addresses of locals left in global variables
+// Addresses of locals left in global variables, or in the caller's memory
 // ----------------------------------------------------------------------------
 //
 // `current = &item; run(); current = 0;` is fine: the global is set again while `item`
 // still exists. So a store is followed along every path, and reported if the local can go
-// out of scope before the function stores something else in the same place.
+// out of scope before the function stores something else in the same place. The same goes
+// for memory that a parameter points to, as in Lua's
+// `lj.previous = L->errorJmp; L->errorJmp = &lj; ...; L->errorJmp = lj.previous;`.
 
 typedef struct {
-    InternedStr symbol;    // NULL: not a store to a global variable
+    InternedStr symbol;    // A global variable; else NULL
+    MirLocalId param;      // Else, with `is_param`: the parameter that points to it
+    bool is_param;
     bool is_exact;         // `lo` and `hi` are known: not `table[i]`
     size_t lo, hi;
     const HirType *type;
 } GlobalPlace;
+
+static bool is_stored_place(GlobalPlace p) {
+    return p.symbol || p.is_param;
+}
+
+static bool same_stored_base(GlobalPlace a, GlobalPlace b) {
+    return a.symbol == b.symbol && a.is_param == b.is_param && (!a.is_param || a.param == b.param);
+}
 
 // The part of a global variable that statement `at` of `bb` writes
 static GlobalPlace stored_global(const MirBody *body, const MirBasicBlock *bb, int at) {
@@ -4234,8 +4264,10 @@ static GlobalPlace stored_global(const MirBody *body, const MirBasicBlock *bb, i
     for (int i = at;; ) {
         if (place.field) out.lo += place.field->offset;
         const MirLocalDecl *base = &body->locals[place.local];
-        if (base->global) {
+        if (base->global || base->is_param) {
             out.symbol = base->global;
+            out.is_param = !base->global;
+            out.param = place.local;
             out.hi = out.lo + size;
             return out;
         }
@@ -4294,7 +4326,7 @@ static bool outlives_local(const MirBody *body, MirBlockId from, int at, GlobalP
                 ends = true;
             } else {
                 GlobalPlace g = stored_global(body, bb, i);
-                ends = g.symbol == stored.symbol && g.is_exact && stored.is_exact &&
+                ends = is_stored_place(g) && same_stored_base(g, stored) && g.is_exact && stored.is_exact &&
                        g.lo <= stored.lo && g.hi >= stored.hi;
             }
         }
@@ -4316,9 +4348,16 @@ static bool outlives_local(const MirBody *body, MirBlockId from, int at, GlobalP
 
 static void report_kept_address(const CheckCtx *cx, MirBlockId b, int at, GlobalPlace stored, MirLocalId target) {
     if (!outlives_local(cx->body, b, at, stored, target)) return;
-    const HirGlobal *g = find_global(cx, stored.symbol);
     const char *local = cx->body->locals[target].name;
     char path[96] = "", msg[320];
+    if (stored.is_param) {
+        snprintf(msg, sizeof(msg), "dangling pointer: cannot store address of stack variable `%s` into outliving pointer `%s`",
+                 local, cx->body->locals[stored.param].name);
+        diag_emit(cx->diag, DIAG_ERROR, cx->body->blocks[b].stmts[at].span, msg,
+                  "store something else there before the local is gone");
+        return;
+    }
+    const HirGlobal *g = find_global(cx, stored.symbol);
     if (g && g->type->kind == HIR_TY_STRUCT && stored.is_exact) {
         mir_field_path(g->type, stored.lo, stored.type, path, sizeof(path));
     }
@@ -4340,7 +4379,9 @@ static void check_global_store(const CheckCtx *cx, const SlotInfo *slots, MirBlo
     if (type_is_pointer(ty)) {
         if (rvalue_target(cx, slots, rhs, &target) == PROV_UNKNOWN) return;
         GlobalPlace stored = stored_global(cx->body, bb, at);
-        if (stored.symbol) report_kept_address(cx, b, at, stored, target);
+        if (stored.symbol || (stored.is_param && !is_param_set(cx->body, stored.param))) {
+            report_kept_address(cx, b, at, stored, target);
+        }
         return;
     }
     // A struct: look at each pointer in it
@@ -4351,7 +4392,7 @@ static void check_global_store(const CheckCtx *cx, const SlotInfo *slots, MirBlo
     for (uint32_t f = lo; f < hi; f++) {
         if (slots[f].prov != PROV_LOCAL_STACK && slots[f].prov != PROV_LOCAL_LOAN) continue;
         GlobalPlace stored = stored_global(cx->body, bb, at);
-        if (!stored.symbol) return;
+        if (!stored.symbol) return;   // Through a parameter: transfer_stmt looks at those
         stored.lo += cx->t->field[f].offset - start;
         stored.hi = stored.lo + 8;
         stored.type = cx->t->field[f].type;

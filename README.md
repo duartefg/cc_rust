@@ -22,13 +22,13 @@ cc_rust compiles real C programs unmodified, with the system's own headers:
 
 | Program | What was checked |
 |---|---|
-| [Lua 5.5](https://github.com/lua/lua) (33 files) | Builds an interpreter, including the `&&label` jump table of its main loop, that passes the 25 files of Lua's test suite that run without its internal test library, with the same results as gcc's build. 32 of its 39 files, test libraries included, pass the safety checks; the other 7 need `--no-safety` |
+| [Lua 5.5](https://github.com/lua/lua) (33 files) | Builds an interpreter, including the `&&label` jump table of its main loop, that passes the 25 files of Lua's test suite that run without its internal test library, with the same results as gcc's build. 33 of its 39 files, test libraries included, pass the safety checks; the other 6 need `--no-safety` |
 | [cJSON](https://github.com/DaveGamble/cJSON) | All 21 of its unit test programs (Unity) give the same results as gcc's build |
 | [inih](https://github.com/benhoyt/inih) | 17 configurations of its test suite match gcc's output and run clean under Valgrind |
 | [sds](https://github.com/antirez/sds), [tiny-AES-c](https://github.com/kokke/tiny-AES-c), [jsmn](https://github.com/zserge/jsmn), [parson](https://github.com/kgabis/parson) | Their test programs match gcc's output |
 | [crypto-algorithms](https://github.com/B-Con/crypto-algorithms), [optparse](https://github.com/skeeto/optparse), [genann](https://github.com/codeplea/genann), [c4](https://github.com/rswier/c4), [linenoise](https://github.com/antirez/linenoise), [kilo](https://github.com/antirez/kilo), [microui](https://github.com/rxi/microui), [tiny-regex-c](https://github.com/kokke/tiny-regex-c), readline's examples | Compile |
 
-Of the 102 files of these programs that gcc compiles, 79 pass every safety check and 21 more compile with `--no-safety`. The checks stop at real bugs, such as an unchecked `malloc` result, and at patterns they cannot yet prove safe, such as Lua's `L->errorJmp = &lj`, which is undone before the function returns. Two files are rejected: tiny-regex-c's tests cast a pointer to `int` and use a variable-length array.
+Of the 102 files of these programs that gcc compiles, 80 pass every safety check and 20 more compile with `--no-safety`. The checks stop at real bugs, such as an unchecked `malloc` result, and at patterns they cannot yet prove safe. In Lua those are two mutable pointers into the garbage collector's state at once, a variable that a loop sets before every use in ways the checks cannot follow, and a global function pointer they cannot tell is set. Two files are rejected: tiny-regex-c's tests cast a pointer to `int` and use a variable-length array.
 
 Of the 677 headers in `/usr/include` that gcc accepts in a test program, cc_rust compiles 674. The three it does not are `numa.h`, `msgpack.h` and `lirc_driver.h`.
 
@@ -47,7 +47,7 @@ Measured on an Intel Core i9-13900K, against gcc 16.2 and clang 23.1, on Linux x
 | clang `-O0` | 0.61 s | 97 MB |
 | clang `-O2` | 1.83 s | 112 MB |
 
-Without the safety checks, cc_rust compiles as fast as clang `-O0`. The checks are whole-function dataflow analyses, so their cost grows with the size of a function more than with the size of a file: `luaV_execute`, the interpreter's loop of 1,249 basic blocks and 6,000 variables, takes 1.0 s of the 1.64 s, and Lua's other 32 files take 0.4 s together. cc_rust's time includes the second compile, with `--no-safety`, of the 6 Lua files the checks reject.
+Without the safety checks, cc_rust compiles as fast as clang `-O0`. The checks are whole-function dataflow analyses, so their cost grows with the size of a function more than with the size of a file: `luaV_execute`, the interpreter's loop of 1,249 basic blocks and 6,000 variables, takes 1.0 s of the 1.64 s, and Lua's other 32 files take 0.4 s together. cc_rust's time includes the second compile, with `--no-safety`, of the 5 Lua files the checks reject.
 
 **Running the Lua it builds** (small scripts: recursive calls, table loops and hashing, string formatting and pattern matching, sorting):
 
@@ -153,6 +153,7 @@ cc_rust's code runs 1.2 to 1.45 times as long as gcc `-O0`'s, and 2.2 to 2.6 tim
   - Uninitialized variable reads. A variable counts as set once its address is taken, as in `scanf("%d", &x)`, unless the address becomes a `const T *`, which cannot set it. Limit: if whoever gets the address never sets the variable, for example because `scanf` failed and its result was not checked, that is not reported
   - Dangling stack pointers (`return &local`), including pointers into local arrays, however they were computed (`return buf + 1`), also by a function that returns one of its arguments: `return strcpy(buf, s)`, or a call to your own `char *skip(char *s)`. The checker looks into functions defined in the same file and knows the common libc ones; other functions are trusted
   - Global variables left with the address of a local: `current = &item;` is fine if the same function stores something else in `current` before `item` goes out of scope, on every path. Locals that live until the end of `main` are exempt, as the program ends with them
+  - Memory that a parameter points to, left with the address of a local, the same way: Lua's `lj.previous = L->errorJmp; L->errorJmp = &lj; ... L->errorJmp = lj.previous;` is fine, as the function puts the old value back before `lj` is gone, on every path. If it does not, or the parameter itself is set to other memory in the function, it is an error (``cannot store address of stack variable `lj` into outliving pointer `L` ``)
   - Use-after-free & double-free
   - Use-after-move (`note: value moved here`)
   - Passing a heap pointer to a function moves it only if the function may free or store it. The checker works that out for functions defined in the same file, also through the functions they call, and knows common libc ones, so after `strcpy(p, s)`, `fgets(p, n, f)` or your own `init(p)`, `p` is still yours. Arguments passed through `...` (e.g. to `printf`) and to `const T *` parameters are borrowed too. Any other function that is only declared, or called through a pointer, is assumed to take the pointer. If the function may return its argument, `p` moves only when the result is stored or returned: after `return strcpy(p, s);` the caller owns it
