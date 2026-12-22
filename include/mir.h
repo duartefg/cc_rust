@@ -86,6 +86,8 @@ typedef struct {
             uint64_t borrowed;     // Bit i: argument i is only borrowed, the caller still owns it
             const struct HirAsm *asm_info; // `__asm__` (see HirAsm); else NULL
             int atomic_op;         // A HirAtomicOp: codegen expands the built-in
+            bool calls_back;       // A library function that may run code of the program that it
+                                   // is not given, as `raise` runs a signal handler
         } call;
     };
 } MirRvalue;

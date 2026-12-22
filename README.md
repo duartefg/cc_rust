@@ -37,6 +37,19 @@ Of the 154 files of these programs that gcc compiles, 108 pass every safety chec
 
 Of the 677 headers in `/usr/include` that gcc accepts in a test program, cc_rust compiles 674. The three it does not are `numa.h`, `msgpack.h` and `lirc_driver.h`.
 
+## What the checks do not cover
+
+A program that passes the checks has none of the errors they look for on the paths they follow, given these assumptions. Each one can let a bug through:
+
+- **Bounds.** Indexes and pointer arithmetic are not checked: `a[i]` with `i` out of range is accepted.
+- **Null from elsewhere.** Only `malloc`, `calloc` and `realloc` results, and global pointers, may be null to the checker. Pointers from parameters, from other functions (`strchr`, `getenv`, `fopen`, `strdup`), and loaded from memory are trusted not to be.
+- **Integers cast to pointers** are trusted, as a pointer from another file is.
+- **Other files.** A function that is only declared is assumed to keep any non-`const` pointer it gets, but not a pointer into the middle of owned memory (`write_all(buf + n, len)`). A file that defines `main` is taken to be the whole program: no other file calls its functions or sets its global variables.
+- **Library functions** are known by name: which arguments they keep or return, and that they free nothing and run no code of the program unless they get a function pointer. The exceptions are known too: `raise`, `kill` and `fork` may run handlers, and once the file makes a stream of its own functions (`fopencookie`) any stdio call may run them. A library function the checker does not know is treated as unknown code. `strtok(NULL, ...)` is not known to point into the string an earlier call got.
+- **`setjmp` and `longjmp`.** A second return from `setjmp` is not followed: freeing memory and then calling a function that jumps back to code that frees it again is not caught.
+- **Inline assembly** is assumed to read its inputs, write its outputs and do nothing else: not to call functions or free memory.
+- **Threads and signal handlers** that run while a function runs are not considered.
+
 ## Metrics
 
 Measured on an Intel Core i9-13900K, against gcc 16.2 and clang 23.1, on Linux x86-64. cc_rust was built with `-O2` and without sanitizers (`make` builds it with AddressSanitizer and UBSan, which is about 3 times slower). Each figure is the best of 3 runs.
@@ -79,7 +92,7 @@ With the checks, cc_rust stops at the 117 errors they report and takes as long a
 
 cc_rust's code runs 1.2 to 1.45 times as long as gcc `-O0`'s, and 2.2 to 2.6 times as long as `-O2`'s. It does no optimization beyond folding constants, using constants and comparisons directly in instructions, and keeping short-lived values in registers: other variables live in memory.
 
-**The compiler itself:** 24,800 lines of C11 (`src/` and `include/`): the safety checks and MIR lowering 6,600 (`mir.c`) plus 740 (`freed.c`), the type checker 6,100, the parser 3,000, code generation 2,400 and the preprocessor 1,800. It is tested by 71 programs compared with gcc, 182 programs that must be rejected with exact diagnostics, 58 that must be accepted, the system-header and preprocessor comparisons, and generated programs (random expressions, initializers, bit-fields, ownership and struct-passing ABI tests).
+**The compiler itself:** 24,800 lines of C11 (`src/` and `include/`): the safety checks and MIR lowering 6,600 (`mir.c`) plus 740 (`freed.c`), the type checker 6,100, the parser 3,000, code generation 2,400 and the preprocessor 1,800. It is tested by 71 programs compared with gcc, 184 programs that must be rejected with exact diagnostics, 58 that must be accepted, the system-header and preprocessor comparisons, and generated programs (random expressions, initializers, bit-fields, ownership and struct-passing ABI tests).
 
 ## Architecture
 

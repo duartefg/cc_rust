@@ -1708,6 +1708,56 @@ static void infer_borrowed_args(MirModule *mir, Arena *arena);
 static bool is_malloc_call(MirRvalue rhs);
 static bool is_free_call(MirRvalue rhs);
 
+// Library functions that may run code of the program that they are not given as an argument:
+// `raise` and `kill` run signal handlers, and `fork` the handlers of `pthread_atfork`. Once
+// the program makes a stream of its own functions (`fopencookie`), or a `printf` format of its
+// own (`register_printf_specifier`), any stdio call may run them too.
+static bool is_callback_call(const char *name, bool own_streams) {
+    static const char *const always[] = { "raise", "kill", "killpg", "pthread_kill", "sigqueue", "fork" };
+    static const char *const stdio[] = {
+        "printf", "fprintf", "vprintf", "vfprintf", "sprintf", "snprintf", "vsprintf", "vsnprintf", "asprintf",
+        "vasprintf", "dprintf", "vdprintf", "puts", "fputs", "putchar", "fputc", "putc", "fwrite", "fflush",
+        "getchar", "fgetc", "getc", "ungetc", "fgets", "fread", "scanf", "fscanf", "vscanf", "vfscanf", "getline",
+        "getdelim", "fclose", "fseek", "fseeko", "ftell", "ftello", "rewind", "fgetpos", "fsetpos", "setvbuf",
+        "setbuf", "perror", "freopen", "fputws", "fgetws", "putwc", "getwc", "fwprintf", "wprintf",
+    };
+    for (size_t i = 0; i < sizeof(always) / sizeof(always[0]); i++) {
+        if (strcmp(name, always[i]) == 0) return true;
+    }
+    for (size_t i = 0; own_streams && i < sizeof(stdio) / sizeof(stdio[0]); i++) {
+        if (strcmp(name, stdio[i]) == 0) return true;
+    }
+    return false;
+}
+
+static void mark_callbacks(MirModule *mod) {
+    static const char *const makers[] = {
+        "fopencookie", "funopen", "register_printf_function", "register_printf_specifier", "register_printf_modifier",
+        "register_printf_type",
+    };
+    bool own_streams = false;
+    for (int pass = 0; pass < 2; pass++) {
+        for (int i = 0; i < mod->body_count; i++) {
+            MirBody *body = mod->bodies[i];
+            for (uint32_t b = 0; b < body->block_count; b++) {
+                for (int s = 0; s < body->blocks[b].stmt_count; s++) {
+                    MirStmt *st = &body->blocks[b].stmts[s];
+                    if (st->kind != MIR_STMT_ASSIGN || st->assign.rhs.kind != MIR_RV_CALL) continue;
+                    MirRvalue *call = &st->assign.rhs;
+                    if (call->call.is_indirect || !call->call.func_name) continue;
+                    if (pass == 0) {
+                        for (size_t k = 0; k < sizeof(makers) / sizeof(makers[0]); k++) {
+                            if (strcmp(call->call.func_name, makers[k]) == 0) own_streams = true;
+                        }
+                    } else {
+                        call->call.calls_back = is_callback_call(call->call.func_name, own_streams);
+                    }
+                }
+            }
+        }
+    }
+}
+
 MirModule *mir_lower_hir(const HirModule *hir, Arena *mir_arena,
                          StringInterner *interner, DiagEngine *diag) {
     (void)diag;
@@ -1801,6 +1851,7 @@ MirModule *mir_lower_hir(const HirModule *hir, Arena *mir_arena,
         mod->bodies[i] = body;
     }
 
+    mark_callbacks(mod);
     infer_borrowed_args(mod, mir_arena);
     return mod;
 }
@@ -2675,6 +2726,7 @@ static int find_borrowing_libc(const MirRvalue *call) {
 // Library functions that leave every global variable of the program alone, and free nothing
 // that it uses. Those that write to memory may write to a global.
 static bool is_quiet_libc(const MirRvalue *call) {
+    if (call->call.calls_back) return false;
     static const char *const names[] = {
         "strlen", "strnlen", "strcmp", "strncmp", "strcasecmp", "strncasecmp", "strcoll", "strchr", "strrchr", "strstr",
         "strspn", "strcspn", "strpbrk", "memcmp", "memchr", "strdup", "strndup", "strerror", "getenv",
@@ -2695,6 +2747,7 @@ static bool is_quiet_libc(const MirRvalue *call) {
 // function pointer (`qsort(v, n, size, compare)`): they only change what their pointers point
 // to. (`exit` runs `atexit` handlers, but does not come back.)
 static bool calls_no_program_code(const MirRvalue *call) {
+    if (call->call.calls_back) return false;
     static const char *const names[] = {
         "free", "realloc", "fclose", "fseek", "fseeko", "ftell", "ftello", "rewind", "fileno", "fdopen", "freopen",
         "setvbuf", "setbuf", "fgetpos", "fsetpos", "clearerr", "open", "close", "creat", "lseek", "unlink", "remove",
@@ -2703,7 +2756,7 @@ static bool calls_no_program_code(const MirRvalue *call) {
         "fprintf", "printf", "dprintf", "vdprintf", "tcgetattr", "tcsetattr", "ioctl", "select", "poll", "sleep",
         "usleep", "nanosleep", "clock", "localtime", "gmtime", "mktime", "difftime", "ctime", "asctime", "strtol",
         "strtoul", "strtoll", "strtoull", "strtod", "strtof", "strtold", "atoll", "srand", "rand_r", "srandom",
-        "getpid", "getppid", "getuid", "geteuid", "kill", "raise", "pclose", "fork", "waitpid", "wait", "execv",
+        "getpid", "getppid", "getuid", "geteuid", "pclose", "waitpid", "wait", "execv",
         "execvp", "execve", "execl", "execlp", "socket", "connect", "bind", "listen", "accept", "send", "sendto",
         "shutdown", "setsockopt", "getsockopt", "getaddrinfo", "freeaddrinfo", "htons", "htonl", "ntohs", "ntohl",
         "fsync", "ftruncate", "truncate", "mmap", "munmap", "mprotect", "dlclose", "dlerror", "tmpfile", "fflush",
@@ -2721,6 +2774,7 @@ static bool calls_no_program_code(const MirRvalue *call) {
 }
 
 bool mir_is_harmless_libc(const MirRvalue *call) {
+    if (call->call.calls_back) return false;
     if (is_quiet_libc(call)) return true;
     if (find_borrowing_libc(call) < 0) return false;
     // `memset(t, 0, sizeof(*t))` sets the pointers in `*t`, but `strcpy(s, t)` sets none
@@ -2765,6 +2819,7 @@ static bool cannot_point_into(const HirType *result, const HirType *arg) {
 static bool frees_nothing(const ResultFlows *flows, const MirRvalue *call) {
     if (call->call.atomic_op) return true;
     const ResultFlow *flow = find_flow(flows, call);
+    if (!flow && call->call.calls_back) return false;
     return flow ? !flow->may_free : find_borrowing_libc(call) >= 0 || is_quiet_libc(call);
 }
 
@@ -3021,6 +3076,14 @@ static void transfer_stmt(const CheckCtx *cx, SlotInfo *slots, const MirStmt *st
             if (slots[s].prov == PROV_HEAP) release_borrows(cx, slots, s, true);
             slots[s].state = STATE_FREED;
         }
+    }
+
+    // `realloc(p, n)` may move the memory, and free the old block: pointers computed from `p`
+    // point into freed memory, while the result takes over from `p`
+    if (rhs.kind == MIR_RV_CALL && !rhs.call.is_indirect && strcmp(rhs.call.func_name, "realloc") == 0 &&
+        rhs.call.arg_count >= 1 && rhs.call.args[0].kind == MIR_OP_COPY) {
+        uint32_t s = slot_of_place(t, rhs.call.args[0].place);
+        if (s != NO_SLOT && slots[s].prov == PROV_HEAP) release_borrows(cx, slots, s, true);
     }
 
     // Passing an owned heap pointer (or a struct holding some) to a function moves it there
@@ -4390,7 +4453,7 @@ static bool has_function_pointer_arg(const MirRvalue *call) {
 
 // Whether `call`, to a function outside the file, only changes what its pointers point to
 static bool is_quiet_outside_call(const GlobalFacts *facts, const MirRvalue *call) {
-    return !call->call.is_indirect && !has_function_pointer_arg(call) &&
+    return !call->call.is_indirect && !call->call.calls_back && !has_function_pointer_arg(call) &&
            facts_has_name(facts->quiet, facts->n_quiet, call->call.func_name);
 }
 
