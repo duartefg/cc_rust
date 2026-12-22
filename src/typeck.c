@@ -2414,6 +2414,19 @@ static HirExpr *check_expr_kind(TypeChecker *tc, const AstExpr *expr) {
                 out->type = make_pointer_type(tc->arena, operand->type, false);
                 out->unary.op = TOKEN_AMPERSAND;
                 out->unary.operand = operand;
+                // `&((T *)0)->m`, an old way to write `offsetof(T, m)`: the address is the
+                // member's offset, and nothing is read, as gcc has it
+                size_t offset = 0;
+                const HirExpr *base = operand;
+                for (; base->kind == HIR_EXPR_FIELD; base = base->field.base) offset += base->field.field->offset;
+                if (base != operand && base->kind == HIR_EXPR_DEREF) {
+                    const HirExpr *ptr = base->unary.operand;
+                    while (ptr->kind == HIR_EXPR_CAST && ptr->type->kind == HIR_TY_POINTER) ptr = ptr->unary.operand;
+                    if (ptr->kind == HIR_EXPR_INT_LIT && ptr->int_val == 0) {
+                        out->kind = HIR_EXPR_INT_LIT;
+                        out->int_val = (long long)offset;
+                    }
+                }
                 return out;
             }
 
