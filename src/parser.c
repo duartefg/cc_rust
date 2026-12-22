@@ -2304,6 +2304,49 @@ static AstStmt *parse_asm_statement(Parser *p) {
 }
 
 static AstStmt *parse_statement_node(Parser *p) {
+    // A `case` label inside a statement of a `switch`, as in Duff's device: a label that
+    // the `switch` jumps to
+    if (!p->nested_cases && (check(p, TOKEN_CASE) || check(p, TOKEN_DEFAULT))) {
+        parser_error_at(p, p->current, check(p, TOKEN_CASE) ? "`case` label not inside a `switch`"
+                                                            : "`default` label not inside a `switch`",
+                        "no `switch` around it");
+        advance(p);
+        while (!check(p, TOKEN_COLON) && !check(p, TOKEN_SEMICOLON) && !check(p, TOKEN_RBRACE) && !check(p, TOKEN_EOF)) {
+            advance(p);
+        }
+        match(p, TOKEN_COLON);
+        return parse_statement(p);
+    }
+    if (p->nested_cases && (check(p, TOKEN_CASE) || check(p, TOKEN_DEFAULT))) {
+        Span span = p->current.span;
+        bool is_default = match(p, TOKEN_DEFAULT);
+        AstExpr *value = NULL;
+        if (!is_default) {
+            advance(p);
+            value = parse_constant_operand(p);
+        }
+        consume(p, TOKEN_COLON, is_default ? "expected `:` after `default`" : "expected `:` after `case` value",
+                "expected `:`");
+        char name[32];
+        snprintf(name, sizeof(name), "case.%d", ++p->case_labels);
+        AstStmt *label = ARENA_NEW(p->arena, AstStmt);
+        label->kind = STMT_LABEL;
+        label->span = span;
+        label->jump.label = intern_cstr(p->interner, name);
+        if (!check(p, TOKEN_RBRACE) && !check(p, TOKEN_CASE) && !check(p, TOKEN_DEFAULT)) {
+            label->jump.body = parse_statement(p);
+        }
+        AstStmt *jump = ARENA_NEW(p->arena, AstStmt);
+        jump->kind = STMT_GOTO;
+        jump->span = span;
+        jump->jump.label = label->jump.label;
+        AstStmt **stmts = ARENA_ARRAY(p->arena, AstStmt *, 1);
+        stmts[0] = jump;
+        ARENA_VEC_PUSH(p->arena, *p->nested_cases, AstSwitchCase) = (AstSwitchCase){
+            .is_default = is_default, .value = value, .span = span, .stmts = stmts, .stmt_count = 1
+        };
+        return label;
+    }
     if (match(p, TOKEN_LBRACE)) {
         return parse_block(p);
     }
@@ -2432,16 +2475,21 @@ static AstStmt *parse_statement_node(Parser *p) {
         consume(p, TOKEN_RPAREN, "expected `)` after `switch` expression", "expected `)`");
         consume(p, TOKEN_LBRACE, "expected `{` to start `switch` body", "expected `{`");
 
-        ArenaVec cases = {0};
+        ArenaVec cases = {0}, nested = {0};
+        ArenaVec *outer_nested = p->nested_cases;
+        p->nested_cases = &nested;
         size_t outer_tags = p->enum_tags.len, outer_scope = p->enum_scope, outer_names = p->typedefs.len;
         p->enum_scope = outer_tags;
 
         while (!check(p, TOKEN_RBRACE) && !check(p, TOKEN_EOF)) {
-            bool is_def = false;
+            bool is_def = false, is_unlabeled = false;
             AstExpr *val = NULL;
             Span arm_span = p->current.span;
 
-            if (match(p, TOKEN_CASE)) {
+            if (cases.len == 0 && !check(p, TOKEN_CASE) && !check(p, TOKEN_DEFAULT)) {
+                // `switch (n) { T saved; case 0: ...`: never run, but `saved` is in scope below
+                is_unlabeled = true;
+            } else if (match(p, TOKEN_CASE)) {
                 val = parse_constant_operand(p);
                 consume(p, TOKEN_COLON, "expected `:` after `case` value", "expected `:`");
             } else if (match(p, TOKEN_DEFAULT)) {
@@ -2464,6 +2512,7 @@ static AstStmt *parse_statement_node(Parser *p) {
 
             ARENA_VEC_PUSH(p->arena, cases, AstSwitchCase) = (AstSwitchCase){
                 .is_default = is_def,
+                .is_unlabeled = is_unlabeled,
                 .value = val,
                 .span = arm_span,
                 .stmt_count = (int)arm.len,
@@ -2474,7 +2523,27 @@ static AstStmt *parse_statement_node(Parser *p) {
         p->typedefs.len = outer_names;
         p->enum_tags.len = outer_tags;
         p->enum_scope = outer_scope;
+        p->nested_cases = outer_nested;
         consume(p, TOKEN_RBRACE, "unclosed `switch` body", "expected `}`");
+
+        // `case` labels inside statements become arms that jump to them, after the others,
+        // which now end with a `break` rather than run into these
+        if (nested.len > 0) {
+            if (cases.len > 0 && (cases.len > 1 || !((AstSwitchCase *)cases.data)[0].is_unlabeled)) {
+                AstSwitchCase *last = &((AstSwitchCase *)cases.data)[cases.len - 1];
+                AstStmt **stmts = ARENA_ARRAY(p->arena, AstStmt *, (size_t)last->stmt_count + 1);
+                for (int i = 0; i < last->stmt_count; i++) stmts[i] = last->stmts[i];
+                AstStmt *brk = ARENA_NEW(p->arena, AstStmt);
+                brk->kind = STMT_BREAK;
+                brk->span = p->previous.span;
+                stmts[last->stmt_count] = brk;
+                last->stmts = stmts;
+                last->stmt_count++;
+            }
+            for (size_t i = 0; i < nested.len; i++) {
+                ARENA_VEC_PUSH(p->arena, cases, AstSwitchCase) = ((AstSwitchCase *)nested.data)[i];
+            }
+        }
 
         AstStmt *stmt = ARENA_NEW(p->arena, AstStmt);
         stmt->kind = STMT_SWITCH;

@@ -4145,6 +4145,25 @@ static HirExpr *check_asm(TypeChecker *tc, const AstStmt *stmt) {
     return out;
 }
 
+// In a `switch` before its first label, the first statement that would have to run: one
+// that is not a declaration, or a declaration of a local that sets its value. NULL if none.
+static const AstStmt *unreachable_work(const AstStmt *st) {
+    if (st->kind == STMT_TAGS) return NULL;
+    if (st->kind == STMT_VAR_DECL) {
+        const bool sets = st->var_decl.init && !st->var_decl.is_static && !st->var_decl.is_extern &&
+                          !st->var_decl.is_typedef;
+        return sets ? st : NULL;
+    }
+    if (st->kind == STMT_BLOCK && (st->block.is_decl_group || st->block.stmt_count == 0)) {
+        for (int i = 0; i < st->block.stmt_count; i++) {
+            const AstStmt *found = unreachable_work(st->block.stmts[i]);
+            if (found) return found;
+        }
+        return NULL;
+    }
+    return st;
+}
+
 static HirStmt *check_stmt(TypeChecker *tc, const AstStmt *stmt) {
     HirStmt *out = ARENA_NEW(tc->arena, HirStmt);
     out->span = stmt->span;
@@ -4366,17 +4385,29 @@ static HirStmt *check_stmt(TypeChecker *tc, const AstStmt *stmt) {
                 for (int c = 0; c < ccount; c++) {
                     AstSwitchCase ac = stmt->switch_stmt.cases[c];
                     cases[c].is_default = ac.is_default;
+                    cases[c].is_unlabeled = ac.is_unlabeled;
                     cases[c].span = ac.span;
                     long long val = 0;
-                    bool valid = ac.is_default || eval_int_constant(tc, ac.value, "`case` value", &val);
+                    bool valid = !ac.is_unlabeled &&
+                                 (ac.is_default || eval_int_constant(tc, ac.value, "`case` value", &val));
                     cases[c].case_val = int_cond ? hir_int_normalize(cond->type, (unsigned long long)val) : val;
                     for (int k = 0; valid && int_cond && k < c; k++) {
-                        if (cases[k].is_default != ac.is_default || cases[k].case_val != cases[c].case_val) continue;
+                        if (cases[k].is_unlabeled || cases[k].is_default != ac.is_default ||
+                            cases[k].case_val != cases[c].case_val) continue;
                         char msg[96];
                         if (ac.is_default) snprintf(msg, sizeof(msg), "multiple `default` labels in one `switch`");
                         else snprintf(msg, sizeof(msg), "duplicate `case` value %lld", cases[c].case_val);
                         diag_emit(tc->diag, DIAG_ERROR, ac.is_default ? ac.span : ac.value->span, msg,
                                   "already handled above");
+                        break;
+                    }
+                    for (int s = 0; ac.is_unlabeled && s < ac.stmt_count; s++) {
+                        const AstStmt *dead = unreachable_work(ac.stmts[s]);
+                        if (!dead) continue;
+                        diag_emit(tc->diag, DIAG_ERROR, dead->span,
+                                  "this never runs: the `switch` jumps past it to a `case` or `default`",
+                                  dead->kind == STMT_VAR_DECL ? "the variable is declared, but not set"
+                                                              : "before the first label");
                         break;
                     }
                     cases[c].stmt_count = ac.stmt_count;
@@ -6199,7 +6230,8 @@ static void hir_print_stmt(const HirStmt *s, int depth) {
             printf("HirSwitch ("); hir_print_expr(s->switch_stmt.cond); printf(") {\n");
             for (int c = 0; c < s->switch_stmt.case_count; c++) {
                 for (int i = 0; i < depth + 1; i++) printf("  ");
-                if (s->switch_stmt.cases[c].is_default) printf("default:\n");
+                if (s->switch_stmt.cases[c].is_unlabeled) printf("(before any label):\n");
+                else if (s->switch_stmt.cases[c].is_default) printf("default:\n");
                 else printf("case %lld:\n", s->switch_stmt.cases[c].case_val);
                 for (int j = 0; j < s->switch_stmt.cases[c].stmt_count; j++) {
                     hir_print_stmt(s->switch_stmt.cases[c].stmts[j], depth + 2);

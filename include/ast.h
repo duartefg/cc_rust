@@ -315,6 +315,7 @@ typedef struct {
 
 typedef struct {
     bool is_default;
+    bool is_unlabeled;         // Statements before the first label, which only declare names
     AstExpr *value;            // Constant expression; NULL for `default`
     Span span;
     struct AstStmt **stmts;
@@ -521,6 +522,9 @@ typedef struct {
     ArenaVec enum_tags;  // AstEnum *: tagged enums in scope, innermost last
     size_t enum_scope;   // Where the current block's tags start in `enum_tags`
     int anon_count;      // Anonymous structs and unions so far, to name them
+    ArenaVec *nested_cases;   // AstSwitchCase: the `case` labels inside statements of the
+                              // innermost `switch`, each `goto` its label; NULL outside one
+    int case_labels;          // Labels made for them so far, to name them
 
     Token next;          // One token of lookahead past `current`, when has_next
     bool has_next;

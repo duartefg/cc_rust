@@ -1276,7 +1276,7 @@ static void lower_stmt(MirBuilder *b, const HirStmt *stmt) {
             // Emit dispatch chain of `cond == case_val` comparisons
             for (int c = 0; c < ccount; c++) {
                 HirSwitchCase hc = stmt->switch_stmt.cases[c];
-                if (hc.is_default) continue;
+                if (hc.is_default || hc.is_unlabeled) continue;
 
                 MirBlockId next_check_bb = mir_new_block(b);
                 MirLocalId cmp_tmp = mir_new_temp(b, int_ty, hc.span);

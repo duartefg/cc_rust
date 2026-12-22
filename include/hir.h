@@ -288,6 +288,7 @@ typedef enum {
 
 typedef struct {
     bool is_default;
+    bool is_unlabeled;   // Statements before the first label: in scope in the arms, but never run
     long long case_val;
     Span span;
     struct HirStmt **stmts;
