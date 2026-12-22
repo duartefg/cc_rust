@@ -183,19 +183,24 @@ HDRS     := $(wildcard include/*.h)
 STAGE2   := $(SELF_DIR)/stage2/cc_rust
 STAGE3   := $(SELF_DIR)/stage3/cc_rust
 
-$(SELF_DIR)/stage2/%.s: $(SRC_DIR)/%.c $(HDRS) $(TARGET)
+# Each stage compiles all the files in one run, with the safety checks, which need them
+# together: the compiler it builds has the `free()` calls and drop flags they insert. The
+# assembly goes to the stage's directory, one `.s` per file.
+$(SELF_DIR)/stage2/sources.stamp: $(SRCS) $(HDRS) $(TARGET)
 	@mkdir -p $(@D)
-	./$(TARGET) $< -Iinclude --no-safety --no-color -S -o $@
+	cd $(@D) && $(abspath $(TARGET)) $(abspath $(SRCS)) -I$(abspath include) --no-color -S
+	@touch $@
 
-$(SELF_DIR)/stage3/%.s: $(SRC_DIR)/%.c $(HDRS) $(STAGE2)
+$(SELF_DIR)/stage3/sources.stamp: $(SRCS) $(HDRS) $(STAGE2)
 	@mkdir -p $(@D)
-	$(STAGE2) $< -Iinclude --no-safety --no-color -S -o $@
+	cd $(@D) && $(abspath $(STAGE2)) $(abspath $(SRCS)) -I$(abspath include) --no-color -S
+	@touch $@
 
-$(STAGE2): $(patsubst $(SRC_DIR)/%.c,$(SELF_DIR)/stage2/%.s,$(SRCS))
-	$(CC) $^ -pthread -lm -o $@
+$(STAGE2): $(SELF_DIR)/stage2/sources.stamp
+	$(CC) $(patsubst $(SRC_DIR)/%.c,$(SELF_DIR)/stage2/%.s,$(SRCS)) -pthread -lm -o $@
 
-$(STAGE3): $(patsubst $(SRC_DIR)/%.c,$(SELF_DIR)/stage3/%.s,$(SRCS))
-	$(CC) $^ -pthread -lm -o $@
+$(STAGE3): $(SELF_DIR)/stage3/sources.stamp
+	$(CC) $(patsubst $(SRC_DIR)/%.c,$(SELF_DIR)/stage3/%.s,$(SRCS)) -pthread -lm -o $@
 
 self: $(STAGE3)
 	@for f in $(SELF_DIR)/stage2/*.s; do \
