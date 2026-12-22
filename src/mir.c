@@ -799,6 +799,19 @@ static MirOperand lower_expr_to_operand(MirBuilder *b, const HirExpr *expr) {
     return (MirOperand){ .kind = MIR_OP_CONST_INT, .type = expr->type, .int_val = 0 };
 }
 
+// Whether `e` is a comparison or a logical operator, whose value is 0 or 1
+static bool is_truth_value(const HirExpr *e) {
+    if (e->kind == HIR_EXPR_UNARY) return e->unary.op == TOKEN_BANG;
+    if (e->kind != HIR_EXPR_BINARY) return false;
+    switch (e->binary.op) {
+        case TOKEN_EQUAL_EQUAL: case TOKEN_BANG_EQUAL: case TOKEN_LT: case TOKEN_GT: case TOKEN_LT_EQUAL:
+        case TOKEN_GT_EQUAL: case TOKEN_AMP_AMP: case TOKEN_PIPE_PIPE:
+            return true;
+        default:
+            return false;
+    }
+}
+
 // Lower a condition straight into control flow: `a && b`, `a || b` and `!a` become
 // branches instead of a 0/1 value. Each operand then gets its own `switchInt`,
 // which lets the null checker see that `p` is non-null inside `if (p && p->n)`.
@@ -819,6 +832,14 @@ static void lower_cond(MirBuilder *b, const HirExpr *cond, MirBlockId then_bb,
         }
         b->current_bb = mid;
         lower_cond(b, cond->binary.rhs, then_bb, else_bb, span);
+        return;
+    }
+    if (cond->kind == HIR_EXPR_BINARY && (cond->binary.op == TOKEN_BANG_EQUAL || cond->binary.op == TOKEN_EQUAL_EQUAL) &&
+        cond->binary.rhs->kind == HIR_EXPR_INT_LIT && cond->binary.rhs->int_val == 0 && is_truth_value(cond->binary.lhs)) {
+        // `(p == NULL) != 0`, as gcc's `__builtin_expect((p == NULL) != 0, 0)` in Lua's
+        // `l_unlikely`: the comparison itself, without its 0/1 value
+        bool same = cond->binary.op == TOKEN_BANG_EQUAL;
+        lower_cond(b, cond->binary.lhs, same ? then_bb : else_bb, same ? else_bb : then_bb, span);
         return;
     }
     if (cond->kind == HIR_EXPR_UNARY && cond->unary.op == TOKEN_BANG) {
@@ -1446,6 +1467,7 @@ MirModule *mir_lower_hir(const HirModule *hir, Arena *mir_arena,
         body->is_noreturn = fn->is_noreturn;
         body->has_volatile = fn->has_volatile;
         body->is_constructor = fn->is_constructor;
+        body->is_weak = fn->is_weak;
         body->is_destructor = fn->is_destructor;
         body->ctor_priority = fn->ctor_priority;
         body->dtor_priority = fn->dtor_priority;

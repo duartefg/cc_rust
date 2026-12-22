@@ -172,6 +172,7 @@ typedef struct {
     bool is_noreturn;     // Declared never to return
     bool has_volatile;    // `volatile` appears in it: its named locals stay in memory
     bool is_constructor, is_destructor;   // Runs before `main`, or after it returns
+    bool is_weak;         // `weak`: `.weak` instead of `.globl`, also when it is only declared
     int ctor_priority, dtor_priority;     // `constructor(N)`: lower runs first; -1 for none
 
     MirLocalDecl *locals;

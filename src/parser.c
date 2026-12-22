@@ -352,6 +352,10 @@ static void parse_attribute(Parser *p, AstAttr **attrs) {
         }
         return;
     }
+    if (token_is(name, "weak") || token_is(name, "__weak__")) {
+        p->init_attrs.is_weak = true;
+        return;
+    }
     if ((token_is(name, "cleanup") || token_is(name, "__cleanup__"))) {
         parser_error_at(p, name, "`__attribute__((cleanup))` is not supported",
                         "its function would not be called at the end of the scope");
@@ -2582,6 +2586,7 @@ static void parse_external_declaration(Parser *p, ArenaVec *out) {
             decl->var.type = type;
             decl->var.attrs = attrs;
             decl->var.is_thread_local = specs.is_thread_local;
+            decl->var.is_weak = p->init_attrs.is_weak;
             warn_ignored_attributes(p, attrs, true, PACKED_PLACEMENT);
             if (asm_name) {
                 parser_error_at(p, p->previous, "`__asm__` labels are only supported on functions",

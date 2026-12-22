@@ -363,6 +363,7 @@ typedef struct {
     bool is_noreturn;     // Declared never to return
     bool has_volatile;    // `volatile` appears in its definition
     bool is_constructor, is_destructor;   // Runs before `main`, or after it returns
+    bool is_weak;         // `weak`: `.weak` instead of `.globl`, also when it is only declared
     int ctor_priority, dtor_priority;     // `constructor(N)`: lower runs first; -1 for none
     uint32_t local_count; // Total locals + params in function (for MIR slots)
     // The labels whose addresses `&&label` takes, with their assembly symbols: where `goto *p` may go
@@ -398,6 +399,7 @@ typedef struct {
     bool is_extern;       // Declared only (`extern int x;`): defined elsewhere
     bool is_static;       // Internal linkage: no `.globl`
     bool is_thread_local; // `__thread`/`_Thread_local`: in `.tdata` or `.tbss`, one copy per thread
+    bool is_weak;         // `weak`: `.weak` instead of `.globl`, also when it is only declared
     HirConstInit *inits;  // By offset, without overlaps; the bytes between them are zero
     int init_count;       // 0: all zero (`.bss`)
     Span span;

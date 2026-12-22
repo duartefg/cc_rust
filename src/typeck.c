@@ -5240,6 +5240,14 @@ static bool types_equal_unsized(const HirType *a, const HirType *b) {
            (a->array.length == 0) != (b->array.length == 0) && types_equal(a->array.elem, b->array.elem);
 }
 
+// `weak` is for a symbol other files see: gcc refuses it on a `static` one
+static void report_static_weak(TypeChecker *tc, InternedStr name, bool is_static_weak, Span span) {
+    if (!is_static_weak) return;
+    char msg[160];
+    snprintf(msg, sizeof(msg), "`%s` cannot be both `static` and `weak`", name);
+    diag_emit(tc->diag, DIAG_ERROR, span, msg, "a weak symbol must be visible to other files");
+}
+
 // Type-checks a global variable, folds its initializer, and makes it visible to the
 // declarations after it. `extern int x;` declares one defined elsewhere (or later in
 // this file); a definition can follow it. Two definitions are an error, even
@@ -5271,7 +5279,8 @@ static void check_global(TypeChecker *tc, const AstDecl *d) {
     bool tls = d->var.is_thread_local;
     HirGlobal def = {
         .name = d->name, .link_name = d->name, .type = ty, .span = d->span,
-        .is_extern = is_extern, .is_static = d->storage == STORAGE_STATIC, .is_thread_local = tls
+        .is_extern = is_extern, .is_static = d->storage == STORAGE_STATIC, .is_thread_local = tls,
+        .is_weak = d->var.is_weak
     };
     Symbol *prev = find_in_scope(tc->current_scope, d->name);
     if (prev && prev->kind == SYM_VAR && prev->is_global && prev->is_thread_local != tls) {
@@ -5309,6 +5318,8 @@ static void check_global(TypeChecker *tc, const AstDecl *d) {
         if (ty->align > g->type->align) g->type = with_alignment(tc, g->type, ty->align);
         else ty = with_alignment(tc, ty, g->type->align);
         if (d->storage == STORAGE_STATIC) g->is_static = true;
+        g->is_weak = g->is_weak || d->var.is_weak;
+        report_static_weak(tc, d->name, g->is_static && g->is_weak, d->span);
         if (is_extern) return;
         // The definition of an earlier `extern` declaration
         g->is_extern = false;
@@ -5390,6 +5401,7 @@ static HirFunction *declare_function(TypeChecker *tc, const AstDecl *d) {
         const AstInitAttrs *init = &d->func.init;
         fn->is_constructor = init->is_constructor;
         fn->is_destructor = init->is_destructor;
+        fn->is_weak = init->is_weak;
         fn->ctor_priority = init_priority(tc, init->ctor_priority);
         fn->dtor_priority = init_priority(tc, init->dtor_priority);
     }
@@ -5413,6 +5425,7 @@ static HirFunction *declare_function(TypeChecker *tc, const AstDecl *d) {
 
     Symbol *prev = lookup_in_current_scope(tc, d->name);
     if (!prev) {
+        report_static_weak(tc, fn->name, fn->is_static && fn->is_weak, d->span);
         insert_symbol(tc, (Symbol){
             .name = fn->name,
             .kind = SYM_FUNC,
@@ -5458,6 +5471,9 @@ static HirFunction *declare_function(TypeChecker *tc, const AstDecl *d) {
     fn->is_destructor = first->is_destructor;
     fn->ctor_priority = first->ctor_priority;
     fn->dtor_priority = first->dtor_priority;
+    first->is_weak = first->is_weak || fn->is_weak;
+    fn->is_weak = first->is_weak;
+    report_static_weak(tc, fn->name, fn->is_static && fn->is_weak, d->span);
     prev->is_defined = prev->is_defined || has_body;
     return fn;
 }

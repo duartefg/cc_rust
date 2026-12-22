@@ -24,9 +24,13 @@ static const char BUILTIN_DIR[] = "<built-in>";
 #define PP_MAX_QUEUED_TOKENS (16 * 1024 * 1024)
 
 // Defined before the program is read: what the target and the language look like to
-// the program. cc_rust does not claim to be GCC (no `__GNUC__`), so system headers use
-// their plain-C fallbacks instead of GNU extensions.
+// the program. Like clang, cc_rust claims to be GCC 4.2.1 (`__GNUC__`), the version whose
+// extensions system headers and programs most often need: those it supports (attributes,
+// built-ins, statement expressions, labels as values, ...).
 static const char PREDEFINED[] =
+    "#define __GNUC__ 4\n"
+    "#define __GNUC_MINOR__ 2\n"
+    "#define __GNUC_PATCHLEVEL__ 1\n"
     "#define __STDC__ 1\n"
     "#define __STDC_VERSION__ 201112L\n"
     "#define __STDC_HOSTED__ 1\n"
@@ -1081,9 +1085,9 @@ static const char *const BUILTINS[] = {
 
 // The attributes `__has_attribute` answers 1 for: those the compiler honors, and the hints
 // it may ignore without changing what the program does. Not those it refuses (`cleanup`,
-// `vector_size`), nor others it would ignore wrongly (`weak`, `alias`, `section`).
+// `vector_size`), nor others it would ignore wrongly (`alias`, `section`).
 static const char *const ATTRIBUTES[] = {
-    "packed", "aligned", "mode", "noreturn", "transparent_union", "constructor", "destructor", "unused", "used", "deprecated", "unavailable", "noinline",
+    "weak", "packed", "aligned", "mode", "noreturn", "transparent_union", "constructor", "destructor", "unused", "used", "deprecated", "unavailable", "noinline",
     "always_inline", "cold", "hot", "pure", "const", "malloc", "alloc_size", "alloc_align", "assume_aligned",
     "nonnull", "returns_nonnull", "nothrow", "leaf", "format", "format_arg", "sentinel", "warn_unused_result",
     "may_alias", "fallthrough", "flatten", "artificial", "error", "warning", "nonstring", "access",

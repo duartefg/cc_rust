@@ -201,7 +201,20 @@ typedef struct {
     int va_gp_offset;     // Bytes of the GPR save area used by named params (8 each)
     int va_fp_offset;     // 48 + 16 * SSE registers used by named params
     int va_overflow_off;  // Where variadic arguments start among the stack arguments
+
+    const HirGlobal *globals;   // The module's, to tell which are weak
+    int global_count;
 } CodegenCtx;
+
+// Whether global `name` is only declared, and `weak`: it may be missing, so its address,
+// which is then null, must come from the GOT
+static bool is_weak_extern(const CodegenCtx *cg, InternedStr name) {
+    for (int i = 0; i < cg->global_count; i++) {
+        const HirGlobal *g = &cg->globals[i];
+        if (g->link_name == name) return g->is_weak && g->is_extern;
+    }
+    return false;
+}
 
 #define VA_GP_AREA 48     // 6 GPRs * 8 bytes
 #define VA_SAVE_AREA 176  // + 8 XMM registers * 16 bytes
@@ -1170,6 +1183,8 @@ static void emit_stmt(CodegenCtx *cg, MirStmt stmt) {
                 // one in a shared library too, and the linker shortens it for one defined here.
                 fprintf(cg->out, "    movq %%fs:0, %%rax\n");
                 fprintf(cg->out, "    addq %s@GOTTPOFF(%%rip), %%rax\n", rhs.global_name);
+            } else if (is_weak_extern(cg, rhs.global_name)) {
+                fprintf(cg->out, "    movq %s@GOTPCREL(%%rip), %%rax\n", rhs.global_name);
             } else {
                 fprintf(cg->out, "    leaq %s(%%rip), %%rax\n", rhs.global_name);
             }
@@ -1814,10 +1829,12 @@ static void emit_condition(CodegenCtx *cg, const MirRvalue *rhs, const MirTermin
 }
 
 static void emit_function(CodegenCtx *cg, const MirBody *body) {
-    // Skip forward declarations with empty bodies (e.g., `void *malloc(int size);`)
+    // Skip forward declarations with empty bodies (e.g., `void *malloc(int size);`). A weak
+    // one may be missing at link time: its address is then null.
     if (body->block_count == 0 ||
         (body->block_count == 1 && body->blocks[0].stmt_count == 0 &&
          body->blocks[0].terminator.kind == MIR_TERM_NONE)) {
+        if (body->is_weak) fprintf(cg->out, "    .weak %s\n", body->link_name ? body->link_name : body->name);
         return;
     }
 
@@ -1863,7 +1880,7 @@ static void emit_function(CodegenCtx *cg, const MirBody *body) {
     cg->frame_size = frame_offset(current_offset, frame_align);
 
     const char *sym = body->link_name;
-    if (!body->is_static) fprintf(cg->out, "    .globl %s\n", sym);
+    if (!body->is_static) fprintf(cg->out, "    .%s %s\n", body->is_weak ? "weak" : "globl", sym);
     fprintf(cg->out, "    .type %s, @function\n", sym);
     fprintf(cg->out, "%s:\n", sym);
     // The stack arguments start at `args_base`(`args_reg`)
@@ -2058,13 +2075,16 @@ static size_t emit_const_init(FILE *out, InternedStr name, const HirConstInit *c
 // `extern` declarations take no space here: the linker finds them elsewhere.
 static void emit_global(FILE *out, const HirGlobal *g) {
     const HirType *ty = g->type;
-    if (g->is_extern) return;
+    if (g->is_extern) {
+        if (g->is_weak) fprintf(out, "    .weak %s\n", g->link_name);   // It may be missing: its address is null
+        return;
+    }
     if (g->is_thread_local) {
         fprintf(out, g->init_count == 0 ? "    .section .tbss,\"awT\",@nobits\n" : "    .section .tdata,\"awT\",@progbits\n");
     } else {
         fprintf(out, g->init_count == 0 ? "    .bss\n" : "    .data\n");
     }
-    if (!g->is_static) fprintf(out, "    .globl %s\n", g->link_name);
+    if (!g->is_static) fprintf(out, "    .%s %s\n", g->is_weak ? "weak" : "globl", g->link_name);
     fprintf(out, "    .align %zu\n", ty->align > 0 ? ty->align : 1);
     fprintf(out, "    .type %s, @object\n", g->link_name);
     fprintf(out, "    .size %s, %zu\n", g->link_name, ty->size);
@@ -2093,7 +2113,9 @@ bool codegen_emit_x86_64(const MirModule *mir, const char *out_asm_path) {
         .body = NULL,
         .local_offsets = NULL,
         .frame_size = 0,
-        .string_lit_count = 0
+        .string_lit_count = 0,
+        .globals = mir->globals,
+        .global_count = mir->global_count
     };
 
     fprintf(out, "    .file \"cc_rust_output.c\"\n");

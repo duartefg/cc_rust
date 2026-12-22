@@ -47,8 +47,10 @@ typedef struct {
     struct AstExpr *vector_size;   // `vector_size(N)`: the bytes of the vector; else NULL
 } AstModeAttr;
 
-// `constructor` and `destructor`: the function runs before `main`, or after it returns
+// `constructor` and `destructor`: the function runs before `main`, or after it returns. And
+// `weak`: another definition of the symbol replaces this one, and it may be missing.
 typedef struct {
+    bool is_weak;
     bool is_constructor, is_destructor;
     struct AstExpr *ctor_priority, *dtor_priority;   // `constructor(N)`: lower runs first; NULL for none
 } AstInitAttrs;
@@ -463,6 +465,7 @@ typedef struct AstDecl {
             AstExpr *init;     // Constant initializer or EXPR_INIT_LIST, or NULL (zero-initialized)
             AstAttr *attrs;
             bool is_thread_local; // `__thread` or `_Thread_local`: one per thread
+            bool is_weak;         // `__attribute__((weak))`
         } var;
     };
 } AstDecl;

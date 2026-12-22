@@ -7,11 +7,12 @@
     !__has_attribute(fallthrough) || !__has_attribute(__format__)
 #  error "missing attribute"
 #endif
-#if __has_attribute(cleanup) || __has_attribute(__vector_size__) || __has_attribute(weak) || \
+#if __has_attribute(cleanup) || __has_attribute(__vector_size__) || __has_attribute(alias) || \
     __has_attribute(no_such_attribute)
 #  error "attribute that is not honored"
 #endif
-#if !__has_attribute(constructor) || !__has_attribute(__destructor__) || !__has_attribute(transparent_union)
+#if !__has_attribute(constructor) || !__has_attribute(__destructor__) || !__has_attribute(transparent_union) || \
+    !__has_attribute(weak)
 #  error "honored attribute"
 #endif
 #if !__has_extension(c_generic_selections) || !__has_feature(c_static_assert) || __has_feature(address_sanitizer)
