@@ -1,4 +1,5 @@
 #include "mir.h"
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -2014,11 +2015,23 @@ typedef struct {
     uint32_t in_array : 1;
     uint32_t may_own : 1;    // It owned memory on one of the paths that lead here
     uint32_t is_checked : 1; // It is not null for certain, after a null check
-    uint32_t null_ptr : 29;  // 1 + the entry of `global_ptrs` it was read from, or 0
+    // It owns memory as a parameter that the function may free. Copying it to another local
+    // does not move it: the copy is another name for it, `is_alias` and PROV_HEAP_BORROW of it,
+    // and freeing or moving the copy frees or moves the parameter.
+    uint32_t param_owned : 1;
+    uint32_t is_alias : 1;
+    uint32_t null_ptr : 27;  // 1 + the entry of `global_ptrs` it was read from, or 0
     uint32_t move_span;      // Where ownership was moved: an id of the SpanTable, or 0
     uint32_t null_span;      // Where the value may have become null: the same
+    // 1 + a local whose address was stored in the memory this slot owns, or in the local array
+    // it is (`h->ip = &x`, `slots[0] = &x`), or 0. As in Rust, where a `Box<Holder<'a>>` lives
+    // no longer than `'a`, the pointers read from there must not outlive the local.
+    uint32_t held;
+    uint32_t held_dead;      // HELD_*: whether that local went out of scope
     const char *null_fn;     // Allocation function that produced it, or NULL
 } SlotInfo;
+
+enum { HELD_LIVE, HELD_DEAD, HELD_MAYBE_DEAD };
 
 // Which parameters the result of a function may point into: `char *skip(char *s)` returns
 // `s` or a pointer computed from it. Only functions with a body in one of the files checked
@@ -2032,6 +2045,7 @@ typedef struct {
     uint64_t kept, returned;
     uint64_t numbered;   // Turned into numbers that may become pointers again, see becomes_number
     uint64_t written;    // What these point to may be changed through them
+    uint64_t freed;      // These may be freed, see ArgUse
     uint64_t reached;    // The result may point into these, or into what they lead to
     bool is_loaded;      // The result may be a pointer read from memory
     bool may_free;       // It may free memory, or call a function that does
@@ -2251,6 +2265,17 @@ static SlotInfo join_slot(SlotInfo a, SlotInfo b) {
     }
     out.is_checked = a.is_checked && b.is_checked;
     out.may_own = a.may_own || b.may_own || a.prov == PROV_HEAP || b.prov == PROV_HEAP;
+    out.param_owned = a.param_owned || b.param_owned;
+    if (a.prov == b.prov) out.is_alias = a.is_alias && b.is_alias && a.target_local == b.target_local;
+    if (!a.held) {
+        out.held = b.held;
+        out.held_dead = b.held_dead;
+    } else if (b.held == a.held && b.held_dead != a.held_dead) {
+        out.held_dead = HELD_MAYBE_DEAD;
+    } else if (b.held && b.held != a.held && a.held_dead == HELD_LIVE) {
+        out.held = b.held;   // Keep one that may have died, if either
+        out.held_dead = b.held_dead;
+    }
     if (a.prov != b.prov) {
         // Keep the one that can dangle, if any
         static const PtrProvenance order[] = { PROV_LOCAL_STACK, PROV_LOCAL_LOAN, PROV_HEAP_BORROW };
@@ -2261,6 +2286,7 @@ static SlotInfo join_slot(SlotInfo a, SlotInfo b) {
             out.prov = order[i];
             out.target_local = from->target_local;
             out.in_array = from->in_array;
+            out.is_alias = from->is_alias;
         }
         // Null on one path and owning memory on the other: it owns whatever there is
         if ((a.prov == PROV_HEAP && b.prov == PROV_UNKNOWN && b.null == NULL_IS && b.state == STATE_INIT) ||
@@ -2457,7 +2483,22 @@ static void hand_over_borrows(const CheckCtx *cx, SlotInfo *slots, uint32_t from
     }
 }
 
+// The owner that alias `s` is another name for, else `s`
+static uint32_t alias_owner(const CheckCtx *cx, const SlotInfo *slots, uint32_t s) {
+    if (s == NO_SLOT || !slots[s].is_alias || slots[s].prov != PROV_HEAP_BORROW) return s;
+    uint32_t owner = slots[s].target_local;
+    return owner < cx->t->n_slots && slots[owner].prov == PROV_HEAP ? owner : s;
+}
+
 static void slot_move_out(const CheckCtx *cx, SlotInfo *slots, uint32_t s, Span span) {
+    s = alias_owner(cx, slots, s);
+    if (s != NO_SLOT && slots[s].prov == PROV_HEAP && slots[s].param_owned) {
+        // Its other names are moved with it
+        for (uint32_t a = 0; a < cx->t->n_slots; a++) {
+            if (!slots[a].is_alias || slots[a].prov != PROV_HEAP_BORROW || slots[a].target_local != s) continue;
+            slots[a] = (SlotInfo){ .state = STATE_MOVED, .move_span = span_id(cx->spans, span) };
+        }
+    }
     if (s != NO_SLOT && slots[s].prov == PROV_HEAP) {
         release_borrows(cx, slots, s, false);
         slots[s].state = STATE_MOVED;
@@ -2827,6 +2868,7 @@ typedef struct {
     bool kept;       // May be freed, or stored where it outlives the call
     bool returned;   // The result may point into it
     bool numbered;   // Its address may become a number, see becomes_number
+    bool freed;      // It may be freed: by `free` or `realloc`, or by a function that frees it
 } ArgUse;
 
 // Whether a pointer of type `result` cannot point into what an argument of type `arg` does,
@@ -2854,14 +2896,16 @@ static ArgUse arg_use(const ResultFlows *flows, const MirRvalue *call, int a) {
     if (a >= 64) return (ArgUse){ .kept = true, .returned = true };
     // An atomic built-in only borrows the memory it works on, and keeps a pointer it stores there
     if (call->call.atomic_op) return (ArgUse){ .kept = !atomic_derefs_arg(call, a) };
+    bool is_free = !call->call.is_indirect && a == 0 &&
+                   (strcmp(call->call.func_name, "free") == 0 || strcmp(call->call.func_name, "realloc") == 0);
     const ResultFlow *flow = find_flow(flows, call);
-    if (flow) return (ArgUse){ flow->kept >> a & 1, flow->returned >> a & 1, flow->numbered >> a & 1 };
+    if (flow) return (ArgUse){ flow->kept >> a & 1, flow->returned >> a & 1, flow->numbered >> a & 1, flow->freed >> a & 1 };
     int k = find_borrowing_libc(call);
     if (k >= 0) return (ArgUse){ .returned = borrowing_libc[k].returned == a };
     // Unknown: only a pointer to `const` is a borrow for certain
     const HirType *ty = call->call.args[a].type;
     bool is_const = ty && ty->kind == HIR_TY_POINTER && ty->pointee && ty->pointee->is_const;
-    return (ArgUse){ .kept = !is_const, .returned = !cannot_point_into(call->call.result_type, ty) };
+    return (ArgUse){ .kept = !is_const || is_free, .returned = !cannot_point_into(call->call.result_type, ty), .freed = is_free };
 }
 
 // Whether pointer value `op` points into a local. PROV_LOCAL_STACK: into an array inside it,
@@ -2955,18 +2999,95 @@ static uint32_t heap_owner(const CheckCtx *cx, const SlotInfo *slots, const MirR
 
 // Whether parameter `p` is set anywhere in the function, so that `*p` may be other memory
 // at different times
-static bool is_param_set(const MirBody *body, MirLocalId p) {
+// The number of parameter `l` among the parameters, as bits of ResultFlow count them; 64 from
+// the 65th on, which have no bit
+static int param_index(const MirBody *body, MirLocalId l) {
+    int index = 0;
+    for (MirLocalId k = 0; k < l; k++) index += body->locals[k].is_param;
+    return index < 64 ? index : 64;
+}
+
+// How many statements set local `l`; INT_MAX if its address is taken, which may let
+// something else set it
+static int local_set_count(const MirBody *body, MirLocalId l) {
+    int count = 0;
     for (uint32_t b = 0; b < body->block_count; b++) {
         const MirBasicBlock *bb = &body->blocks[b];
         for (int i = 0; i < bb->stmt_count; i++) {
             const MirStmt *st = &bb->stmts[i];
-            if (st->kind == MIR_STMT_ASSIGN && !st->assign.lhs.deref && st->assign.lhs.local == p) return true;
-            // Its address may let something else set it
+            if (st->kind == MIR_STMT_ASSIGN && !st->assign.lhs.deref && st->assign.lhs.local == l) count++;
             if (st->kind == MIR_STMT_ASSIGN && st->assign.rhs.kind == MIR_RV_REF &&
-                !st->assign.rhs.ref_place.deref && st->assign.rhs.ref_place.local == p) return true;
+                !st->assign.rhs.ref_place.deref && st->assign.rhs.ref_place.local == l) return INT_MAX;
         }
     }
-    return false;
+    return count;
+}
+
+static bool is_param_set(const MirBody *body, MirLocalId p) {
+    return local_set_count(body, p) > 0;
+}
+
+// Whether named local `l` keeps the one pointer it is set to, as a parameter that is never
+// set does: it is set once, by its initialization
+static bool is_set_once(const MirBody *body, MirLocalId l) {
+    return local_set_count(body, l) == 1;
+}
+
+// `fresh` becomes another name for `owner`, a parameter-owned pointer
+static void make_alias(SlotInfo *fresh, uint32_t owner) {
+    fresh->prov = PROV_HEAP_BORROW;
+    fresh->target_local = owner;
+    fresh->is_alias = 1;
+    fresh->param_owned = 0;
+    fresh->held = 0;
+}
+
+// The slot that owns, or is, the memory that local pointer `l` points into: an owned heap block,
+// or a local array or struct; NO_SLOT if not known
+static uint32_t holder_of(const CheckCtx *cx, const SlotInfo *slots, MirLocalId l) {
+    if (l >= cx->t->n_locals) return NO_SLOT;
+    const SlotInfo *si = &slots[l];
+    if (si->state != STATE_INIT) return NO_SLOT;
+    if (si->prov == PROV_HEAP) return l;
+    if (si->prov == PROV_HEAP_BORROW || si->prov == PROV_LOCAL_STACK) return si->target_local;
+    return NO_SLOT;
+}
+
+// `*lhs = rhs`: if `rhs` is the address of a local, the memory `lhs` is in now holds it
+static void note_held_store(const CheckCtx *cx, SlotInfo *slots, MirPlace lhs, const MirRvalue *rhs) {
+    if (!type_is_pointer(mir_place_type(cx->body, lhs))) return;
+    MirLocalId target;
+    if (rvalue_target(cx, slots, rhs, &target) == PROV_UNKNOWN || target == NO_SLOT) return;
+    uint32_t holder = holder_of(cx, slots, lhs.local);
+    if (holder == NO_SLOT || holder == target || holder >= cx->t->n_slots) return;
+    slots[holder].held = target + 1;
+    slots[holder].held_dead = HELD_LIVE;
+}
+
+// Reading pointer `op` from memory that holds the address of a local: an error once the local
+// is gone. While it exists, `loaned` (if given) gets the local, which the pointer may point to.
+static void check_held_read(const CheckCtx *cx, const SlotInfo *slots, MirOperand op, Span span,
+                            MirLocalId *loaned) {
+    if (op.kind != MIR_OP_COPY || !op.place.deref || !type_is_pointer(op.type)) return;
+    uint32_t holder = holder_of(cx, slots, op.place.local);
+    if (holder == NO_SLOT || holder >= cx->t->n_slots || !slots[holder].held) return;
+    const SlotInfo *h = &slots[holder];
+    MirLocalId local = h->held - 1;
+    if (h->held_dead == HELD_LIVE) {
+        if (loaned) *loaned = local;
+        return;
+    }
+    if (!cx->emit_errors || cx->reported[holder]) return;
+    char msg[320], label[160];
+    const char *name = slot_name(cx->body, cx->t, holder), *target = cx->body->locals[local].name;
+    snprintf(msg, sizeof(msg),
+             h->held_dead == HELD_DEAD
+                 ? "use of dangling pointer stored in `%s`: `%s` is no longer in scope"
+                 : "use of pointer stored in `%s`, which may dangle: `%s` is out of scope on some paths",
+             name, target);
+    snprintf(label, sizeof(label), "read after `%s` went out of scope", target);
+    diag_emit(cx->diag, DIAG_ERROR, span, msg, label);
+    cx->reported[holder] = true;
 }
 
 static void transfer_stmt(const CheckCtx *cx, SlotInfo *slots, const MirStmt *stmt) {
@@ -2990,7 +3111,9 @@ static void transfer_stmt(const CheckCtx *cx, SlotInfo *slots, const MirStmt *st
             if (slots[i].prov == PROV_LOCAL_STACK && slots[i].target_local == dead) {
                 slots[i].state = STATE_DANGLING;
             }
+            if (slots[i].held == dead + 1) slots[i].held_dead = HELD_DEAD;
         }
+        for (uint32_t i = 0; i <= t->count[dead]; i++) slots[i == 0 ? dead : t->first[dead] + i - 1].held = 0;
         return;
     }
 
@@ -3075,7 +3198,7 @@ static void transfer_stmt(const CheckCtx *cx, SlotInfo *slots, const MirStmt *st
     // Handle `free(ptr)` ownership transition & double-free detection
     if (rhs.kind == MIR_RV_CALL && strcmp(rhs.call.func_name, "free") == 0 &&
         rhs.call.arg_count >= 1 && rhs.call.args[0].kind == MIR_OP_COPY) {
-        uint32_t s = slot_of_place(t, rhs.call.args[0].place);
+        uint32_t s = alias_owner(cx, slots, slot_of_place(t, rhs.call.args[0].place));
         if (s != NO_SLOT) {
             if (cx->emit_errors && !cx->reported[s] &&
                 (slots[s].state == STATE_FREED || slots[s].state == STATE_MAYBE_FREED)) {
@@ -3100,6 +3223,7 @@ static void transfer_stmt(const CheckCtx *cx, SlotInfo *slots, const MirStmt *st
             }
             if (slots[s].prov == PROV_HEAP) release_borrows(cx, slots, s, true);
             slots[s].state = STATE_FREED;
+            slots[s].held = 0;
         }
     }
 
@@ -3118,7 +3242,12 @@ static void transfer_stmt(const CheckCtx *cx, SlotInfo *slots, const MirStmt *st
         }
     }
 
-    for (int i = 0; i < stmt->given_up_count; i++) slot_move_out(cx, slots, stmt->given_up[i], span);
+    for (int i = 0; i < stmt->given_up_count; i++) {
+        uint32_t s = stmt->given_up[i];
+        // A local copy of a parameter it may free is another name for it, below
+        if (!lhs.deref && s < t->n_slots && slots[s].param_owned && slots[s].prov == PROV_HEAP) continue;
+        slot_move_out(cx, slots, s, span);
+    }
 
     if (rhs.kind == MIR_RV_REF && !rhs.ref_place.deref) {
         // The new owner may have freed what a moved pointer still points to
@@ -3140,6 +3269,18 @@ static void transfer_stmt(const CheckCtx *cx, SlotInfo *slots, const MirStmt *st
         }
         check_escape_place(cx, slots, rhs.ref_place);
     }
+
+    // Pointers read from memory that holds the address of a local, and stores of one there
+    MirLocalId loaned_local = NO_SLOT;
+    if (rhs.kind == MIR_RV_USE || rhs.kind == MIR_RV_CAST) {
+        check_held_read(cx, slots, rhs.kind == MIR_RV_USE ? rhs.use : rhs.cast_from, span, &loaned_local);
+    } else if (rhs.kind == MIR_RV_CALL) {
+        for (int a = 0; a < rhs.call.arg_count; a++) check_held_read(cx, slots, rhs.call.args[a], span, NULL);
+    } else if (rhs.kind == MIR_RV_BINARY) {
+        check_held_read(cx, slots, rhs.binary.lhs, span, NULL);
+        check_held_read(cx, slots, rhs.binary.rhs, span, NULL);
+    }
+    if (lhs.deref) note_held_store(cx, slots, lhs, &rhs);
 
     // Whole-struct assignment: each pointer field moves into the matching destination field
     HirType *lhs_ty = mir_place_type(body, lhs);
@@ -3198,6 +3339,8 @@ static void transfer_stmt(const CheckCtx *cx, SlotInfo *slots, const MirStmt *st
                 // Borrowed, not moved; a bad `src` was already reported by the read above
                 fresh.state = STATE_INIT;
                 if (fresh.prov == PROV_HEAP) fresh.prov = PROV_UNKNOWN;
+            } else if (src != dst && fresh.prov == PROV_HEAP && fresh.param_owned) {
+                make_alias(&fresh, src);
             } else if (src != dst) {
                 has_moved = fresh.prov == PROV_HEAP;
                 if (has_moved) slot_give_to(cx, slots, src, dst, span);
@@ -3218,8 +3361,23 @@ static void transfer_stmt(const CheckCtx *cx, SlotInfo *slots, const MirStmt *st
         fresh.prov = PROV_HEAP_BORROW;
         fresh.target_local = owner;
     }
+    // `state = (gz_statep)file`: a cast of a parameter it may free is another name for it
+    if (rhs.kind == MIR_RV_CAST && rhs.cast_from.kind == MIR_OP_COPY && !rhs.cast_from.place.deref &&
+        type_is_pointer(lhs_ty)) {
+        uint32_t src = alias_owner(cx, slots, slot_of_place(t, rhs.cast_from.place));
+        if (src != NO_SLOT && src != dst && src < t->n_slots && slots[src].prov == PROV_HEAP &&
+            slots[src].param_owned && slots[src].state == STATE_INIT) {
+            make_alias(&fresh, src);
+        }
+    }
     if (!has_moved && (slots[dst].prov == PROV_HEAP || fresh.prov == PROV_HEAP)) release_borrows(cx, slots, dst, false);
     if (fresh.prov == PROV_HEAP_BORROW && fresh.target_local == dst) fresh.prov = PROV_UNKNOWN;
+    // A pointer read from where the address of a live local is kept may be that address
+    if (loaned_local != NO_SLOT && fresh.prov == PROV_UNKNOWN && type_is_pointer(lhs_ty)) {
+        fresh.prov = PROV_LOCAL_STACK;
+        fresh.target_local = loaned_local;
+        fresh.in_array = 0;
+    }
     null_transfer(cx, slots, &fresh, dst, &rhs, span);
     slots[dst] = fresh;
 }
@@ -3233,6 +3391,13 @@ static void check_terminator(const CheckCtx *cx, const SlotInfo *slots, const Mi
         bool returns_local_ptr = s != NO_SLOT && slots[s].prov == PROV_LOCAL_STACK;
         if (!returns_local_ptr) {
             check_operand_read(cx, slots, rv, term->span);
+            // `h->ip = &x; return h;`: every local is gone when the caller gets `h`
+            if (s != NO_SLOT && slots[s].held && slots[s].prov == PROV_HEAP && strcmp(cx->body->name, "main") != 0) {
+                char msg[320];
+                snprintf(msg, sizeof(msg), "cannot return `%s`: it holds the address of local variable `%s`",
+                         slot_name(cx->body, cx->t, s), cx->body->locals[slots[s].held - 1].name);
+                diag_emit(cx->diag, DIAG_ERROR, term->span, msg, "the local is gone when the caller uses it");
+            }
         } else {
             // Reject returning a pointer to a local stack variable (`return &local;`)!
             char msg[256];
@@ -4828,12 +4993,15 @@ static bool apply_null_tests(const CheckCtx *cx, SlotInfo *slots, const NullTest
 // still exists. So a store is followed along every path, and reported if the local can go
 // out of scope before the function stores something else in the same place. The same goes
 // for memory that a parameter points to, as in Lua's
-// `lj.previous = L->errorJmp; L->errorJmp = &lj; ...; L->errorJmp = lj.previous;`.
+// `lj.previous = L->errorJmp; L->errorJmp = &lj; ...; L->errorJmp = lj.previous;`, and for
+// memory that a named local points to, set once to a pointer from elsewhere, as in SQLite's
+// `db = pVdbe->db; db->pnBytesFreed = &v; ...; db->pnBytesFreed = 0;`.
 
 typedef struct {
     InternedStr symbol;    // A global variable; else NULL
-    MirLocalId param;      // Else, with `is_param`: the parameter that points to it
+    MirLocalId param;      // Else, with `is_param`: the parameter, or named local, that points to it
     bool is_param;
+    bool is_local;         // `param` is a named local, not a parameter
     bool is_exact;         // `lo` and `hi` are known: not `table[i]`
     size_t lo, hi;
     const HirType *type;
@@ -4859,14 +5027,16 @@ static GlobalPlace stored_global(const MirBody *body, const MirBasicBlock *bb, i
     for (int i = at;; ) {
         if (place.field) out.lo += place.field->offset;
         const MirLocalDecl *base = &body->locals[place.local];
-        if (base->global || base->is_param) {
+        // A named local that is not a pointer is memory of this function: `a.items[0] = &x`
+        if (!base->global && !base->is_param && !base->is_temp && !type_is_pointer(base->type)) return out;
+        if (base->global || !base->is_temp) {
             out.symbol = base->global;
             out.is_param = !base->global;
+            out.is_local = !base->global && !base->is_param;
             out.param = place.local;
             out.hi = out.lo + size;
             return out;
         }
-        if (!base->is_temp) return out;
         do i--;
         while (i >= 0 && !(bb->stmts[i].kind == MIR_STMT_ASSIGN && !bb->stmts[i].assign.lhs.deref &&
                            bb->stmts[i].assign.lhs.local == place.local));
@@ -4941,6 +5111,16 @@ static bool outlives_local(const MirBody *body, MirBlockId from, int at, GlobalP
     return found;
 }
 
+// Reports the address of local `target`, stored by statement `at` of block `b` through a local
+// that does not always point to the same memory, so that nothing can store something else there
+static void report_moving_store(const CheckCtx *cx, MirBlockId b, int at, GlobalPlace stored, MirLocalId target) {
+    char msg[320];
+    snprintf(msg, sizeof(msg), "dangling pointer: cannot store address of stack variable `%s` into outliving pointer `%s`",
+             cx->body->locals[target].name, cx->body->locals[stored.param].name);
+    diag_emit(cx->diag, DIAG_ERROR, cx->body->blocks[b].stmts[at].span, msg,
+              "it is set more than once, so nothing can put something else there for certain");
+}
+
 static void report_kept_address(const CheckCtx *cx, MirBlockId b, int at, GlobalPlace stored, MirLocalId target) {
     if (!outlives_local(cx->body, b, at, stored, target)) return;
     const char *local = cx->body->locals[target].name;
@@ -4974,7 +5154,17 @@ static void check_global_store(const CheckCtx *cx, const SlotInfo *slots, MirBlo
     if (type_is_pointer(ty)) {
         if (rvalue_target(cx, slots, rhs, &target) == PROV_UNKNOWN) return;
         GlobalPlace stored = stored_global(cx->body, bb, at);
-        if (stored.symbol || (stored.is_param && !is_param_set(cx->body, stored.param))) {
+        if (stored.is_local) {
+            // Through a local that points to memory from elsewhere, which outlives the function.
+            // Memory of its own, or of a local, is followed by the ownership and borrow checks.
+            uint32_t s = slot_of_place(cx->t, (MirPlace){ .local = stored.param });
+            if (s == NO_SLOT || slots[s].prov != PROV_UNKNOWN) return;
+            if (!is_set_once(cx->body, stored.param)) {
+                report_moving_store(cx, b, at, stored, target);
+                return;
+            }
+        }
+        if (stored.symbol || (stored.is_param && !is_param_set(cx->body, stored.param)) || stored.is_local) {
             report_kept_address(cx, b, at, stored, target);
         }
         return;
@@ -5075,6 +5265,7 @@ typedef struct {
     uint64_t kept, returned;
     uint64_t numbered;   // See becomes_number
     uint64_t written;    // Something may be stored where it points
+    uint64_t freed;      // It may be freed, here or by a function it is passed to
 } PointerUse;
 
 // Follows pointers through `body` and what is computed from them: its parameters, or, if
@@ -5111,6 +5302,39 @@ static bool only_reads_arg(const ResultFlows *flows, const MirRvalue *call, int 
     const ResultFlow *flow = find_flow(flows, call);
     if (!flow || a >= 64 || (call->call.has_varargs && a >= call->call.fixed_arg_count)) return false;
     return !((flow->written | flow->kept | flow->returned | flow->numbered) >> a & 1);
+}
+
+// Where pointer `op` comes from, through copies and casts of locals that are set once:
+// a parameter, or a pointer loaded from memory, as in `free(state->msg)`
+typedef struct {
+    int param;      // The parameter it is; 64 if none
+    bool loaded;    // It was read from memory
+} PointerOrigin;
+
+static PointerOrigin pointer_origin(const MirBody *body, MirOperand op) {
+    PointerOrigin none = { .param = 64 };
+    for (int depth = 0; depth < 8; depth++) {
+        if (op.kind != MIR_OP_COPY) return none;
+        if (op.place.deref) return (PointerOrigin){ .param = 64, .loaded = true };
+        if (op.place.field) return none;
+        MirLocalId l = op.place.local;
+        if (body->locals[l].is_param) return (PointerOrigin){ .param = param_index(body, l) };
+        if (body->locals[l].global || local_set_count(body, l) != 1) return none;
+        const MirRvalue *from = NULL;
+        for (uint32_t b = 0; b < body->block_count && !from; b++) {
+            const MirBasicBlock *bb = &body->blocks[b];
+            for (int i = 0; i < bb->stmt_count && !from; i++) {
+                const MirStmt *st = &bb->stmts[i];
+                if (st->kind == MIR_STMT_ASSIGN && !st->assign.lhs.deref && !st->assign.lhs.field &&
+                    st->assign.lhs.local == l) from = &st->assign.rhs;
+            }
+        }
+        if (!from) return none;
+        if (from->kind == MIR_RV_USE) op = from->use;
+        else if (from->kind == MIR_RV_CAST) op = from->cast_from;
+        else return none;
+    }
+    return none;
 }
 
 static PointerUse compute_pointer_use(const ResultFlows *flows, const MirBody *body,
@@ -5150,7 +5374,13 @@ static PointerUse compute_pointer_use(const ResultFlows *flows, const MirBody *b
                         uint64_t arg = operand_flow(cur, rhs->call.args[a]);
                         if (!arg) continue;
                         ArgUse au = arg_use(flows, rhs, a);
-                        if (au.kept) use.kept |= arg;
+                        // Freeing a copy of a parameter makes it owned. `free(state->msg)` frees
+                        // memory that `state` leads to, but does not keep `state`.
+                        PointerOrigin from = au.freed && !calls ? pointer_origin(body, rhs->call.args[a])
+                                                                : (PointerOrigin){ .param = 64 };
+                        bool frees_loaded = from.loaded && !find_flow(flows, rhs);
+                        if (au.kept && !frees_loaded) use.kept |= arg;
+                        if (from.param < 64) use.freed |= (uint64_t)1 << from.param;
                         if (au.numbered) use.numbered |= arg;
                         if (may_write_to_arg(flows, rhs, a)) use.written |= arg;
                         if (au.returned) value |= arg;
@@ -5582,6 +5812,9 @@ static void find_given_up(const ResultFlows *flows, MirBody *body, Arena *arena)
             if (st->assign.rhs.call.arg_count > max_args) max_args = st->assign.rhs.call.arg_count;
         }
     }
+    for (int k = 0; k < flows->count && !allocates; k++) {
+        allocates = flows->items[k].body == body && flows->items[k].freed;   // Parameters it may free
+    }
     if (!allocates) return;   // It owns nothing
 
     SlotTable table = slot_table_build(body);
@@ -5914,8 +6147,9 @@ void mir_infer_flows(MirModule *const *mods, int mod_count, Arena *arena) {
             uint64_t params = compute_result_flow(flows, flow->body);
             PointerUse use = compute_pointer_use(flows, flow->body, NULL, 0);
             if (params == flow->params && use.kept == flow->kept && use.returned == flow->returned &&
-                use.numbered == flow->numbered && use.written == flow->written) continue;
+                use.numbered == flow->numbered && use.written == flow->written && use.freed == flow->freed) continue;
             flow->params = params;
+            flow->freed = use.freed;
             flow->kept = use.kept;
             flow->returned = use.returned;
             flow->numbered = use.numbered;
@@ -6853,6 +7087,10 @@ static void mir_check_body(const MirModule *mir, const MirBody *body, DiagEngine
     SlotInfo *cur = xmalloc(n_slots * sizeof(SlotInfo)), *edge = xmalloc(n_slots * sizeof(SlotInfo));
 
     // Entry block `bb0`: parameters, aggregates and struct fields start INIT, scalars UNINIT
+    uint64_t freed_params = 0;
+    for (int k = 0; k < cx.flows->count; k++) {
+        if (cx.flows->items[k].body == body) freed_params = cx.flows->items[k].freed;
+    }
     for (uint32_t l = 0; l < n_slots; l++) {
         bool init = true;
         if (l < table.n_locals) {
@@ -6861,6 +7099,13 @@ static void mir_check_body(const MirModule *mir, const MirBody *body, DiagEngine
             init = body->locals[l].is_param || is_aggregate;
         }
         in_state[l].state = init ? STATE_INIT : STATE_UNINIT;
+        // A parameter that the function may free is its own, as `malloc` memory is: storing it
+        // somewhere moves it, so it cannot be freed while still kept there
+        int index = l < table.n_locals && body->locals[l].is_param ? param_index(body, l) : 64;
+        if (index < 64 && (freed_params >> index & 1)) {
+            in_state[l].prov = PROV_HEAP;
+            in_state[l].param_owned = 1;
+        }
         if (l >= table.n_slots) {
             // Not null if it is so at every call of the function
             uint32_t id = global_ptrs[l - table.n_slots].id;

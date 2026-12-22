@@ -3,6 +3,7 @@
 // expect-error: cannot move out of `c` because `*c` is borrowed
 // expect-error: cannot move out of `d` because `*d` is borrowed
 // expect-error: cannot free `e` because `*e` is borrowed
+// expect-error: use of freed pointer `t` (use-after-free)
 // expect-error: cannot move out of `f` because `*f` is borrowed
 // A pointer may not go to a function that might free it while a pointer into the same
 // memory is still used. See the accepted case in tests/accept/move_after_guess.c.
