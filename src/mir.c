@@ -6543,11 +6543,18 @@ static void forget_block_stores(const CheckCtx *cx, bool *is_set, const SlotInfo
 
 #define MAX_LINKED 32
 
+// An error code works the other way: `p` is not null where `rc` is 0, after
+// `if (!p) rc = NOMEM; else rc = fill(p);`. An integer tested for 0 gets a second entry for
+// `!rc`, under the slot `NEG_SLOT(rc)`, which is not above 0 where `rc` is not 0, and the links
+// of other entries then work for it.
+#define NEG_SLOT(s) ((s) | 0x80000000u)
+
 typedef struct {
     int count;
     uint32_t slot[MAX_LINKED];
     uint32_t ints;     // Bit k: `slot[k]` is an integer
     uint32_t nonneg;   // Bit k: an integer that is never below 0
+    uint32_t negs;     // Bit k: `slot[k]` is `NEG_SLOT` of an integer: whether that one is 0
     const MirBody *body;
 } LinkedSlots;
 
@@ -6644,6 +6651,12 @@ static void facts_of_less(const CheckCtx *cx, MirOperand l, MirOperand r, bool o
 // The value of a condition: 1 if `f` says it is not 0, 0 if it says it is, otherwise -1
 static int truth_of(IntFact f) {
     return f == FACT_NONZERO || f == FACT_POS ? 1 : f == FACT_ZERO || f == FACT_NONPOS ? 0 : -1;
+}
+
+// What `f` about an integer says about whether it is 0, as `!x` (0 or 1)
+static IntFact negated_fact(IntFact f) {
+    int v = truth_of(f);
+    return v == 1 ? FACT_ZERO : f == FACT_ZERO ? FACT_POS : FACT_UNKNOWN;   // Not 0 if only not above 0
 }
 
 // What `f` about the result of an integer cast from `from` to `to` says about its operand
@@ -6929,9 +6942,31 @@ static LinkedSlots find_linked_slots(const CheckCtx *cx, ZeroTest (*ztests)[MAX_
             }
         }
     }
+    // Last, so that they take no room from the others: `!rc` for each integer tested for 0, with
+    // the tests turned around. `if (rc)` says on its `else` edge that `!rc` is above 0.
+    for (int k = 0, n = out.count; k < n && any_int; k++) {
+        if (!(out.ints >> k & 1) || out.count == MAX_LINKED) continue;
+        uint32_t s = out.slot[k];
+        bool is_tested = false;
+        for (uint32_t b = 0; b < cx->body->block_count && !is_tested; b++) {
+            for (int j = 0; j < n_ztests[b]; j++) is_tested = is_tested || ztests[b][j].slot == s;
+        }
+        if (!is_tested) continue;
+        int x = out.count;
+        add_linked(&out, NEG_SLOT(s), true);
+        out.nonneg |= (uint32_t)1 << x;
+        out.negs |= (uint32_t)1 << x;
+        for (uint32_t b = 0; b < cx->body->block_count; b++) {
+            for (int j = 0, nz = n_ztests[b]; j < nz && n_ztests[b] < MAX_ZERO_TESTS; j++) {
+                if (ztests[b][j].slot != s) continue;
+                ztests[b][n_ztests[b]++] = (ZeroTest){ NEG_SLOT(s), negated_fact(ztests[b][j].if_true),
+                                                       negated_fact(ztests[b][j].if_false) };
+            }
+        }
+    }
     uint32_t all = out.count == 32 ? UINT32_MAX : ((uint32_t)1 << out.count) - 1;
     if (out.ints == all || out.count < 2) out.count = 0;   // No pointer to tell about
-    if (out.count == 0) out.ints = 0;
+    if (out.count == 0) out.ints = out.negs = 0;
     return out;
 }
 
@@ -6956,9 +6991,9 @@ static bool apply_zero_tests(const LinkedSlots *ls, NullLinks *links, SlotInfo *
         if (links->never >> a & 1) return false;
         for (int b = 0; b < ls->count; b++) {
             links->implies[b] |= (uint32_t)1 << a;
+            if (!(links->implies[a] >> b & 1) || (ls->ints >> b & 1)) continue;
             SlotInfo *si = &edge[ls->slot[b]];
-            if (!(links->implies[a] >> b & 1) || (ls->ints >> b & 1) || si->state == STATE_BOTTOM ||
-                si->null != NULL_MAYBE) continue;
+            if (si->state == STATE_BOTTOM || si->null != NULL_MAYBE) continue;
             si->null = NULL_NONNULL;
             si->null_span = 0;
             si->null_fn = NULL;
@@ -7085,6 +7120,26 @@ static void links_transfer_inner(const LinkedSlots *ls, NullLinks *links, const 
     if (!is_dead) links_from_state(ls, links, after);
 }
 
+// Updates entry `nx`, `!rc`, for `st`, which sets `rc` (or ends it) and has led to `after`
+static void neg_transfer(const LinkedSlots *ls, NullLinks *links, const SlotInfo *after, const MirStmt *st, int nx) {
+    uint32_t bit = (uint32_t)1 << nx;
+    long long c;
+    links->never &= ~bit;
+    links->nz_ok |= bit;
+    for (int a = 0; a < ls->count; a++) if (a != nx) links->implies[a] &= ~bit;   // It may not be 0 now
+    links->implies[nx] = bit;
+    if (st->kind == MIR_STMT_STORAGE_DEAD) return;
+    if (st->assign.rhs.kind == MIR_RV_USE && const_int(st->assign.rhs.use, &c)) {
+        if (c != 0) {
+            links->implies[nx] = UINT32_MAX;   // `rc` is not 0: its being 0 implies anything
+            links->never |= bit;
+            return;
+        }
+        for (int a = 0; a < ls->count; a++) links->implies[a] |= bit;   // It is 0, whatever else holds
+    }
+    links_from_state(ls, links, after);   // What is set where it gets its value
+}
+
 // Updates `links` for `st`, which has led to the state `after`
 static void links_transfer(const LinkedSlots *ls, NullLinks *links, const SlotTable *t, const SlotInfo *after,
                            const MirStmt *st) {
@@ -7093,6 +7148,8 @@ static void links_transfer(const LinkedSlots *ls, NullLinks *links, const SlotTa
     if (!is_dead && (st->kind != MIR_STMT_ASSIGN || st->assign.lhs.deref || st->assign.lhs.field)) return;
     int x = linked_index(ls, is_dead ? st->dead_local : st->assign.lhs.local);
     if (x < 0) return;
+    int nx = ls->negs ? linked_index(ls, NEG_SLOT(ls->slot[x])) : -1;
+    if (nx >= 0) neg_transfer(ls, links, after, st, nx);
     // It changes. A copy of what is never true is not true either, nor a cast of an integer that
     // is 0 for sure: one never below 0 and not above it.
     bool copies_never = false;
@@ -7118,6 +7175,7 @@ static void apply_links(const LinkedSlots *ls, const NullLinks *links, SlotInfo 
         int a = linked_index(ls, tests[k].slot);
         if (a < 0 || tests[k].nonnull_if_true != then_edge) continue;
         for (int b = 0; b < ls->count; b++) {
+            if (ls->negs >> b & 1) continue;   // Not a slot
             SlotInfo *si = &edge[ls->slot[b]];
             if (!(links->implies[a] >> b & 1) || si->state == STATE_BOTTOM || si->null != NULL_MAYBE) continue;
             si->null = NULL_NONNULL;
