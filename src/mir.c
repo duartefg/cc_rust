@@ -1697,8 +1697,8 @@ typedef struct {
     uint32_t may_own : 1;    // It owned memory on one of the paths that lead here
     uint32_t is_checked : 1; // It is not null for certain, after a null check
     uint32_t null_ptr : 29;  // 1 + the entry of `global_ptrs` it was read from, or 0
-    Span move_span;          // Exact source location where ownership was moved
-    Span null_span;          // Where the value may have become null
+    uint32_t move_span;      // Where ownership was moved: an id of the SpanTable, or 0
+    uint32_t null_span;      // Where the value may have become null: the same
     const char *null_fn;     // Allocation function that produced it, or NULL
 } SlotInfo;
 
@@ -1739,6 +1739,61 @@ typedef struct {
     bool *is_set;     // Per pointer: it is never null, as far as is known
 } NeverNull;
 
+// The spans that SlotInfo names, by number, so that it stays small: a function's dataflow
+// keeps one per slot and block. Number 0 is no span; equal spans get one number, so
+// SlotInfo can still be compared with memcmp.
+typedef struct {
+    Span *spans;          // By number; [0] unused
+    uint32_t count, cap;
+    uint32_t *slots;      // Open addressing: a number, or 0 for an empty slot
+    uint32_t n_slots;     // A power of 2
+} SpanTable;
+
+static bool same_span(const Span *a, const Span *b) {
+    return a->start == b->start && a->file == b->file && a->length == b->length && a->line == b->line &&
+           a->expanded_from_start == b->expanded_from_start && a->expanded_from_file == b->expanded_from_file &&
+           a->expanded_from_length == b->expanded_from_length && a->expanded_from_line == b->expanded_from_line;
+}
+
+static uint32_t hash_span(const Span *sp) {
+    uint64_t h = (uint64_t)(uintptr_t)sp->start * 0x9E3779B97F4A7C15ull;
+    h ^= (uint64_t)(uintptr_t)sp->expanded_from_start + (uint64_t)(unsigned)sp->line * 0x100000001B3ull;
+    h ^= h >> 29;
+    return (uint32_t)(h * 0xBF58476D1CE4E5B9ull >> 32);
+}
+
+static uint32_t span_id(SpanTable *t, Span sp) {
+    if (!t || !sp.file) return 0;
+    if (2 * (t->count + 1) >= t->n_slots) {   // Grow, at most half full
+        uint32_t n = t->n_slots ? 2 * t->n_slots : 256;
+        uint32_t *slots = calloc(n, sizeof(uint32_t));
+        for (uint32_t id = 1; id < t->count + 1 && t->count; id++) {
+            uint32_t k = hash_span(&t->spans[id]) & (n - 1);
+            while (slots[k]) k = (k + 1) & (n - 1);
+            slots[k] = id;
+        }
+        free(t->slots);
+        t->slots = slots;
+        t->n_slots = n;
+    }
+    uint32_t k = hash_span(&sp) & (t->n_slots - 1);
+    for (; t->slots[k]; k = (k + 1) & (t->n_slots - 1)) {
+        if (same_span(&t->spans[t->slots[k]], &sp)) return t->slots[k];
+    }
+    if (t->count + 2 > t->cap) {
+        t->cap = t->cap ? 2 * t->cap : 256;
+        t->spans = realloc(t->spans, t->cap * sizeof(Span));
+    }
+    uint32_t id = ++t->count;
+    t->spans[id] = sp;
+    t->slots[k] = id;
+    return id;
+}
+
+static Span span_at(const SpanTable *t, uint32_t id) {
+    return t && id ? t->spans[id] : (Span){0};
+}
+
 typedef struct {
     const MirBody *body;
     const SlotTable *t;
@@ -1756,6 +1811,7 @@ typedef struct {
     bool *null_reported;     // Per slot: a null error has named it
     bool emit_errors;
     const bool *never_negative;   // Per local: an integer that only counts up from 0, or NULL
+    SpanTable *spans;        // Of the spans that SlotInfo names; NULL where they are not needed
 } CheckCtx;
 
 static SlotInfo join_slot(SlotInfo a, SlotInfo b) {
@@ -1763,7 +1819,7 @@ static SlotInfo join_slot(SlotInfo a, SlotInfo b) {
     if (b.state == STATE_BOTTOM) return a;
 
     SlotInfo out = a;
-    if (a.move_span.file == NULL && b.move_span.file != NULL) {
+    if (!a.move_span && b.move_span) {
         out.move_span = b.move_span;
     }
 
@@ -1852,7 +1908,7 @@ static void report_null_deref(const CheckCtx *cx, const SlotInfo *info, uint32_t
     }
     diag_emit(cx->diag, DIAG_ERROR, span, msg, label);
 
-    if (info->null_span.file == NULL) return;
+    if (!info->null_span) return;
     if (info->null_ptr) {
         const HirGlobal *g = cx->global_ptrs[info->null_ptr - 1].global;
         snprintf(note, sizeof(note), "%s pointer `%s` is null until it is set, and any function may reset it",
@@ -1872,7 +1928,7 @@ static void report_null_deref(const CheckCtx *cx, const SlotInfo *info, uint32_t
                  is_call ? "call" : "dereference");
         snprintf(note_label, sizeof(note_label), "may become null here");
     }
-    diag_emit(cx->diag, DIAG_NOTE, info->null_span, note, note_label);
+    diag_emit(cx->diag, DIAG_NOTE, span_at(cx->spans, info->null_span), note, note_label);
 }
 
 typedef enum { READ_VALUE, READ_DEREF, READ_CALL } ReadKind;
@@ -1904,8 +1960,8 @@ static void check_slot_read(const CheckCtx *cx, const SlotInfo *slots, uint32_t 
                  name);
         diag_emit(diag, DIAG_ERROR, span, msg,
                   deref ? "dereferenced after move" : "value used here after move");
-        if (info.move_span.file != NULL) {
-            diag_emit(diag, DIAG_NOTE, info.move_span,
+        if (info.move_span) {
+            diag_emit(diag, DIAG_NOTE, span_at(cx->spans, info.move_span),
                       "value moved here", "ownership transferred here");
         }
         cx->reported[id] = true;
@@ -1995,7 +2051,7 @@ static void slot_move_out(const CheckCtx *cx, SlotInfo *slots, uint32_t s, Span 
         slots[s].state = STATE_MOVED;
         slots[s].prov = PROV_UNKNOWN;
         slots[s].may_own = 0;
-        slots[s].move_span = span;
+        slots[s].move_span = span_id(cx->spans, span);
     }
 }
 
@@ -2027,7 +2083,7 @@ static void escape_slot(const CheckCtx *cx, SlotInfo *slots, uint32_t s) {
         si->prov = PROV_UNKNOWN;
     }
     si->null = NULL_NONNULL;
-    si->null_span = (Span){0};
+    si->null_span = 0;
     si->null_fn = NULL;
     si->null_ptr = 0;
     si->null_src = 0;
@@ -2089,9 +2145,9 @@ static bool slot_is_pointer(const MirBody *body, const SlotTable *t, uint32_t s)
 }
 
 // Slot `s` was set to null
-static void set_null(SlotInfo *si, uint32_t s, Span span) {
+static void set_null(const CheckCtx *cx, SlotInfo *si, uint32_t s, Span span) {
     si->null = NULL_IS;
-    si->null_span = span;
+    si->null_span = span_id(cx->spans, span);
     si->null_fn = NULL;
     si->null_ptr = 0;
     si->null_src = s;
@@ -2148,7 +2204,7 @@ static bool null_from_global(const CheckCtx *cx, const SlotInfo *slots, SlotInfo
     uint32_t ptr = find_global_ptr(cx, op.place);
     if (ptr == NO_SLOT || slots[ptr].null == NULL_NONNULL) return false;
     fresh->null = NULL_MAYBE;
-    fresh->null_span = span;
+    fresh->null_span = span_id(cx->spans, span);
     fresh->null_fn = NULL;
     fresh->null_ptr = ptr - cx->t->n_slots + 1;
     fresh->null_src = src;
@@ -2165,7 +2221,7 @@ static void null_transfer(const CheckCtx *cx, const SlotInfo *slots, SlotInfo *f
     switch (rhs->kind) {
         case MIR_RV_USE:
             if (is_null_const(rhs->use) && slot_is_pointer(cx->body, t, dst)) {
-                set_null(fresh, dst, span);
+                set_null(cx, fresh, dst, span);
                 return;
             }
             if (null_from_global(cx, slots, fresh, rhs->use, dst_named ? dst : NO_SLOT, span)) return;
@@ -2173,12 +2229,12 @@ static void null_transfer(const CheckCtx *cx, const SlotInfo *slots, SlotInfo *f
             if (fresh->null != NULL_NONNULL && dst_named) fresh->null_src = dst;
             return;
         case MIR_RV_ZERO:
-            if (slot_is_pointer(cx->body, t, dst)) set_null(fresh, dst, span);
+            if (slot_is_pointer(cx->body, t, dst)) set_null(cx, fresh, dst, span);
             return;
         case MIR_RV_CALL:
             if (is_alloc_func(rhs->call.func_name)) {
                 fresh->null = NULL_MAYBE;
-                fresh->null_span = span;
+                fresh->null_span = span_id(cx->spans, span);
                 fresh->null_fn = rhs->call.func_name;
                 fresh->null_ptr = 0;
                 fresh->null_src = dst;
@@ -2604,7 +2660,7 @@ static void transfer_stmt(const CheckCtx *cx, SlotInfo *slots, const MirStmt *st
                 if (slots[i].prov == PROV_HEAP) release_borrows(cx, slots, i, false);
                 slots[i] = (SlotInfo){ .state = STATE_INIT };
                 // `struct S s = { 0 };` leaves its pointers null
-                if (rhs.kind == MIR_RV_ZERO) set_null(&slots[i], i, span);
+                if (rhs.kind == MIR_RV_ZERO) set_null(cx, &slots[i], i, span);
             }
         }
         if (!lhs.field) slots[lhs.local] = (SlotInfo){ .state = STATE_INIT };
@@ -2776,9 +2832,12 @@ typedef struct {
     Loan *loans;
     int32_t **loan_at;        // [block][stmt]: the loan the statement creates, or -1
     uint32_t *borrow_src;     // Per local: the slot a borrow temp copied, else NO_SLOT
-    uint64_t *hold_in;        // [block][slot][lw]: loans each slot may hold at block entry
+    uint32_t *row;            // Per slot: its row in the sets below, or NO_SLOT if it never holds a loan
+    uint32_t n_rows;
+    uint64_t *untracked;      // [lw]: what holds() gives for a slot without a row, cleared each time
+    uint64_t *hold_in;        // [block][row][lw]: loans each slot may hold at block entry
     uint64_t **live_after;    // [block][stmt][sw]: slots live after each statement
-    uint64_t *cur;            // [slot][lw]: holds while walking a block
+    uint64_t *cur;            // [row][lw]: holds while walking a block
     uint64_t *scratch;        // [lw]
     bool *has_deref_loan;     // Per slot: some loan is on the memory that it points to
     bool *loan_reported;
@@ -2789,8 +2848,32 @@ static inline bool bit_get(const uint64_t *set, uint32_t i) { return (set[i / 64
 static inline void bit_set(uint64_t *set, uint32_t i) { set[i / 64] |= (uint64_t)1 << (i % 64); }
 static inline void bit_clear(uint64_t *set, uint32_t i) { set[i / 64] &= ~((uint64_t)1 << (i % 64)); }
 
+// The loans `slot` may hold in the set of rows `base`. A slot without a row holds none: it
+// gets a row of zeros, and what is written to it is lost.
 static uint64_t *holds(const BorrowCk *bc, uint64_t *base, uint32_t slot) {
-    return base + (size_t)slot * bc->lw;
+    uint32_t row = bc->row[slot];
+    if (row == NO_SLOT) {
+        memset(bc->untracked, 0, bc->lw * sizeof(uint64_t));
+        return bc->untracked;
+    }
+    return base + (size_t)row * bc->lw;
+}
+
+// Whether slot `s` may hold a loan: not an integer narrower than a pointer, nor a floating
+// value, which cannot hold an address. The borrow checker's sets have a row only for the
+// others, which in an interpreter's loop are a fifth of them.
+static bool may_hold_loans(const MirBody *body, const SlotTable *t, uint32_t s) {
+    if (s >= t->n_locals) return true;   // A pointer field
+    const HirType *ty = body->locals[s].type;
+    if (!ty) return true;
+    switch (ty->kind) {
+        case HIR_TY_BOOL: case HIR_TY_CHAR: case HIR_TY_SHORT: case HIR_TY_INT:
+            return ty->size >= 8;
+        case HIR_TY_FLOAT: case HIR_TY_DOUBLE:
+            return false;
+        default:
+            return true;
+    }
 }
 
 static bool holds_loan(const BorrowCk *bc, uint32_t slot, uint32_t loan, LoanClass how) {
@@ -3194,7 +3277,7 @@ static void holds_transfer(const BorrowCk *bc, uint64_t *H, const MirStmt *st, i
             place_field_slots(t, rhs.use.place, rhs.use.type, &slo, &shi) && shi - slo == dhi - dlo) {
             if (slo != dlo) {
                 for (uint32_t i = 0; i < dhi - dlo; i++) {
-                    memcpy(holds(bc, H, dlo + i), holds(bc, H, slo + i), lw * sizeof(uint64_t));
+                    memmove(holds(bc, H, dlo + i), holds(bc, H, slo + i), lw * sizeof(uint64_t));
                 }
             }
         } else {
@@ -3271,8 +3354,7 @@ static void holds_transfer(const BorrowCk *bc, uint64_t *H, const MirStmt *st, i
 
 static void compute_holds(BorrowCk *bc) {
     uint32_t nb = bc->n_blocks;
-    size_t block_words = (size_t)bc->n_slots * bc->lw;
-    uint64_t *out = calloc(nb * block_words, sizeof(uint64_t));
+    size_t block_words = (size_t)bc->n_rows * bc->lw;
     uint64_t *H = malloc(block_words * sizeof(uint64_t));
     bool changed = true;
     while (changed) {
@@ -3283,7 +3365,6 @@ static void compute_holds(BorrowCk *bc) {
             for (int i = 0; i < bb->stmt_count; i++) {
                 holds_transfer(bc, H, &bb->stmts[i], bc->loan_at[b][i]);
             }
-            memcpy(out + b * block_words, H, block_words * sizeof(uint64_t));
             MirBlockId succs[2];
             int n = block_succs(bb, succs);
             for (int k = 0; k < n; k++) {
@@ -3299,7 +3380,6 @@ static void compute_holds(BorrowCk *bc) {
         }
     }
     free(H);
-    free(out);
 }
 
 static BorrowCk *borrow_ck_new(const MirBody *body, const SlotTable *t, const ResultFlows *flows, DiagEngine *diag) {
@@ -3361,7 +3441,12 @@ static BorrowCk *borrow_ck_new(const MirBody *body, const SlotTable *t, const Re
             bc->has_deref_loan[bc->loans[l].place.key] = true;
         }
     }
-    size_t block_words = (size_t)bc->n_slots * bc->lw;
+    bc->row = malloc(((size_t)bc->n_slots + 1) * sizeof(uint32_t));
+    for (uint32_t s = 0; s < bc->n_slots; s++) {
+        bc->row[s] = may_hold_loans(body, t, s) ? bc->n_rows++ : NO_SLOT;
+    }
+    bc->untracked = calloc(bc->lw, sizeof(uint64_t));
+    size_t block_words = (size_t)bc->n_rows * bc->lw;
     bc->hold_in = calloc(bc->n_blocks * block_words, sizeof(uint64_t));
     bc->cur = calloc(block_words, sizeof(uint64_t));
     bc->scratch = calloc(bc->lw, sizeof(uint64_t));
@@ -3386,6 +3471,8 @@ static void borrow_ck_free(BorrowCk *bc) {
     free(bc->loans);
     free(bc->hold_in);
     free(bc->cur);
+    free(bc->row);
+    free(bc->untracked);
     free(bc->scratch);
     free(bc->loan_reported);
     free(bc->has_deref_loan);
@@ -3393,7 +3480,7 @@ static void borrow_ck_free(BorrowCk *bc) {
 }
 
 static void borrow_begin_block(BorrowCk *bc, uint32_t b) {
-    size_t block_words = (size_t)bc->n_slots * bc->lw;
+    size_t block_words = (size_t)bc->n_rows * bc->lw;
     memcpy(bc->cur, bc->hold_in + b * block_words, block_words * sizeof(uint64_t));
 }
 
@@ -4099,7 +4186,7 @@ static bool apply_null_tests(const CheckCtx *cx, SlotInfo *slots, const NullTest
             }
             si->null = NULL_NONNULL;
             si->is_checked = !cx->is_exposed[tests[k].slot];
-            si->null_span = (Span){0};
+            si->null_span = 0;
             si->null_fn = NULL;
             si->null_ptr = 0;
             si->null_src = 0;
@@ -4108,7 +4195,7 @@ static bool apply_null_tests(const CheckCtx *cx, SlotInfo *slots, const NullTest
             *si = (SlotInfo){ .state = STATE_BOTTOM };
         } else {
             si->null = NULL_IS;
-            si->null_span = span;
+            si->null_span = span_id(cx->spans, span);
             si->null_fn = NULL;
             si->null_ptr = 0;
             si->null_src = tests[k].slot;
@@ -5516,7 +5603,7 @@ static void apply_zero_tests(const LinkedSlots *ls, NullLinks *links, SlotInfo *
             if (!(links->implies[a] >> b & 1) || (ls->ints >> b & 1) || si->state == STATE_BOTTOM ||
                 si->null != NULL_MAYBE) continue;
             si->null = NULL_NONNULL;
-            si->null_span = (Span){0};
+            si->null_span = 0;
             si->null_fn = NULL;
             si->null_ptr = 0;
             si->null_src = 0;
@@ -5636,7 +5723,7 @@ static void apply_links(const LinkedSlots *ls, const NullLinks *links, SlotInfo 
             SlotInfo *si = &edge[ls->slot[b]];
             if (!(links->implies[a] >> b & 1) || si->state == STATE_BOTTOM || si->null != NULL_MAYBE) continue;
             si->null = NULL_NONNULL;
-            si->null_span = (Span){0};
+            si->null_span = 0;
             si->null_fn = NULL;
             si->null_ptr = 0;
             si->null_src = 0;
@@ -5711,6 +5798,7 @@ static void mir_check_body(const MirModule *mir, const MirBody *body, DiagEngine
     if (n_blocks == 0 || body->local_count == 0) return;
 
     SlotTable table = slot_table_build(body);
+    SpanTable spans = {0};
     CheckCtx cx = {
         .body = body,
         .t = &table,
@@ -5719,7 +5807,8 @@ static void mir_check_body(const MirModule *mir, const MirBody *body, DiagEngine
         .globals = mir->globals,
         .global_count = mir->global_count,
         .never_null = never_null,
-        .emit_errors = false
+        .emit_errors = false,
+        .spans = &spans
     };
     GlobalPtr *global_ptrs = find_global_ptrs(&cx, &cx.n_global_ptrs);
     cx.global_ptrs = global_ptrs;
@@ -5739,8 +5828,9 @@ static void mir_check_body(const MirModule *mir, const MirBody *body, DiagEngine
         memset(links_in, 0xff, n_blocks * sizeof(NullLinks));
         links_in[0] = links;
     }
+    // Each block's state at its start. What leaves a block goes into its successors' at once,
+    // so the iteration ends when no block's start changes.
     SlotInfo (*in_state)[n_slots]  = calloc(n_blocks, sizeof(*in_state));
-    SlotInfo (*out_state)[n_slots] = calloc(n_blocks, sizeof(*out_state));
 
     // Entry block `bb0`: parameters, aggregates and struct fields start INIT, scalars UNINIT
     for (uint32_t l = 0; l < n_slots; l++) {
@@ -5771,12 +5861,7 @@ static void mir_check_body(const MirModule *mir, const MirBody *body, DiagEngine
                 if (stmt_is_noreturn(&bb->stmts[s])) memset(cur, 0, sizeof(cur));
             }
 
-            if (memcmp(cur, out_state[b], sizeof(cur)) != 0) {
-                memcpy(out_state[b], cur, sizeof(cur));
-                changed = true;
-            }
-
-            // Propagate out_state[b] into successor blocks
+            // Propagate the state at the end of the block into its successors
             MirBlockId succs[2];
             int succ_count = 0;
             if (bb->terminator.kind == MIR_TERM_GOTO) {
@@ -5792,7 +5877,7 @@ static void mir_check_body(const MirModule *mir, const MirBody *body, DiagEngine
             for (int k = 0; k < succ_count; k++) {
                 MirBlockId dst = succs[k];
                 SlotInfo edge[n_slots];
-                memcpy(edge, out_state[b], sizeof(edge));
+                memcpy(edge, cur, sizeof(edge));
                 if (n_tests > 0 && !apply_null_tests(&cx, edge, tests, n_tests, k == 0, bb->terminator.span)) continue;
                 if (links_in && edge[0].state != STATE_BOTTOM &&
                     links_on_edge(&linked, &links, edge, tests, n_tests, ztests[b], n_ztests[b], k == 0, &links_in[dst])) {
@@ -5813,7 +5898,8 @@ static void mir_check_body(const MirModule *mir, const MirBody *body, DiagEngine
     if (never_null_out) {
         for (uint32_t b = 0; b < n_blocks; b++) forget_block_stores(&cx, never_null_out, in_state[b], &body->blocks[b]);
         free(in_state);
-        free(out_state);
+        free(spans.spans);
+        free(spans.slots);
         free(cx.reported);
         free(cx.null_reported);
         free(is_exposed);
@@ -5829,7 +5915,8 @@ static void mir_check_body(const MirModule *mir, const MirBody *body, DiagEngine
     cx.emit_errors = true;
     report_body(mir, &cx, &in_state[0][0], n_slots);
     free(in_state);
-    free(out_state);
+    free(spans.spans);
+    free(spans.slots);
     free(cx.reported);
     free(cx.null_reported);
     free(is_exposed);
