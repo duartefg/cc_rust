@@ -5,7 +5,27 @@
 #include "lexer.h"
 #include "pp.h"
 #include "diag.h"
+#include <float.h>
 #include <stdbool.h>
+#include <string.h>
+
+// A `long double` constant: x87 extended precision, as the compiler's own `long double` is
+// on x86-64. Kept as its bytes, so that the nodes holding one stay 8-byte aligned.
+_Static_assert(LDBL_MANT_DIG == 64, "the host's `long double` must be x87 extended precision");
+typedef struct { unsigned char bytes[16]; } LongDouble;
+
+static inline LongDouble ld_make(long double v) {
+    LongDouble out;
+    memset(&out, 0, sizeof(out));   // The 6 bytes after the 10 of the value
+    memcpy(out.bytes, &v, 10);
+    return out;
+}
+
+static inline long double ld_value(LongDouble v) {
+    long double out = 0;
+    memcpy(&out, v.bytes, 10);
+    return out;
+}
 
 // ============================================================================
 // 1. C TYPES (integers, floats, void, struct/union T, pointers, arrays, functions, typedefs)
@@ -173,6 +193,7 @@ typedef struct {
 #define INT_LIT_NOT_DEC  4   // Hex, octal or binary: may also take an unsigned type
 #define LIT_IMAGINARY    16  // `2.0i`, `1.0iF`: an imaginary floating constant; `__imag__`
 #define LIT_FLOAT        32  // EXPR_FLOAT_LIT: `f` or `F` suffix
+#define LIT_LONG_DOUBLE  64  // EXPR_FLOAT_LIT: `l` or `L` suffix; the value is in ld_val
 
 // `int: value` in `_Generic`
 typedef struct {
@@ -191,6 +212,7 @@ typedef struct AstExpr {
     union {
         long long int_val;   // EXPR_INT_LIT: the value's bits (values above LLONG_MAX wrap)
         double float_val;
+        LongDouble ld_val;   // EXPR_FLOAT_LIT with LIT_LONG_DOUBLE
         char char_val;
         InternedStr str_val;
         InternedStr ident;

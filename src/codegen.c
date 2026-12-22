@@ -381,6 +381,10 @@ static bool is_imm32(long long val) { return val >= INT32_MIN && val <= INT32_MA
 // Puts the value of `op` into `to` by the convention above. Changes %rcx too, and for a
 // bit-field %rdx and %r10. Loading into %rsi keeps %rax.
 static void emit_load_operand_to(CodegenCtx *cg, MirOperand op, Reg to) {
+    if (op.type && op.type->kind == HIR_TY_LONG_DOUBLE) {
+        fprintf(stderr, "codegen: a `long double` does not fit in a register\n");
+        abort();
+    }
     switch (op.kind) {
         case MIR_OP_CONST_INT:
             // `movq $imm` takes only a sign-extended 32-bit immediate
@@ -470,6 +474,212 @@ static void emit_zero_bytes(CodegenCtx *cg, size_t size) {
 }
 
 // ----------------------------------------------------------------------------
+// `long double`: x87 extended precision
+// ----------------------------------------------------------------------------
+//
+// A `long double` lives in memory, 10 bytes of value in 16, like a small struct. Each
+// operation loads its operands onto the x87 register stack, computes there, and stores the
+// result, so the stack is empty between statements. Scratch values go below %rsp, in the
+// red zone that the ABI keeps for this.
+
+static bool is_x87(const HirType *t) {
+    return t && t->kind == HIR_TY_LONG_DOUBLE;
+}
+
+// Writes `long double` constant `v` at the address in %rcx, padding included (uses %rax)
+static void emit_x87_const_at_rcx(CodegenCtx *cg, LongDouble v) {
+    uint64_t lo, hi = 0;
+    memcpy(&lo, v.bytes, 8);
+    memcpy(&hi, v.bytes + 8, 2);
+    fprintf(cg->out, "    movabsq $%lld, %%rax\n", (long long)lo);
+    fprintf(cg->out, "    movq %%rax, (%%rcx)\n");
+    fprintf(cg->out, "    movq $%llu, 8(%%rcx)\n", (unsigned long long)hi);
+}
+
+// The value of `op`, of any number type but `__int128`, pushed onto the x87 stack. Uses
+// %rax and %rcx.
+static void emit_x87_push(CodegenCtx *cg, MirOperand op) {
+    char buf[ADDR_SIZE];
+    if (is_x87(op.type) && op.kind == MIR_OP_CONST_FLOAT) {
+        long double v = ld_value(op.ld_val);
+        if (v == 0.0L && !(op.ld_val.bytes[9] & 0x80)) {
+            fprintf(cg->out, "    fldz\n");
+        } else if (v == 1.0L) {
+            fprintf(cg->out, "    fld1\n");
+        } else {
+            fprintf(cg->out, "    leaq -16(%%rsp), %%rcx\n");
+            emit_x87_const_at_rcx(cg, op.ld_val);
+            fprintf(cg->out, "    fldt -16(%%rsp)\n");
+        }
+    } else if (is_x87(op.type)) {
+        fprintf(cg->out, "    fldt %s\n", place_addr(cg, op.place, buf));
+    } else if (is_fp(op.type)) {
+        emit_load_operand(cg, op);
+        fprintf(cg->out, "    movq %%rax, -8(%%rsp)\n");
+        fprintf(cg->out, "    %s -8(%%rsp)\n", op.type->kind == HIR_TY_FLOAT ? "flds" : "fldl");
+    } else {
+        // Every integer is exact as a signed 64-bit one but an `unsigned long` from 2^63 up,
+        // which loads as 2^64 less than it is
+        emit_load_operand(cg, op);
+        fprintf(cg->out, "    movq %%rax, -8(%%rsp)\n");
+        fprintf(cg->out, "    fildq -8(%%rsp)\n");
+        if (is_ulong(op.type)) {
+            fprintf(cg->out, "    testq %%rax, %%rax\n");
+            fprintf(cg->out, "    jns 1f\n");
+            fprintf(cg->out, "    movl $0x5f800000, -12(%%rsp)\n");   // 2^64 as a `float`
+            fprintf(cg->out, "    fadds -12(%%rsp)\n");
+            fprintf(cg->out, "1:\n");
+        }
+    }
+}
+
+// Pops %st(0) into %rax as a 64-bit integer, rounded toward zero as C converts
+static void emit_x87_truncate(CodegenCtx *cg) {
+    fprintf(cg->out, "    fnstcw -2(%%rsp)\n");
+    fprintf(cg->out, "    movzwl -2(%%rsp), %%eax\n");
+    fprintf(cg->out, "    orw $0xc00, %%ax\n");
+    fprintf(cg->out, "    movw %%ax, -4(%%rsp)\n");
+    fprintf(cg->out, "    fldcw -4(%%rsp)\n");
+    fprintf(cg->out, "    fistpq -16(%%rsp)\n");
+    fprintf(cg->out, "    fldcw -2(%%rsp)\n");
+    fprintf(cg->out, "    movq -16(%%rsp), %%rax\n");
+}
+
+static void emit_store_place(CodegenCtx *cg, MirPlace place, const HirType *ty);
+
+// Pops %st(0) and stores it in `lhs`, converted to its type `to`
+static void emit_x87_pop_to(CodegenCtx *cg, MirPlace lhs, const HirType *to) {
+    char buf[ADDR_SIZE];
+    if (is_x87(to)) {
+        fprintf(cg->out, "    fstpt %s\n", place_addr(cg, lhs, buf));
+        return;
+    }
+    if (is_fp(to)) {
+        bool is_float = to->kind == HIR_TY_FLOAT;
+        fprintf(cg->out, "    %s -8(%%rsp)\n", is_float ? "fstps" : "fstpl");
+        fprintf(cg->out, "    %s -8(%%rsp), %s\n", is_float ? "movl" : "movq", is_float ? "%eax" : "%rax");
+    } else if (to->kind == HIR_TY_BOOL) {   // 1 unless the value is zero; a NaN is not zero
+        fprintf(cg->out, "    fldz\n");
+        fprintf(cg->out, "    fucomip %%st(1), %%st\n");
+        fprintf(cg->out, "    fstp %%st(0)\n");
+        fprintf(cg->out, "    setne %%al\n");
+        fprintf(cg->out, "    setp %%dl\n");
+        fprintf(cg->out, "    orb %%dl, %%al\n");
+        fprintf(cg->out, "    movzbq %%al, %%rax\n");
+    } else if (is_ulong(to)) {
+        // Values from 2^63 up do not fit `fistp`'s signed result: subtract 2^63 first, then
+        // set the top bit
+        fprintf(cg->out, "    movl $0x5f000000, -20(%%rsp)\n");   // 2^63 as a `float`
+        fprintf(cg->out, "    flds -20(%%rsp)\n");
+        fprintf(cg->out, "    fucomip %%st(1), %%st\n");
+        fprintf(cg->out, "    ja 1f\n");
+        fprintf(cg->out, "    fsubs -20(%%rsp)\n");
+        emit_x87_truncate(cg);
+        fprintf(cg->out, "    btcq $63, %%rax\n");
+        fprintf(cg->out, "    jmp 2f\n");
+        fprintf(cg->out, "1:\n");
+        emit_x87_truncate(cg);
+        fprintf(cg->out, "2:\n");
+    } else {
+        emit_x87_truncate(cg);   // Every narrower type's values fit in 64 signed bits
+        emit_extend(cg->out, to);
+    }
+    emit_store_place(cg, lhs, to);
+}
+
+// An operation on `long double` values, or a conversion to or from one. False for another
+// statement.
+static bool emit_x87_stmt(CodegenCtx *cg, MirPlace lhs, const HirType *lhs_ty, MirRvalue rhs) {
+    switch (rhs.kind) {
+        case MIR_RV_USE:
+            if (!is_x87(lhs_ty) || rhs.use.kind != MIR_OP_CONST_FLOAT) return false;
+            emit_place_addr(cg, lhs);
+            emit_x87_const_at_rcx(cg, rhs.use.ld_val);
+            return true;
+        case MIR_RV_CAST:
+            if (!is_x87(lhs_ty) && !is_x87(rhs.cast_from.type)) return false;
+            emit_x87_push(cg, rhs.cast_from);
+            emit_x87_pop_to(cg, lhs, lhs_ty);
+            return true;
+        case MIR_RV_UNARY: {
+            if (!is_x87(rhs.unary.operand.type)) return false;
+            emit_x87_push(cg, rhs.unary.operand);
+            if (rhs.unary.op == TOKEN_MINUS) {
+                fprintf(cg->out, "    fchs\n");
+            } else if (rhs.unary.op == TOKEN_BANG) {   // 1 only when the value is 0 (not a NaN)
+                fprintf(cg->out, "    fldz\n");
+                fprintf(cg->out, "    fucomip %%st(1), %%st\n");
+                fprintf(cg->out, "    fstp %%st(0)\n");
+                fprintf(cg->out, "    sete %%al\n");
+                fprintf(cg->out, "    setnp %%dl\n");
+                fprintf(cg->out, "    andb %%dl, %%al\n");
+                fprintf(cg->out, "    movzbq %%al, %%rax\n");
+                emit_store_place(cg, lhs, lhs_ty);
+                return true;
+            }
+            emit_x87_pop_to(cg, lhs, lhs_ty);
+            return true;
+        }
+        case MIR_RV_BINARY: {
+            if (!is_x87(rhs.binary.lhs.type) && !is_x87(rhs.binary.rhs.type)) return false;
+            TokenType op = rhs.binary.op;
+            // %st(0) is the left operand and %st(1) the right one, swapped for `<` and `<=`,
+            // which then compare as `>` and `>=`
+            bool swap = op == TOKEN_LT || op == TOKEN_LT_EQUAL;
+            emit_x87_push(cg, swap ? rhs.binary.lhs : rhs.binary.rhs);
+            emit_x87_push(cg, swap ? rhs.binary.rhs : rhs.binary.lhs);
+            const char *arith = op == TOKEN_PLUS ? "fadd" : op == TOKEN_MINUS ? "fsub"
+                              : op == TOKEN_STAR ? "fmul" : op == TOKEN_SLASH ? "fdiv" : NULL;
+            if (arith) {
+                fprintf(cg->out, "    %s %%st(1), %%st\n", arith);   // %st(0) = %st(0) op %st(1)
+                fprintf(cg->out, "    fstp %%st(1)\n");
+                emit_x87_pop_to(cg, lhs, lhs_ty);
+                return true;
+            }
+            // Ordered comparisons use `seta`/`setae` (CF=0 and ZF=0), false when unordered
+            fprintf(cg->out, "    fucomip %%st(1), %%st\n");
+            fprintf(cg->out, "    fstp %%st(0)\n");
+            switch (op) {
+                case TOKEN_EQUAL_EQUAL:
+                    fprintf(cg->out, "    sete %%al\n    setnp %%dl\n    andb %%dl, %%al\n");
+                    break;
+                case TOKEN_BANG_EQUAL:
+                    fprintf(cg->out, "    setne %%al\n    setp %%dl\n    orb %%dl, %%al\n");
+                    break;
+                case TOKEN_GT: case TOKEN_LT:
+                    fprintf(cg->out, "    seta %%al\n");
+                    break;
+                case TOKEN_GT_EQUAL: case TOKEN_LT_EQUAL:
+                    fprintf(cg->out, "    setae %%al\n");
+                    break;
+                default:
+                    fprintf(stderr, "codegen: unhandled `long double` operator %d\n", (int)op);
+                    abort();
+            }
+            fprintf(cg->out, "    movzbq %%al, %%rax\n");
+            emit_store_place(cg, lhs, lhs_ty);
+            return true;
+        }
+        case MIR_RV_VA_ARG:
+            // Always from the stack, at the next multiple of 16
+            if (!is_x87(lhs_ty)) return false;
+            emit_load_operand(cg, rhs.va_ap);
+            fprintf(cg->out, "    movq %%rax, %%rsi\n");
+            fprintf(cg->out, "    movq 8(%%rsi), %%rcx\n");
+            fprintf(cg->out, "    addq $15, %%rcx\n");
+            fprintf(cg->out, "    andq $-16, %%rcx\n");
+            fprintf(cg->out, "    leaq 16(%%rcx), %%rdx\n");
+            fprintf(cg->out, "    movq %%rdx, 8(%%rsi)\n");
+            fprintf(cg->out, "    movq %%rcx, %%rsi\n");
+            emit_place_addr(cg, lhs);
+            emit_copy_bytes(cg, 16);
+            return true;
+        default:
+            return false;
+    }
+}
+
+// ----------------------------------------------------------------------------
 // System V AMD64 parameter classification (psABI section 3.2.3)
 // ----------------------------------------------------------------------------
 
@@ -530,7 +740,7 @@ static void classify_at(const HirType *t, size_t off, AbiClass outer[2]) {
 // A value kept in memory and copied byte by byte: a struct, or an `__int128`, which is
 // passed and returned as a struct of two integer eightbytes
 static bool is_struct(const HirType *t) {
-    return t && (t->kind == HIR_TY_STRUCT || t->kind == HIR_TY_INT128);
+    return t && (t->kind == HIR_TY_STRUCT || t->kind == HIR_TY_INT128 || t->kind == HIR_TY_LONG_DOUBLE);
 }
 
 // Classifies a value being passed or returned. Returns its number of eightbytes, or 0 if
@@ -574,7 +784,7 @@ typedef struct {
 // The alignment of `t` as an argument. That of the struct itself: a typedef or variable
 // that raises it does not change how the struct is passed.
 static size_t arg_align(const HirType *t) {
-    if (t && t->kind == HIR_TY_INT128) return 16;
+    if (t && (t->kind == HIR_TY_INT128 || t->kind == HIR_TY_LONG_DOUBLE)) return 16;
     return is_struct(t) && t->struct_def->align > 8 ? t->struct_def->align : 8;
 }
 
@@ -633,7 +843,10 @@ static void emit_return_regs(CodegenCtx *cg, const HirType *ty, bool load) {
 
 // Writes argument `op` to `off`(%rsp): a whole struct, or a scalar as one 8-byte word
 static void emit_arg_to_stack(CodegenCtx *cg, MirOperand op, size_t off) {
-    if (is_struct(op.type) && op.kind == MIR_OP_COPY) {
+    if (is_x87(op.type) && op.kind == MIR_OP_CONST_FLOAT) {
+        fprintf(cg->out, "    leaq %zu(%%rsp), %%rcx\n", off);
+        emit_x87_const_at_rcx(cg, op.ld_val);
+    } else if (is_struct(op.type) && op.kind == MIR_OP_COPY) {
         emit_place_addr(cg, op.place);
         fprintf(cg->out, "    movq %%rcx, %%rsi\n");
         fprintf(cg->out, "    leaq %zu(%%rsp), %%rcx\n", off);
@@ -988,6 +1201,10 @@ static void emit_call(CodegenCtx *cg, MirPlace lhs, const HirType *lhs_ty, MirRv
     }
     if (area > 0) fprintf(cg->out, "    addq $%zu, %%rsp\n", area);
 
+    if (is_x87(rhs.call.result_type) && !is_x87(lhs_ty)) {
+        fprintf(cg->out, "    fstp %%st(0)\n");   // Unused: the x87 stack must be left empty
+        return;
+    }
     if (!lhs_ty || lhs_ty->kind == HIR_TY_VOID || sret) return;   // sret: already in place
     if (is_struct(lhs_ty)) {
         emit_return_regs(cg, lhs_ty, false);
@@ -1139,6 +1356,7 @@ static void emit_stmt(CodegenCtx *cg, MirStmt stmt) {
     MirPlace lhs = stmt.assign.lhs;
     MirRvalue rhs = stmt.assign.rhs;
     HirType *lhs_ty = get_place_type(cg->body, lhs);
+    if (emit_x87_stmt(cg, lhs, lhs_ty, rhs)) return;
 
     switch (rhs.kind) {
         case MIR_RV_USE:
@@ -1517,6 +1735,16 @@ static void emit_terminator(CodegenCtx *cg, MirTerminator term) {
             emit_goto(cg, term.goto_target);
             break;
         case MIR_TERM_SWITCH_INT:
+            if (is_x87(term.switch_int.cond.type)) {
+                // Nonzero (including NaN, which compares unordered) takes the `then` branch
+                emit_x87_push(cg, term.switch_int.cond);
+                fprintf(cg->out, "    fldz\n");
+                fprintf(cg->out, "    fucomip %%st(1), %%st\n");
+                fprintf(cg->out, "    fstp %%st(0)\n");
+                emit_jump(cg, "jp", term.switch_int.then_bb);
+                emit_branch(cg, "ne", "e", term.switch_int.then_bb, term.switch_int.else_bb);
+                break;
+            }
             emit_load_operand(cg, term.switch_int.cond);
             if (is_fp(term.switch_int.cond.type)) {
                 // Nonzero (including NaN, which compares unordered) takes the `then` branch
@@ -1544,6 +1772,8 @@ static void emit_terminator(CodegenCtx *cg, MirTerminator term) {
                 // The hidden pointer is also the return value
                 if (sret) fprintf(cg->out, "    movq %d(%%rbp), %%rax\n", cg->sret_off);
                 else      emit_return_regs(cg, ty, true);
+            } else if (term.has_return_val && is_x87(cg->body->return_type)) {
+                emit_x87_push(cg, term.return_val);   // Returned in %st(0)
             } else if (term.has_return_val) {
                 emit_load_operand(cg, term.return_val);
                 if (is_fp(cg->body->return_type)) {
@@ -1806,9 +2036,11 @@ static const MirRvalue *find_condition(const CodegenCtx *cg, const MirBasicBlock
         st->assign.lhs.deref || st->assign.lhs.local != cond.place.local) return NULL;
     const MirRvalue *rhs = &st->assign.rhs;
     if (rhs->kind == MIR_RV_UNARY) {
-        return rhs->unary.op == TOKEN_BANG && !is_fp(rhs->unary.operand.type) ? rhs : NULL;
+        return rhs->unary.op == TOKEN_BANG && !is_fp(rhs->unary.operand.type) &&
+               !is_x87(rhs->unary.operand.type) ? rhs : NULL;
     }
     return rhs->kind == MIR_RV_BINARY && !is_fp(rhs->binary.lhs.type) && !is_fp(rhs->binary.rhs.type) &&
+           !is_x87(rhs->binary.lhs.type) && !is_x87(rhs->binary.rhs.type) &&
            compare_code(rhs->binary.op, false) ? rhs : NULL;
 }
 
@@ -2044,7 +2276,13 @@ static size_t emit_const_init(FILE *out, InternedStr name, const HirConstInit *c
                 default: fprintf(out, "    .quad %lld\n", c->int_val); return 8;
             }
         case HIR_INIT_FLOAT:
-            if (ty->kind == HIR_TY_FLOAT) {
+            if (ty->kind == HIR_TY_LONG_DOUBLE) {   // 10 bytes of value, then 6 of padding
+                uint64_t lo, hi = 0;
+                memcpy(&lo, c->ld_val.bytes, 8);
+                memcpy(&hi, c->ld_val.bytes + 8, 2);
+                fprintf(out, "    .quad %llu\n    .quad %llu\n", (unsigned long long)lo, (unsigned long long)hi);
+                return 16;
+            } else if (ty->kind == HIR_TY_FLOAT) {
                 float f = (float)c->float_val;
                 uint32_t bits = 0;
                 memcpy(&bits, &f, sizeof(float));

@@ -1461,7 +1461,7 @@ static double parse_float_literal(Parser *p, Token tok, int *flags) {
         return v;
     }
     if ((end[0] == 'l' || end[0] == 'L') && end[1] == '\0') {
-        parser_error_at(p, tok, "`long double` constants are not supported yet", "`L` suffix");
+        *flags |= LIT_LONG_DOUBLE;   // The caller reads it again in full precision
         return v;
     }
     if (((end[0] == 'q' || end[0] == 'Q') && end[1] == '\0') || strcmp(end, "f128") == 0 || strcmp(end, "F128") == 0) {
@@ -1642,6 +1642,11 @@ static AstExpr *parse_prefix(Parser *p) {
         if (number_is_float(tok)) {
             expr->kind = EXPR_FLOAT_LIT;
             expr->float_val = parse_float_literal(p, tok, &expr->int_lit_flags);
+            if (expr->int_lit_flags & LIT_LONG_DOUBLE) {
+                char buf[128];
+                copy_number(p, tok, buf, sizeof(buf));
+                expr->ld_val = ld_make(strtold(buf, NULL));
+            }
         } else {
             expr->kind = EXPR_INT_LIT;
             expr->int_val = parse_int_literal(p, tok, &expr->int_lit_flags);

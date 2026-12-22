@@ -265,7 +265,7 @@ static bool arg_takes_ownership(const MirRvalue *rhs, int a) {
 static MirOperand copy_assigned_value(MirBuilder *b, const HirExpr *expr, MirPlace target) {
     MirOperand value = { .kind = MIR_OP_COPY, .type = expr->type, .place = target };
     bool is_number = hir_is_integer(expr->type) || expr->type->kind == HIR_TY_INT128 || expr->type->kind == HIR_TY_FLOAT ||
-                     expr->type->kind == HIR_TY_DOUBLE;
+                     expr->type->kind == HIR_TY_DOUBLE || expr->type->kind == HIR_TY_LONG_DOUBLE;
     if (expr->assign.is_unused || !(is_number || expr->assign.is_step)) return value;
     MirLocalId copy = mir_new_temp(b, expr->type, expr->span);
     b->body->locals[copy].is_borrow = !is_number;
@@ -428,18 +428,19 @@ static MirOperand convert_value(MirBuilder *b, MirOperand v, HirType *to, Span s
 // Converts `v` to or from an `__int128`
 static MirOperand convert_wide(MirBuilder *b, MirOperand v, HirType *to, Span span) {
     bool from_wide = is_wide(v.type), to_wide = is_wide(to);
-    bool is_fp = to->kind == HIR_TY_FLOAT || to->kind == HIR_TY_DOUBLE ||
-                 v.type->kind == HIR_TY_FLOAT || v.type->kind == HIR_TY_DOUBLE;
+    bool is_fp = to->kind == HIR_TY_FLOAT || to->kind == HIR_TY_DOUBLE || to->kind == HIR_TY_LONG_DOUBLE ||
+                 v.type->kind == HIR_TY_FLOAT || v.type->kind == HIR_TY_DOUBLE || v.type->kind == HIR_TY_LONG_DOUBLE;
     if (from_wide && to_wide) {
         if (v.type->is_unsigned == to->is_unsigned) return v;
         return make_wide(b, to, wide_half(b, v, 0, false, span), wide_half(b, v, 1, false, span), span);
     }
     if (is_fp) {
-        // `__floattidf`, `__floatuntisf`, `__fixdfti`, `__fixunssfti`, ...
+        // `__floattidf`, `__floatuntisf`, `__fixdfti`, `__fixunssfti`, `__fixxfti`, ...
         const HirType *fp = from_wide ? to : v.type, *wide = from_wide ? v.type : to;
         char name[24];
         snprintf(name, sizeof(name), from_wide ? "__float%sti%cf" : "__fix%s%cfti",
-                 !wide->is_unsigned ? "" : from_wide ? "un" : "uns", fp->kind == HIR_TY_FLOAT ? 's' : 'd');
+                 !wide->is_unsigned ? "" : from_wide ? "un" : "uns",
+                 fp->kind == HIR_TY_FLOAT ? 's' : fp->kind == HIR_TY_DOUBLE ? 'd' : 'x');
         return wide_libcall(b, name, to, &v, 1, span);
     }
     if (from_wide) {
@@ -566,6 +567,10 @@ static MirOperand convert_value(MirBuilder *b, MirOperand v, HirType *to, Span s
     }
     if (is_wide(v.type) || is_wide(to)) return convert_wide(b, v, to, span);
     if (v.type->kind == to->kind && v.type->is_unsigned == to->is_unsigned) return v;
+    if (v.kind == MIR_OP_CONST_INT && to->kind == HIR_TY_LONG_DOUBLE) {
+        long double f = v.type->is_unsigned ? (long double)(unsigned long long)v.int_val : (long double)v.int_val;
+        return (MirOperand){ .kind = MIR_OP_CONST_FLOAT, .type = to, .ld_val = ld_make(f) };
+    }
     if (v.kind == MIR_OP_CONST_INT && (to->kind == HIR_TY_FLOAT || to->kind == HIR_TY_DOUBLE)) {
         double f = v.type->is_unsigned ? (double)(unsigned long long)v.int_val : (double)v.int_val;
         return (MirOperand){ .kind = MIR_OP_CONST_FLOAT, .type = to, .float_val = to->kind == HIR_TY_FLOAT ? (float)f : f };
@@ -638,6 +643,9 @@ static MirOperand lower_expr_to_operand(MirBuilder *b, const HirExpr *expr) {
             }
             return (MirOperand){ .kind = MIR_OP_CONST_INT, .type = expr->type, .int_val = expr->int_val };
         case HIR_EXPR_FLOAT_LIT:
+            if (expr->type->kind == HIR_TY_LONG_DOUBLE) {
+                return (MirOperand){ .kind = MIR_OP_CONST_FLOAT, .type = expr->type, .ld_val = expr->ld_val };
+            }
             return (MirOperand){ .kind = MIR_OP_CONST_FLOAT, .type = expr->type, .float_val = expr->float_val };
         case HIR_EXPR_LABEL_ADDR:   // A local symbol, which codegen takes the address of directly
         case HIR_EXPR_FUNC: {
@@ -950,7 +958,7 @@ static MirOperand lower_expr_to_operand(MirBuilder *b, const HirExpr *expr) {
                 // The type checker gave the value the type to compute in; when the target's
                 // type differs (in kind or signedness), convert there and back
                 bool numeric_op = op_ty && (hir_is_integer(op_ty) || op_ty->kind == HIR_TY_FLOAT ||
-                                            op_ty->kind == HIR_TY_DOUBLE);
+                                            op_ty->kind == HIR_TY_DOUBLE || op_ty->kind == HIR_TY_LONG_DOUBLE);
                 bool widen = expr->type && numeric_op &&
                              (expr->type->kind != op_ty->kind ||
                               expr->type->is_unsigned != op_ty->is_unsigned) &&
@@ -2621,7 +2629,7 @@ static bool cannot_point_into(const HirType *result, const HirType *arg) {
     const HirType *to = result->pointee, *from = arg->pointee;
     if (!to || !from || to->kind == HIR_TY_VOID || to->kind == from->kind) return false;
     return (hir_is_integer(from) && from->kind != HIR_TY_CHAR) || from->kind == HIR_TY_FLOAT ||
-           from->kind == HIR_TY_DOUBLE;
+           from->kind == HIR_TY_DOUBLE || from->kind == HIR_TY_LONG_DOUBLE;
 }
 
 // Whether no memory is freed during `call`
@@ -3152,7 +3160,7 @@ static bool may_hold_loans(const MirBody *body, const SlotTable *t, uint32_t s) 
     switch (ty->kind) {
         case HIR_TY_BOOL: case HIR_TY_CHAR: case HIR_TY_SHORT: case HIR_TY_INT:
             return ty->size >= 8;
-        case HIR_TY_FLOAT: case HIR_TY_DOUBLE:
+        case HIR_TY_FLOAT: case HIR_TY_DOUBLE: case HIR_TY_LONG_DOUBLE:
             return false;
         default:
             return true;
@@ -6349,7 +6357,10 @@ static void mir_print_operand(const MirBody *body, MirOperand op) {
     switch (op.kind) {
         case MIR_OP_COPY:        mir_print_place(body, op.place); break;
         case MIR_OP_CONST_INT:   printf("%lld", op.int_val); break;
-        case MIR_OP_CONST_FLOAT: printf("%g", op.float_val); break;
+        case MIR_OP_CONST_FLOAT:
+            if (op.type && op.type->kind == HIR_TY_LONG_DOUBLE) printf("%Lg", ld_value(op.ld_val));
+            else printf("%g", op.float_val);
+            break;
         case MIR_OP_CONST_STR:   printf("\"%s\"", op.str_val); break;
     }
 }

@@ -198,6 +198,7 @@ typedef struct HirExpr {
     union {
         long long int_val;    // Bits of the value, normalized to its type (see hir_int_normalize)
         double float_val;
+        LongDouble ld_val;    // HIR_EXPR_FLOAT_LIT of type `long double`
         InternedStr str_val;
         struct {
             InternedStr name;
@@ -393,6 +394,7 @@ typedef struct {
     HirType *type;
     long long int_val;
     double float_val;
+    LongDouble ld_val;    // HIR_INIT_FLOAT of type `long double`
     InternedStr str_val;
     size_t str_len;
 } HirConstInit;

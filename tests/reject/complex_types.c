@@ -4,7 +4,7 @@
 // expect-error: cannot apply `<<=` to `double _Complex` and `int`
 // expect-error: `__builtin_complex` needs two `float` or two `double` values
 // expect-error: `__real__` needs a number, not `double _Complex*`
-// expect-error: `long double` values are not supported yet
+// expect-error: `long double _Complex` values are not supported yet
 // expect-error: cannot apply `&=` to `int` and `double _Complex`
 // Complex numbers have `+ - * / == !=`, and parts of `float` or `double` only
 #include <complex.h>

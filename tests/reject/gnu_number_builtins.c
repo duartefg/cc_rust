@@ -1,8 +1,6 @@
 // expect-error: `__builtin_nan` takes 1 argument
 // expect-error: a `NaN`'s payload must be a string with a number
 // expect-error: a `NaN`'s payload must be a string with a number
-// expect-error: `long double` values are not supported yet
-// expect-error: `long double` values are not supported yet
 // expect-error: `__builtin_signbit` needs a real number, not `int*`
 // expect-error: `__builtin_isless` needs a floating-point argument
 // expect-error: `__builtin_popcount` needs an integer, not `double`

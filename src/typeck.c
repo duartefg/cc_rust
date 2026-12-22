@@ -125,12 +125,32 @@ typedef struct {
 typedef struct {
     bool is_float;
     bool is_complex;   // Also is_float: `f` is the real part, and `im` the imaginary one
+    bool is_long;      // Also is_float: a `long double`, in `ld`, and rounded to `double` in `f`
     long long i;
     double f;
     double im;
+    long double ld;
 } ConstVal;
 
 static bool eval_const(const HirExpr *e, ConstVal *out, const char **why);
+
+// `v`, of type `ty`, in full precision: a `long double`, or one converted to it exactly
+static long double const_as_long(ConstVal v, const HirType *ty) {
+    if (v.is_long) return v.ld;
+    if (v.is_float) return v.f;
+    if (ty && ty->kind == HIR_TY_LONG && ty->is_unsigned) return (long double)(unsigned long long)v.i;
+    return (long double)v.i;
+}
+
+static ConstVal long_const(long double v) {
+    return (ConstVal){ .is_float = true, .is_long = true, .ld = v, .f = (double)v };
+}
+
+// Whether constant `v` is nonzero, as a condition
+static bool const_is_true(ConstVal v) {
+    return v.is_long ? v.ld != 0 : v.is_float ? v.f != 0.0 : v.i != 0;
+}
+
 static bool eval_address(const HirExpr *e, InternedStr *symbol, long long *addend);
 static HirExpr *check_expr(TypeChecker *tc, const AstExpr *expr);
 static bool eval_int_constant(TypeChecker *tc, const AstExpr *e, const char *what, long long *out);
@@ -252,7 +272,11 @@ static bool is_integer_type(const HirType *t) {
 }
 
 static bool is_float_type(const HirType *t) {
-    return t->kind == HIR_TY_FLOAT || t->kind == HIR_TY_DOUBLE;
+    return t->kind == HIR_TY_FLOAT || t->kind == HIR_TY_DOUBLE || t->kind == HIR_TY_LONG_DOUBLE;
+}
+
+static bool is_long_double(const HirType *t) {
+    return t && t->kind == HIR_TY_LONG_DOUBLE;
 }
 
 // A pointer, or an array, which becomes one
@@ -385,6 +409,7 @@ static HirType *arith_common_type(TypeChecker *tc, const HirType *a, const HirTy
         HirType *r = arith_common_type(tc, ra, rb);
         return complex_of(tc, is_float_type(r) ? r : tc->ty_double);
     }
+    if (is_long_double(a) || is_long_double(b)) return tc->ty_long_double;
     if (a->kind == HIR_TY_DOUBLE || b->kind == HIR_TY_DOUBLE) return tc->ty_double;
     if (a->kind == HIR_TY_FLOAT || b->kind == HIR_TY_FLOAT) return tc->ty_float;
     // `__int128` outranks every other integer, and holds all their values
@@ -400,9 +425,10 @@ static HirType *arith_common_type(TypeChecker *tc, const HirType *a, const HirTy
 
 // Wraps `e` in an implicit numeric conversion to `target` when their types differ.
 // Literals are converted at compile time instead.
-// `z != 0` for a complex `z`, which is how one is tested as a condition; else `e` itself
+// `z != 0` for a complex `z`, an `__int128` or a `long double`, which is how one is tested as
+// a condition; else `e` itself
 static HirExpr *truth_value(TypeChecker *tc, HirExpr *e) {
-    if (!is_complex_type(e->type) && !is_wide_int(e->type)) return e;
+    if (!is_complex_type(e->type) && !is_wide_int(e->type) && !is_long_double(e->type)) return e;
     HirExpr *zero = ARENA_NEW(tc->arena, HirExpr);
     zero->kind = HIR_EXPR_INT_LIT;
     zero->span = e->span;
@@ -413,14 +439,14 @@ static HirExpr *truth_value(TypeChecker *tc, HirExpr *e) {
     test->type = tc->ty_int;
     test->binary.op = TOKEN_BANG_EQUAL;
     test->binary.lhs = e;
-    test->binary.rhs = coerce_numeric(tc, zero, is_wide_int(e->type) ? e->type : complex_of(tc, complex_elem(e->type)));
+    test->binary.rhs = coerce_numeric(tc, zero, !is_complex_type(e->type) ? e->type : complex_of(tc, complex_elem(e->type)));
     return test;
 }
 
 static HirExpr *coerce_numeric(TypeChecker *tc, HirExpr *e, HirType *target) {
     if (!e || !target || !is_arith_type(e->type) || !is_arith_type(target)) return e;
     if (same_arith_type(e->type, target)) return e;
-    if ((is_complex_type(e->type) || is_wide_int(e->type)) && target->kind == HIR_TY_BOOL) {
+    if ((is_complex_type(e->type) || is_wide_int(e->type) || is_long_double(e->type)) && target->kind == HIR_TY_BOOL) {
         return coerce_numeric(tc, truth_value(tc, e), target);
     }
     if (is_complex_type(e->type) || is_complex_type(target)) {
@@ -439,6 +465,16 @@ static HirExpr *coerce_numeric(TypeChecker *tc, HirExpr *e, HirType *target) {
         lit->kind = HIR_EXPR_FLOAT_LIT;
         lit->span = e->span;
         lit->type = target;
+        if (is_long_double(target) || is_long_double(e->type)) {
+            // Converted once, from the exact value: an integer of 64 bits fits a `long double`
+            long double v = e->kind == HIR_EXPR_INT_LIT
+                                ? (e->type->is_unsigned ? (long double)(unsigned long long)e->int_val : (long double)e->int_val)
+                                : is_long_double(e->type) ? ld_value(e->ld_val) : (long double)e->float_val;
+            if (is_long_double(target))           lit->ld_val = ld_make(v);
+            else if (target->kind == HIR_TY_FLOAT) lit->float_val = (float)v;
+            else                                   lit->float_val = (double)v;
+            return lit;
+        }
         if (e->kind == HIR_EXPR_FLOAT_LIT)  lit->float_val = e->float_val;
         else if (e->type->is_unsigned)      lit->float_val = (double)(unsigned long long)e->int_val;
         else                                lit->float_val = (double)e->int_val;
@@ -1181,7 +1217,7 @@ static Label *find_label(TypeChecker *tc, InternedStr name, Span span);
 
 // The types that can be declared, but of which no value can be computed yet
 static bool is_declaration_only(const HirType *t) {
-    return t->kind == HIR_TY_LONG_DOUBLE || t->kind == HIR_TY_FLOAT128 || t->kind == HIR_TY_VECTOR;
+    return t->kind == HIR_TY_FLOAT128 || t->kind == HIR_TY_VECTOR;
 }
 static HirExpr *transparent_arg(TypeChecker *tc, const HirType *param, const AstExpr *ast, HirExpr *arg);
 
@@ -1309,18 +1345,7 @@ static HirExpr *check_number_builtin(TypeChecker *tc, const AstExpr *expr, HirEx
         if (strncmp(base, consts[k], n) != 0 || (*suffix && strcmp(suffix, "f") != 0 && strcmp(suffix, "l") != 0)) {
             continue;
         }
-        bool is_nan = k >= 2, is_float = *suffix == 'f';
-        if (*suffix == 'l') {
-            // In an arm never taken, as glibc's `__MATH_TG` has for `long double`
-            if (!tc->in_dead_code) {
-                diag_emit(tc->diag, DIAG_ERROR, span, "`long double` values are not supported yet",
-                          "this has type `long double`");
-                return out;
-            }
-            out->kind = HIR_EXPR_FLOAT_LIT;
-            out->type = tc->ty_long_double;
-            return out;
-        }
+        bool is_nan = k >= 2, is_float = *suffix == 'f', is_long = *suffix == 'l';
         if (!builtin_arg_count(tc, expr, is_nan, is_nan)) return out;
         uint64_t bits = 0x7ff0000000000000ull;   // Infinity
         if (is_nan) {
@@ -1336,11 +1361,23 @@ static HirExpr *check_number_builtin(TypeChecker *tc, const AstExpr *expr, HirEx
             // The quiet bit set for `nan` and clear for `nans`, which then needs another bit.
             // A `float` has the top 22 bits of a `double`'s payload: converting a signaling one
             // to `float` makes it quiet.
-            uint64_t quiet = 1ull << 51;
+            uint64_t quiet = is_long ? 1ull << 62 : 1ull << 51;
             payload = is_float ? (payload & 0x3fffff) << 29 : payload & (quiet - 1);
-            bits |= payload | (k == 2 ? quiet : payload ? 0 : quiet >> 1);
+            bits = is_long ? payload | (k == 2 ? quiet : payload ? 0 : quiet >> 1)
+                           : bits | payload | (k == 2 ? quiet : payload ? 0 : quiet >> 1);
         }
         out->kind = HIR_EXPR_FLOAT_LIT;
+        if (is_long) {
+            // x87: the explicit integer bit of the significand, then the quiet bit; an
+            // exponent of all ones
+            out->type = tc->ty_long_double;
+            uint64_t significand = (1ull << 63) | (is_nan ? bits : 0);
+            uint16_t exponent = 0x7fff;
+            memset(&out->ld_val, 0, sizeof(out->ld_val));
+            memcpy(out->ld_val.bytes, &significand, 8);
+            memcpy(out->ld_val.bytes + 8, &exponent, 2);
+            return out;
+        }
         out->type = is_float ? tc->ty_float : tc->ty_double;
         memcpy(&out->float_val, &bits, sizeof(bits));
         return out;
@@ -1352,36 +1389,33 @@ static HirExpr *check_number_builtin(TypeChecker *tc, const AstExpr *expr, HirEx
         if (!builtin_arg_count(tc, expr, 1, 1)) return out;
         HirExpr *x = number_arg(tc, expr, 0, false);
         if (!x) return out;
-        if (base[7] == 'l') {
-            if (!tc->in_dead_code) {
-                diag_emit(tc->diag, DIAG_ERROR, span, "`long double` values are not supported yet",
-                          "this has type `long double`");
-            }
-            return int_node(tc, tc->ty_int, 0, span);
-        }
-        bool is_float = base[7] == 'f';
-        HirType *ty = is_float ? tc->ty_float : tc->ty_double;
+        bool is_float = base[7] == 'f', is_long = base[7] == 'l';
+        HirType *ty = is_float ? tc->ty_float : is_long ? tc->ty_long_double : tc->ty_double;
         x = coerce_numeric(tc, x, ty);
         if (eval_const(x, &v, &why) && v.is_float) {
+            if (is_long) return int_node(tc, tc->ty_int, ld_make(v.ld).bytes[9] >> 7, span);
             uint64_t bits;
             memcpy(&bits, &v.f, sizeof(bits));
             return int_node(tc, tc->ty_int, bits >> 63, span);
         }
         HirExpr *one = new_node(tc, HIR_EXPR_FLOAT_LIT, ty, span);
-        one->float_val = 1.0;
+        if (is_long) one->ld_val = ld_make(1.0L);
+        else one->float_val = 1.0;
         HirExpr *call = new_node(tc, HIR_EXPR_CALL, ty, span);
-        call->call.func_name = call->call.link_name = intern_cstr(tc->interner, is_float ? "copysignf" : "copysign");
+        call->call.func_name = call->call.link_name =
+            intern_cstr(tc->interner, is_float ? "copysignf" : is_long ? "copysignl" : "copysign");
         call->call.args = ARENA_ARRAY(tc->arena, HirExpr *, 2);
         call->call.args[0] = one;
         call->call.args[1] = x;
         call->call.arg_count = call->call.fixed_arg_count = 2;
         HirExpr *zero = new_node(tc, HIR_EXPR_FLOAT_LIT, ty, span);
         HirExpr *neg = binary_node(tc, TOKEN_LT, call, zero, tc->ty_int);
-        if (!is_float) return neg;
+        if (!is_float && !is_long) return neg;
+        // The sign bit of a `float`, and the x87's C1 flag for a `long double`
         out->kind = HIR_EXPR_CONDITIONAL;
         out->type = tc->ty_int;
         out->conditional.cond = neg;
-        out->conditional.then_expr = int_node(tc, tc->ty_int, 0x80000000u, span);
+        out->conditional.then_expr = int_node(tc, tc->ty_int, is_long ? 0x200 : 0x80000000u, span);
         out->conditional.else_expr = int_node(tc, tc->ty_int, 0, span);
         return out;
     }
@@ -1996,15 +2030,16 @@ static HirType *int_literal_type(TypeChecker *tc, const AstExpr *expr) {
     return tc->ty_ulong;
 }
 
-// `long double` (x87 extended precision), `__float128`, `__int128` and vectors can be
-// declared, so headers that mention them compile, but no value of them can be computed
-// yet. False (and an error) for those types; `label` names the type with `%s`.
+// `__float128`, vectors and `long double _Complex` (which the ABI returns in two x87
+// registers) can be declared, so headers that mention them compile, but no value of them
+// can be computed yet. False (and an error) for those types; `label` names the type with `%s`.
 static bool reject_long_double(TypeChecker *tc, const HirType *ty, Span span, const char *label) {
     if (!ty || tc->in_dead_code) return true;
     const HirType *real = is_complex_type(ty) ? complex_elem(ty) : ty;
-    if (!is_declaration_only(real)) return true;
+    bool is_complex_long = real != ty && is_long_double(real);
+    if (!is_declaration_only(real) && !is_complex_long) return true;
     char name[96], msg[160], where[200];
-    format_type_name(real, name, sizeof(name));
+    format_type_name(is_complex_long ? ty : real, name, sizeof(name));
     snprintf(msg, sizeof(msg), "`%s` values are not supported yet", name);
     snprintf(where, sizeof(where), label, name);
     diag_emit(tc->diag, DIAG_ERROR, span, msg, where);
@@ -2284,12 +2319,15 @@ static HirExpr *check_expr_kind(TypeChecker *tc, const AstExpr *expr) {
         case EXPR_FLOAT_LIT:
             out->kind = HIR_EXPR_FLOAT_LIT;
             // Unsuffixed floating literals are `double`; only `1.5f` is `float`
-            out->type = expr->int_lit_flags & LIT_FLOAT ? tc->ty_float : tc->ty_double;
-            out->float_val = out->type == tc->ty_float ? (float)expr->float_val : expr->float_val;
+            out->type = expr->int_lit_flags & LIT_FLOAT ? tc->ty_float
+                      : expr->int_lit_flags & LIT_LONG_DOUBLE ? tc->ty_long_double : tc->ty_double;
+            if (is_long_double(out->type)) out->ld_val = expr->ld_val;
+            else out->float_val = out->type == tc->ty_float ? (float)expr->float_val : expr->float_val;
             if (expr->int_lit_flags & LIT_IMAGINARY) {   // `2.0i` is `0.0 + 2.0i`
                 HirExpr *zero = ARENA_NEW(tc->arena, HirExpr);
                 *zero = *out;
-                zero->float_val = 0.0;
+                if (is_long_double(out->type)) zero->ld_val = ld_make(0.0L);
+                else zero->float_val = 0.0;
                 HirExpr *im = ARENA_NEW(tc->arena, HirExpr);
                 *im = *out;
                 out->kind = HIR_EXPR_COMPLEX;
@@ -2485,7 +2523,9 @@ static HirExpr *check_expr_kind(TypeChecker *tc, const AstExpr *expr) {
                 }
             }
 
-            if (expr->unary.op == TOKEN_BANG && is_wide_int(operand->type)) operand = truth_value(tc, operand);
+            if (expr->unary.op == TOKEN_BANG && (is_wide_int(operand->type) || is_long_double(operand->type))) {
+                operand = truth_value(tc, operand);
+            }
             if (expr->unary.op == TOKEN_TILDE) {
                 if (!is_int_operand(operand->type)) {
                     char ty_buf[128], msg[256];
@@ -2749,7 +2789,7 @@ static HirExpr *check_expr_kind(TypeChecker *tc, const AstExpr *expr) {
             const char *why = NULL;
             int known = 0;
             if (is_numeric_type(cond->type) && eval_const(cond, &picked, &why)) {
-                known = (picked.is_float ? picked.f != 0.0 : picked.i != 0) ? 1 : 2;
+                known = const_is_true(picked) ? 1 : 2;
             }
             tc->in_dead_code += known == 2;
             HirExpr *a = check_expr(tc, then_ast);
@@ -3141,12 +3181,12 @@ static HirExpr *check_expr_kind(TypeChecker *tc, const AstExpr *expr) {
                 diag_emit(tc->diag, DIAG_ERROR, expr->span, msg, "invalid `va_arg` type");
                 return out;
             }
-            if (!is_integer_type(ty) && ty->kind != HIR_TY_DOUBLE && ty->kind != HIR_TY_POINTER) {
+            if (!is_integer_type(ty) && ty->kind != HIR_TY_DOUBLE && !is_long_double(ty) && ty->kind != HIR_TY_POINTER) {
                 char tbuf[128], msg[256];
                 format_type_name(ty, tbuf, sizeof(tbuf));
                 snprintf(msg, sizeof(msg), "`va_arg` of type `%s` is not supported", tbuf);
                 diag_emit(tc->diag, DIAG_ERROR, expr->span, msg,
-                          "expected an integer type, `double`, or a pointer type");
+                          "expected an integer type, `double`, `long double`, or a pointer type");
                 return out;
             }
             out->kind = HIR_EXPR_VA_ARG;
@@ -4620,11 +4660,11 @@ static double const_as_float(ConstVal v, const HirType *ty) {
 }
 
 // Whether the floating value `f` converts to integer type `ty` without overflow
-static bool float_fits_int(double f, const HirType *ty) {
+static bool float_fits_int(long double f, const HirType *ty) {
     if (f != f) return false;   // NaN
     int bits = (int)ty->size * 8;
-    double hi = (double)(1ULL << (bits - 1)) * (ty->is_unsigned ? 2.0 : 1.0);
-    double lo = ty->is_unsigned ? -1.0 : -hi - 1.0;
+    long double hi = (long double)(1ULL << (bits - 1)) * (ty->is_unsigned ? 2.0L : 1.0L);
+    long double lo = ty->is_unsigned ? -1.0L : -hi - 1.0L;
     return f > lo && f < hi;
 }
 
@@ -4699,6 +4739,10 @@ static bool eval_const(const HirExpr *e, ConstVal *out, const char **why) {
             *out = (ConstVal){ .i = e->int_val };
             return true;
         case HIR_EXPR_FLOAT_LIT:
+            if (is_long_double(e->type)) {
+                *out = long_const(ld_value(e->ld_val));
+                return true;
+            }
             *out = (ConstVal){ .is_float = true, .f = e->type->kind == HIR_TY_FLOAT ? (double)(float)e->float_val
                                                                                     : e->float_val };
             return true;
@@ -4712,19 +4756,23 @@ static bool eval_const(const HirExpr *e, ConstVal *out, const char **why) {
                 return true;
             }
             if (v.is_complex) v = (ConstVal){ .is_float = true, .f = v.f };   // Only the real part
-            if (is_float_type(e->type)) {
-                double f = const_as_float(v, e->unary.operand->type);
+            if (is_long_double(e->type)) {
+                *out = long_const(const_as_long(v, e->unary.operand->type));
+            } else if (is_float_type(e->type)) {
+                // From a `long double`, rounded once
+                double f = v.is_long && e->type->kind == HIR_TY_FLOAT ? (float)v.ld : const_as_float(v, e->unary.operand->type);
                 *out = (ConstVal){ .is_float = true, .f = e->type->kind == HIR_TY_FLOAT ? (double)(float)f : f };
             } else if (is_integer_type(e->type)) {
+                long double f = const_as_long(v, NULL);
                 if (v.is_float && e->type->kind == HIR_TY_BOOL) {
-                    *out = (ConstVal){ .i = v.f != 0.0 };
+                    *out = (ConstVal){ .i = const_is_true(v) };
                 } else if (v.is_float) {
-                    if (!float_fits_int(v.f, e->type)) {
+                    if (!float_fits_int(f, e->type)) {
                         *why = "the value does not fit in the integer type";
                         return false;
                     }
-                    unsigned long long bits = v.f >= 9223372036854775808.0 ? (unsigned long long)v.f
-                                                                           : (unsigned long long)(long long)v.f;
+                    unsigned long long bits = f >= 9223372036854775808.0L ? (unsigned long long)f
+                                                                          : (unsigned long long)(long long)f;
                     *out = (ConstVal){ .i = const_wrap(e->type, bits) };
                 } else {
                     *out = (ConstVal){ .i = const_wrap(e->type, (unsigned long long)v.i) };
@@ -4746,14 +4794,15 @@ static bool eval_const(const HirExpr *e, ConstVal *out, const char **why) {
             }
             switch (e->unary.op) {
                 case TOKEN_MINUS:
-                    if (v.is_float) *out = (ConstVal){ .is_float = true, .f = -v.f };
+                    if (v.is_long) *out = long_const(-v.ld);
+                    else if (v.is_float) *out = (ConstVal){ .is_float = true, .f = -v.f };
                     else *out = (ConstVal){ .i = const_wrap(e->type, 0ULL - (unsigned long long)v.i) };
                     return true;
                 case TOKEN_TILDE:
                     *out = (ConstVal){ .i = const_wrap(e->type, ~(unsigned long long)v.i) };
                     return true;
                 case TOKEN_BANG:
-                    *out = (ConstVal){ .i = v.is_float ? v.f == 0.0 : v.i == 0 };
+                    *out = (ConstVal){ .i = !const_is_true(v) };
                     return true;
                 default:
                     break;
@@ -4763,7 +4812,7 @@ static bool eval_const(const HirExpr *e, ConstVal *out, const char **why) {
         case HIR_EXPR_CONDITIONAL: {
             ConstVal c;   // The arm not taken may be invalid, as in `N ? 100 / N : 0`
             if (!eval_const(e->conditional.cond, &c, why)) return false;
-            bool taken = c.is_float ? c.f != 0.0 : c.i != 0;
+            bool taken = const_is_true(c);
             return eval_const(taken ? e->conditional.then_expr : e->conditional.else_expr, out, why);
         }
         case HIR_EXPR_BINARY: {
@@ -4784,12 +4833,27 @@ static bool eval_const(const HirExpr *e, ConstVal *out, const char **why) {
             if (a.is_complex || b.is_complex) return eval_complex_binary(e, a, b, out, why);
             TokenType op = e->binary.op;
             if (op == TOKEN_AMP_AMP || op == TOKEN_PIPE_PIPE) {
-                bool x = a.is_float ? a.f != 0.0 : a.i != 0;
-                bool y = b.is_float ? b.f != 0.0 : b.i != 0;
+                bool x = const_is_true(a), y = const_is_true(b);
                 *out = (ConstVal){ .i = op == TOKEN_AMP_AMP ? (x && y) : (x || y) };
                 return true;
             }
             const HirType *lt = e->binary.lhs->type;
+            if (a.is_long || b.is_long) {   // In `long double`, which both have
+                long double x = const_as_long(a, lt), y = const_as_long(b, e->binary.rhs->type);
+                switch (op) {
+                    case TOKEN_PLUS:  *out = long_const(x + y); return true;
+                    case TOKEN_MINUS: *out = long_const(x - y); return true;
+                    case TOKEN_STAR:  *out = long_const(x * y); return true;
+                    case TOKEN_SLASH: *out = long_const(x / y); return true;
+                    case TOKEN_EQUAL_EQUAL: *out = (ConstVal){ .i = x == y }; return true;
+                    case TOKEN_BANG_EQUAL:  *out = (ConstVal){ .i = x != y }; return true;
+                    case TOKEN_LT:          *out = (ConstVal){ .i = x < y };  return true;
+                    case TOKEN_LT_EQUAL:    *out = (ConstVal){ .i = x <= y }; return true;
+                    case TOKEN_GT:          *out = (ConstVal){ .i = x > y };  return true;
+                    case TOKEN_GT_EQUAL:    *out = (ConstVal){ .i = x >= y }; return true;
+                    default: *why = "unsupported operator in a constant"; return false;
+                }
+            }
             if (a.is_float || b.is_float) {
                 double x = const_as_float(a, lt), y = const_as_float(b, e->binary.rhs->type), r;
                 switch (op) {
@@ -5263,9 +5327,10 @@ static bool fold_constant(TypeChecker *tc, const HirGlobal *g, HirType *ty, size
     }
     if (is_float_type(ty)) {
         out->kind = HIR_INIT_FLOAT;
-        out->float_val = const_as_float(v, value->type);
+        if (is_long_double(ty)) out->ld_val = ld_make(const_as_long(v, value->type));
+        else out->float_val = const_as_float(v, value->type);
     } else {
-        out->int_val = v.is_float ? (long long)v.f : v.i;
+        out->int_val = v.is_long ? (long long)v.ld : v.is_float ? (long long)v.f : v.i;
     }
     return true;
 }
@@ -5290,7 +5355,7 @@ static void fold_wide(TypeChecker *tc, const HirGlobal *g, const HirInitItem *it
         diag_emit(tc->diag, DIAG_ERROR, item->value->span, msg, why);
         return;
     }
-    long long lo = v.is_float ? (long long)v.f : v.i;
+    long long lo = v.is_float ? (long long)const_as_long(v, NULL) : v.i;
     bool negative = v.is_float ? v.f < 0 : !from->type->is_unsigned && lo < 0;
     long long halves[2] = { lo, negative ? -1 : 0 };
     for (int k = 0; k < 2; k++) {
@@ -5522,7 +5587,11 @@ static bool is_zero_filled(const HirGlobal *g) {
     for (int i = 0; i < g->init_count; i++) {
         const HirConstInit *c = &g->inits[i];
         uint64_t bits = 0;   // Of a float: -0.0 is not zero bytes
-        if (c->kind == HIR_INIT_FLOAT) memcpy(&bits, &c->float_val, sizeof(bits));
+        if (c->kind == HIR_INIT_FLOAT && is_long_double(c->type)) {
+            for (int b = 0; b < 10; b++) bits |= c->ld_val.bytes[b];
+        } else if (c->kind == HIR_INIT_FLOAT) {
+            memcpy(&bits, &c->float_val, sizeof(bits));
+        }
         if (c->kind == HIR_INIT_INT ? c->int_val != 0 : c->kind != HIR_INIT_FLOAT || bits != 0) return false;
     }
     return true;
@@ -6227,7 +6296,10 @@ static void hir_print_expr(const HirExpr *e) {
 
     switch (e->kind) {
         case HIR_EXPR_INT_LIT:    printf("%lld: %s", e->int_val, ty_buf); break;
-        case HIR_EXPR_FLOAT_LIT:  printf("%g: %s", e->float_val, ty_buf); break;
+        case HIR_EXPR_FLOAT_LIT:
+            if (is_long_double(e->type)) printf("%Lg: %s", ld_value(e->ld_val), ty_buf);
+            else printf("%g: %s", e->float_val, ty_buf);
+            break;
         case HIR_EXPR_STRING_LIT: printf("\"%s\": %s", e->str_val, ty_buf); break;
         case HIR_EXPR_VAR:
             if (e->var.is_global) printf("global %s: %s", e->var.name, ty_buf);
@@ -6404,7 +6476,10 @@ void hir_print(const HirModule *mod) {
             if (g->type->kind == HIR_TY_ARRAY || g->type->kind == HIR_TY_STRUCT) printf("[+%zu] ", c->offset);
             switch (c->kind) {
                 case HIR_INIT_INT:    printf("%lld", c->int_val); break;
-                case HIR_INIT_FLOAT:  printf("%g", c->float_val); break;
+                case HIR_INIT_FLOAT:
+                    if (is_long_double(c->type)) printf("%Lg", ld_value(c->ld_val));
+                    else printf("%g", c->float_val);
+                    break;
                 case HIR_INIT_STRING:
                 case HIR_INIT_CHARS:  printf("\"%s\"", c->str_val); break;
                 case HIR_INIT_ADDR:

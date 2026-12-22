@@ -35,6 +35,7 @@ typedef struct {
         MirPlace place;
         long long int_val;
         double float_val;
+        LongDouble ld_val;    // MIR_OP_CONST_FLOAT of type `long double`
         InternedStr str_val;
     };
 } MirOperand;

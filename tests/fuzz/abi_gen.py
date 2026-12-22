@@ -5,7 +5,7 @@ Usage: abi_gen.py SEED OUTDIR
 
 Writes three C files to OUTDIR:
   support.c  fills and hashes every struct through pointers; always compiled by gcc, so
-             the structs can use members cc_rust cannot access yet (bit-fields, long double)
+             the structs can use members cc_rust cannot access yet (bit-fields)
   callee.c   functions taking and returning structs by value
   caller.c   calls them
 Compiling callee.c and caller.c with either compiler must give the same output.
@@ -17,7 +17,12 @@ INTS = ["_Bool", "char", "signed char", "unsigned char", "short", "unsigned shor
         "unsigned int", "long", "unsigned long"]
 FLOATS = ["float", "double"]
 # What the default promotions leave, so it can be read back with va_arg
-VARIADIC = ["int", "long", "unsigned long", "double"]
+VARIADIC = ["int", "long", "unsigned long", "double", "long double"]
+
+
+def note(t):
+    """The function that prints a scalar of type `t`"""
+    return "note_ldouble" if t == "long double" else "note_double" if t in FLOATS else "note_long"
 
 
 def attributes(rng, chance, packed=0.5):
@@ -138,7 +143,7 @@ def main():
     tag = {t.name: i for i, t in enumerate(types)}
 
     header = "#include <stdarg.h>\n\n" + "\n".join(t.definition() for t in types) + "\n"
-    header += "void note_long(long v);\nvoid note_double(double v);\n"
+    header += "void note_long(long v);\nvoid note_double(double v);\nvoid note_ldouble(long double v);\n"
     header += "void check_aligned(const void *p, long align);\n"
     for t in types:
         header += f"void fill{tag[t.name]}({t.name} *s, int seed);\nvoid note{tag[t.name]}(const {t.name} *s);\n"
@@ -146,6 +151,7 @@ def main():
     support = "#include <stdio.h>\n" + header
     support += 'void note_long(long v) { printf("%ld\\n", v); }\n'
     support += 'void note_double(double v) { printf("%.17g\\n", v); }\n'
+    support += 'void note_ldouble(long double v) { printf("%.21Lg\\n", v); }\n'
     support += ('void check_aligned(const void *p, long align) {\n'
                 '    if ((unsigned long)p % align) printf("misaligned for %ld\\n", align);\n}\n')
     for t in types:
@@ -164,8 +170,8 @@ def main():
     for f in range(20):
         params = []
         for _ in range(rng.choice([0, 1, 2, 3, 4, 6, 9, 12])):
-            params.append(rng.choice(types) if rng.random() < 0.6 else rng.choice(INTS + FLOATS * 2))
-        ret = rng.choice(types) if rng.random() < 0.8 else rng.choice(INTS + FLOATS)
+            params.append(rng.choice(types) if rng.random() < 0.6 else rng.choice(INTS + FLOATS * 2 + ["long double"]))
+        ret = rng.choice(types) if rng.random() < 0.8 else rng.choice(INTS + FLOATS + ["long double"])
         extra = []
         if params and rng.random() < 0.3:
             extra = [rng.choice(VARIADIC) for _ in range(rng.choice([1, 3, 8, 14]))]
@@ -187,9 +193,9 @@ def main():
                 callee += f"    check_aligned(&a{i}, __builtin_offsetof(struct P{t.name.split()[1]}, t));\n"
                 callee += f"    note{tag[t.name]}(&a{i});\n"
             else:
-                callee += f"    note_{'double' if t in FLOATS else 'long'}(a{i});\n"
+                callee += f"    {note(t)}(a{i});\n"
         for t in extra:
-            callee += f"    note_{'double' if t == 'double' else 'long'}(va_arg(ap, {t}));\n"
+            callee += f"    {note(t)}(va_arg(ap, {t}));\n"
         if extra:
             callee += "    va_end(ap);\n"
         if isinstance(ret, Aggregate):
@@ -211,9 +217,9 @@ def main():
                 caller += f"        check_aligned(&a{i}, {aligned or 1});\n        fill{tag[t.name]}(&a{i}, {f * 20 + i});\n"
                 args.append(f"a{i}")
             else:
-                args.append(f"({t}){rng.randint(0, 100)}{'.5' if t in FLOATS else ''}")
+                args.append(f"({t}){rng.randint(0, 100)}{'.5' if t in FLOATS or t == 'long double' else ''}")
         for t in extra:
-            args.append(f"({t}){rng.randint(0, 1000)}")
+            args.append(f"({t}){rng.randint(0, 1000)}{'.25L' if t == 'long double' else ''}")
         call = f"f{f}({', '.join(args)})"
         if rng.random() < 0.4:   # The same call through a function pointer
             types_only = ", ".join(spell(t) for t in params) + (", ..." if extra else "")
@@ -222,7 +228,7 @@ def main():
         if isinstance(ret, Aggregate):
             caller += f"        {ret.name} r = {call};\n        note{tag[ret.name]}(&r);\n"
         else:
-            caller += f"        note_{'double' if ret in FLOATS else 'long'}({call});\n"
+            caller += f"        {note(ret)}({call});\n"
         # The arguments are copies: the callee must not have changed ours
         for i, t in enumerate(params):
             if isinstance(t, Aggregate):
