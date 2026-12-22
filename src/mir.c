@@ -1991,7 +1991,10 @@ typedef struct GlobalPtr {
     const HirGlobal *global;
     const HirField *field;   // NULL: the variable itself
     bool in_union;           // Shares memory with something else, so checks do not last
+    uint32_t id;             // Its number in GlobalFacts, or NO_GLOBAL
 } GlobalPtr;
+
+#define NO_GLOBAL UINT32_MAX
 
 typedef struct ResultFlows {
     ResultFlow *items;
@@ -2005,6 +2008,86 @@ typedef struct {
     size_t *offset;   // Per pointer: where it is in the global
     bool *is_set;     // Per pointer: it is never null, as far as is known
 } NeverNull;
+
+// What the functions of the file do to the global pointers they read, see find_global_facts.
+// Those pointers have numbers, by which sets of them are bit sets of `words` words each.
+typedef struct {
+    uint32_t count, words;
+    InternedStr *symbol;   // Per pointer, sorted by symbol and then offset
+    size_t *offset;
+    uint64_t *escaped;     // Code that is not in the file, or a pointer, may change them
+    uint64_t *outside;     // A call to code that is not in the file, or through a pointer, may
+                           // set these to null
+    uint64_t *entry;       // Per body: not null whenever it is called
+    uint64_t *may_null;    // Per body: calling it may set these to null
+    uint64_t *exit;        // Per body: not null whenever it returns
+    InternedStr *names;    // The bodies that calls by name reach, sorted
+    int *name_body;
+    int n_names;
+    bool *is_root;         // Per body: it may run first, or be called from outside the file
+    InternedStr *quiet;    // Called functions outside the file that call none of its code, sorted
+    int n_quiet;
+} GlobalFacts;
+
+// What one body does, for find_global_facts
+typedef struct {
+    uint64_t *stores;   // The global pointers it sets to values that may be null
+    uint64_t *entry;    // Per body: whether each pointer is not null at every call of it here
+    uint64_t *exit;     // Whether each is not null at every return
+} GlobalSummary;
+
+static inline bool bit_get(const uint64_t *set, uint32_t i) {
+    return set[i >> 6] >> (i & 63) & 1;
+}
+
+static inline void bit_set(uint64_t *set, uint32_t i) {
+    set[i >> 6] |= (uint64_t)1 << (i & 63);
+}
+
+// The number of the pointer at `offset` in global `symbol`, or NO_GLOBAL
+static uint32_t facts_find(const GlobalFacts *f, InternedStr symbol, size_t offset) {
+    uint32_t lo = 0, hi = f->count;
+    while (lo < hi) {
+        uint32_t mid = (lo + hi) / 2;
+        if ((uintptr_t)f->symbol[mid] < (uintptr_t)symbol ||
+            (f->symbol[mid] == symbol && f->offset[mid] < offset)) lo = mid + 1;
+        else hi = mid;
+    }
+    return lo < f->count && f->symbol[lo] == symbol && f->offset[lo] == offset ? lo : NO_GLOBAL;
+}
+
+// The first number of global `symbol`'s pointers, or `count`
+static uint32_t facts_first(const GlobalFacts *f, InternedStr symbol) {
+    uint32_t lo = 0, hi = f->count;
+    while (lo < hi) {
+        uint32_t mid = (lo + hi) / 2;
+        if ((uintptr_t)f->symbol[mid] < (uintptr_t)symbol) lo = mid + 1;
+        else hi = mid;
+    }
+    return lo;
+}
+
+static bool facts_has_name(const InternedStr *names, int n, InternedStr name) {
+    int lo = 0, hi = n;
+    while (lo < hi) {
+        int mid = (lo + hi) / 2;
+        if ((uintptr_t)names[mid] < (uintptr_t)name) lo = mid + 1;
+        else hi = mid;
+    }
+    return lo < n && names[lo] == name;
+}
+
+// The body that a call by name in this file reaches, or -1
+static int facts_callee(const GlobalFacts *f, const MirRvalue *call) {
+    if (call->call.is_indirect) return -1;
+    int lo = 0, hi = f->n_names;
+    while (lo < hi) {
+        int mid = (lo + hi) / 2;
+        if ((uintptr_t)f->names[mid] < (uintptr_t)call->call.func_name) lo = mid + 1;
+        else hi = mid;
+    }
+    return lo < f->n_names && f->names[lo] == call->call.func_name ? f->name_body[lo] : -1;
+}
 
 // The spans that SlotInfo names, by number, so that it stays small: a function's dataflow
 // keeps one per slot and block. Number 0 is no span; equal spans get one number, so
@@ -2079,6 +2162,9 @@ typedef struct {
     bool emit_errors;
     const bool *never_negative;   // Per local: an integer that only counts up from 0, or NULL
     SpanTable *spans;        // Of the spans that SlotInfo names; NULL where they are not needed
+    const GlobalFacts *facts;     // Or NULL: nothing is known about other functions
+    int body_index;               // Of `body` in the module
+    bool *escaped_globals;   // Set: per global, its address is passed on (not never_null)
 } CheckCtx;
 
 static SlotInfo join_slot(SlotInfo a, SlotInfo b) {
@@ -2599,6 +2685,35 @@ static bool is_quiet_libc(const MirRvalue *call) {
         "abs", "labs", "atoi", "atol", "atof", "rand", "random", "isatty", "exit", "abort", "_Exit", "__assert_fail",
     };
     if (call->call.is_indirect) return false;
+    for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+        if (strcmp(call->call.func_name, names[i]) == 0) return true;
+    }
+    return false;
+}
+
+// Library functions that call no code of the program, unless it is passed to them as a
+// function pointer (`qsort(v, n, size, compare)`): they only change what their pointers point
+// to. (`exit` runs `atexit` handlers, but does not come back.)
+static bool calls_no_program_code(const MirRvalue *call) {
+    static const char *const names[] = {
+        "free", "realloc", "fclose", "fseek", "fseeko", "ftell", "ftello", "rewind", "fileno", "fdopen", "freopen",
+        "setvbuf", "setbuf", "fgetpos", "fsetpos", "clearerr", "open", "close", "creat", "lseek", "unlink", "remove",
+        "rename", "rmdir", "mkdir", "chdir", "chmod", "fchmod", "umask", "access", "dup", "dup2", "pipe", "readdir",
+        "closedir", "rewinddir", "sscanf", "fscanf", "scanf", "vsscanf", "vfscanf", "fputs", "putc", "fputc", "puts",
+        "fprintf", "printf", "dprintf", "vdprintf", "tcgetattr", "tcsetattr", "ioctl", "select", "poll", "sleep",
+        "usleep", "nanosleep", "clock", "localtime", "gmtime", "mktime", "difftime", "ctime", "asctime", "strtol",
+        "strtoul", "strtoll", "strtoull", "strtod", "strtof", "strtold", "atoll", "srand", "rand_r", "srandom",
+        "getpid", "getppid", "getuid", "geteuid", "kill", "raise", "pclose", "fork", "waitpid", "wait", "execv",
+        "execvp", "execve", "execl", "execlp", "socket", "connect", "bind", "listen", "accept", "send", "sendto",
+        "shutdown", "setsockopt", "getsockopt", "getaddrinfo", "freeaddrinfo", "htons", "htonl", "ntohs", "ntohl",
+        "fsync", "ftruncate", "truncate", "mmap", "munmap", "mprotect", "dlclose", "dlerror", "tmpfile", "fflush",
+        "getline", "getdelim", "wcwidth", "wcslen", "mbrtowc", "wcrtomb", "mblen", "mbtowc", "wctomb", "strsignal",
+        "sysconf", "isatty", "ttyname", "uname", "gethostname", "times", "getrusage", "posix_memalign",
+        "aligned_alloc", "malloc_usable_size", "reallocarray", "ldexp", "pow", "sqrt", "floor", "ceil", "fabs",
+        "exp", "log", "log10", "log2", "sin", "cos", "tan", "atan", "atan2", "fmod", "round", "trunc",
+    };
+    if (call->call.is_indirect) return false;
+    if (is_quiet_libc(call) || find_borrowing_libc(call) >= 0) return true;
     for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
         if (strcmp(call->call.func_name, names[i]) == 0) return true;
     }
@@ -3152,8 +3267,6 @@ typedef struct {
     bool stmt_reported;
 } BorrowCk;
 
-static inline bool bit_get(const uint64_t *set, uint32_t i) { return (set[i / 64] >> (i % 64)) & 1; }
-static inline void bit_set(uint64_t *set, uint32_t i) { set[i / 64] |= (uint64_t)1 << (i % 64); }
 static inline void bit_clear(uint64_t *set, uint32_t i) { set[i / 64] &= ~((uint64_t)1 << (i % 64)); }
 
 // The loans `slot` may hold in the set of rows `base`. A slot without a row holds none: it
@@ -4267,10 +4380,36 @@ static bool leaves_globals_alone(const CheckCtx *cx, const MirRvalue *call) {
     return !find_flow(cx->flows, call) && is_quiet_libc(call);
 }
 
-// Whether `st` may change the global pointer `ptr`
+static bool has_function_pointer_arg(const MirRvalue *call) {
+    for (int a = 0; a < call->call.arg_count; a++) {
+        const HirType *ty = call->call.args[a].type;
+        if (ty && ty->kind == HIR_TY_POINTER && ty->pointee && ty->pointee->kind == HIR_TY_FUNC) return true;
+    }
+    return false;
+}
+
+// Whether `call`, to a function outside the file, only changes what its pointers point to
+static bool is_quiet_outside_call(const GlobalFacts *facts, const MirRvalue *call) {
+    return !call->call.is_indirect && !has_function_pointer_arg(call) &&
+           facts_has_name(facts->quiet, facts->n_quiet, call->call.func_name);
+}
+
+// The global pointers that `call` may set to null, which does not leave them all alone
+static const uint64_t *call_may_null(const GlobalFacts *facts, const MirRvalue *call) {
+    int f = facts_callee(facts, call);
+    if (f >= 0) return facts->may_null + (size_t)f * facts->words;
+    return is_quiet_outside_call(facts, call) ? facts->escaped : facts->outside;
+}
+
+// Whether `st` may change the global pointer `ptr` (to null, if more is known)
 static bool may_change_global(const CheckCtx *cx, const MirStmt *st, const GlobalPtr *ptr) {
     if (st->kind != MIR_STMT_ASSIGN) return false;
-    if (st->assign.rhs.kind == MIR_RV_CALL && !leaves_globals_alone(cx, &st->assign.rhs)) return true;
+    const GlobalFacts *facts = cx->facts && ptr->id != NO_GLOBAL ? cx->facts : NULL;
+    const MirRvalue *call = &st->assign.rhs;
+    if (call->kind == MIR_RV_CALL && !leaves_globals_alone(cx, call)) {
+        if (!facts || call->call.atomic_op) return true;
+        return bit_get(call_may_null(facts, call), ptr->id);
+    }
     MirPlace lhs = st->assign.lhs;
     if (!lhs.deref) return false;   // A local
     const HirType *ty = mir_place_type(cx->body, lhs);
@@ -4279,7 +4418,9 @@ static bool may_change_global(const CheckCtx *cx, const MirStmt *st, const Globa
         size_t lo = lhs.field ? lhs.field->offset : 0;
         return symbol == ptr->symbol && ptr->offset < lo + (ty ? ty->size : 0) && lo < ptr->offset + 8;
     }
-    // Through another pointer: a number is never stored in a place that holds a pointer
+    // Through another pointer, which cannot point to it if its address is not passed on. A
+    // number is never stored in a place that holds a pointer.
+    if (facts && !bit_get(facts->escaped, ptr->id)) return false;
     return !ty || ty->kind == HIR_TY_POINTER || ty->kind == HIR_TY_STRUCT || ty->kind == HIR_TY_ARRAY;
 }
 
@@ -4322,11 +4463,32 @@ static void transfer_with_globals(const CheckCtx *cx, SlotInfo *slots, const Mir
             mark_dereferenced(cx, slots, read.place, st);
         }
     }
+    if (cx->n_global_ptrs == 0 || st->kind != MIR_STMT_ASSIGN) return;
+    // A call: what it may set to null (`all` of them, if nothing is known), and what a function
+    // of this file leaves set, as `init()` does
+    const MirRvalue *call = &st->assign.rhs;
+    const uint64_t *sets = NULL, *nulls = NULL;
+    bool is_call = call->kind == MIR_RV_CALL, all = false;
+    if (is_call && !leaves_globals_alone(cx, call)) {
+        if (!cx->facts || call->call.atomic_op) all = true;
+        else nulls = call_may_null(cx->facts, call);
+    }
+    if (is_call && cx->facts) {
+        int callee = facts_callee(cx->facts, call);
+        if (callee >= 0) sets = cx->facts->exit + (size_t)callee * cx->facts->words;
+    }
     for (uint32_t k = 0; k < cx->n_global_ptrs; k++) {
         SlotInfo *si = &slots[cx->t->n_slots + k];
         if (si->state == STATE_BOTTOM) continue;
-        if (cx->t->n_slots + k == set) si->null = value == NULL_NONNULL ? NULL_NONNULL : NULL_MAYBE;
-        else if (si->null == NULL_NONNULL && may_change_global(cx, st, &cx->global_ptrs[k])) si->null = NULL_MAYBE;
+        uint32_t id = cx->global_ptrs[k].id;
+        if (cx->t->n_slots + k == set) {
+            si->null = value == NULL_NONNULL ? NULL_NONNULL : NULL_MAYBE;
+        } else if (si->null == NULL_NONNULL) {
+            bool changes = is_call ? all || (nulls && (id == NO_GLOBAL || bit_get(nulls, id)))
+                                   : may_change_global(cx, st, &cx->global_ptrs[k]);
+            if (changes) si->null = NULL_MAYBE;
+        }
+        if (sets && id != NO_GLOBAL && bit_get(sets, id)) si->null = NULL_NONNULL;
     }
 }
 
@@ -4340,8 +4502,8 @@ static bool has_union(const HirType *ty) {
     return false;
 }
 
-// Lists the pointers that `cx->body` reads from global variables; the caller frees them.
-// These are the reads that null_from_global looks at.
+// Lists the pointers that `cx->body` reads from global variables, or sets; the caller frees
+// them. The reads are those that null_from_global looks at.
 static GlobalPtr *find_global_ptrs(const CheckCtx *cx, uint32_t *count) {
     GlobalPtr *out = NULL;
     uint32_t n = 0, cap = 0;
@@ -4352,19 +4514,26 @@ static GlobalPtr *find_global_ptrs(const CheckCtx *cx, uint32_t *count) {
             const MirRvalue *rhs = &bb->stmts[i].assign.rhs;
             MirOperand op = rhs->kind == MIR_RV_USE ? rhs->use : rhs->kind == MIR_RV_CAST ? rhs->cast_from
                             : rhs->kind == MIR_RV_BINARY ? rhs->binary.lhs : (MirOperand){ .kind = MIR_OP_CONST_INT };
-            if (op.kind != MIR_OP_COPY || !op.place.deref || !type_is_pointer(op.type)) continue;
-            InternedStr symbol = cx->body->locals[op.place.local].global;
-            size_t offset = op.place.field ? op.place.field->offset : 0;
-            uint32_t k = 0;
-            while (k < n && (out[k].symbol != symbol || out[k].offset != offset)) k++;
-            if (!symbol || k < n) continue;
-            const HirGlobal *g = find_global(cx, symbol);
-            if (!g) continue;
-            if (n == cap) {
-                cap = cap ? cap * 2 : 8;
-                out = realloc(out, cap * sizeof(GlobalPtr));
+            MirPlace places[2];
+            int n_places = 0;
+            if (op.kind == MIR_OP_COPY && op.place.deref && type_is_pointer(op.type)) places[n_places++] = op.place;
+            MirPlace lhs = bb->stmts[i].assign.lhs;
+            if (lhs.deref && type_is_pointer(mir_place_type(cx->body, lhs))) places[n_places++] = lhs;
+            for (int p = 0; p < n_places; p++) {
+                if (places[p].local >= cx->body->local_count) continue;
+                InternedStr symbol = cx->body->locals[places[p].local].global;
+                size_t offset = places[p].field ? places[p].field->offset : 0;
+                uint32_t k = 0;
+                while (k < n && (out[k].symbol != symbol || out[k].offset != offset)) k++;
+                if (!symbol || k < n) continue;
+                const HirGlobal *g = find_global(cx, symbol);
+                if (!g) continue;
+                if (n == cap) {
+                    cap = cap ? cap * 2 : 8;
+                    out = realloc(out, cap * sizeof(GlobalPtr));
+                }
+                out[n++] = (GlobalPtr){ symbol, offset, g, places[p].field, has_union(g->type), NO_GLOBAL };
             }
-            out[n++] = (GlobalPtr){ symbol, offset, g, op.place.field, has_union(g->type) };
         }
     }
     *count = n;
@@ -4416,11 +4585,29 @@ static void collect_null_tests(const CheckCtx *cx, const MirBasicBlock *bb,
     if (depth > 8 || op.kind != MIR_OP_COPY) return;
     if (op.place.deref) {
         uint32_t known = global_ptr_slot(cx, op.place);
-        if (known == NO_SLOT || *n == MAX_NULL_TESTS) return;
-        for (int i = pos; i < bb->stmt_count; i++) {
-            if (may_change_global(cx, &bb->stmts[i], &cx->global_ptrs[known - t->n_slots])) return;
+        bool lasts = known != NO_SLOT;
+        for (int i = pos; lasts && i < bb->stmt_count; i++) {
+            if (may_change_global(cx, &bb->stmts[i], &cx->global_ptrs[known - t->n_slots])) lasts = false;
         }
-        out[(*n)++] = (NullTest){ .slot = known, .nonnull_if_true = polarity };
+        if (lasts && *n < MAX_NULL_TESTS) out[(*n)++] = (NullTest){ .slot = known, .nonnull_if_true = polarity };
+
+        // `if (!(lp = p = malloc(n)))` tests what was stored in it, too
+        InternedStr symbol = op.place.local < t->n_locals ? body->locals[op.place.local].global : NULL;
+        if (!symbol) return;
+        GlobalPtr here = { .symbol = symbol, .offset = op.place.field ? op.place.field->offset : 0, .id = NO_GLOBAL };
+        for (int i = pos - 1; i >= 0; i--) {
+            const MirStmt *st = &bb->stmts[i];
+            if (st->kind != MIR_STMT_ASSIGN) continue;
+            MirPlace lhs = st->assign.lhs;
+            if (lhs.deref && lhs.local < t->n_locals &&
+                body->locals[lhs.local].global == symbol && lhs.field == op.place.field) {
+                MirRvalue rv = st->assign.rhs;
+                if (rv.kind == MIR_RV_USE) collect_null_tests(cx, bb, rv.use, i, polarity, out, n, depth + 1);
+                if (rv.kind == MIR_RV_CAST) collect_null_tests(cx, bb, rv.cast_from, i, polarity, out, n, depth + 1);
+                return;
+            }
+            if (may_change_global(cx, st, &here)) return;
+        }
         return;
     }
     uint32_t s = slot_of_place(t, op.place);
@@ -5498,6 +5685,10 @@ static void infer_borrowed_args(MirModule *mir, Arena *arena) {
 static void forget_global(const CheckCtx *cx, const HirGlobal *g) {
     if (!g) return;
     int i = (int)(g - cx->globals);
+    if (cx->escaped_globals) {
+        cx->escaped_globals[i] = true;
+        return;
+    }
     for (int k = cx->never_null->first[i]; k < cx->never_null->first[i + 1]; k++) cx->never_null->is_set[k] = false;
 }
 
@@ -6152,10 +6343,74 @@ __attribute__((noinline)) static void report_body(const MirModule *mir, CheckCtx
     borrow_ck_free(bc);
 }
 
+// The global pointers that `st` may set to null itself, in `cur` as it is before `st`
+static void summarize_store(const CheckCtx *cx, const SlotInfo *cur, const MirStmt *st, uint64_t *stores) {
+    if (st->kind != MIR_STMT_ASSIGN || !st->assign.lhs.deref || st->assign.lhs.local >= cx->t->n_locals) return;
+    InternedStr symbol = cx->body->locals[st->assign.lhs.local].global;
+    if (!symbol) return;
+    const GlobalFacts *facts = cx->facts;
+    const HirType *ty = mir_place_type(cx->body, st->assign.lhs);
+    size_t lo = st->assign.lhs.field ? st->assign.lhs.field->offset : 0;
+    if (type_is_pointer(ty)) {
+        uint32_t id = facts_find(facts, symbol, lo);
+        if (id != NO_GLOBAL && stored_null(cx, cur, st) != NULL_NONNULL) bit_set(stores, id);
+        return;
+    }
+    size_t hi = lo + (ty ? ty->size : SIZE_MAX / 2);   // A whole struct, say
+    for (uint32_t id = facts_first(facts, symbol); id < facts->count && facts->symbol[id] == symbol; id++) {
+        if (facts->offset[id] < hi && lo < facts->offset[id] + 8) bit_set(stores, id);
+    }
+}
+
+// What block `bb`, which starts in state `in`, does to the global pointers: see GlobalSummary
+static void summarize_block(const CheckCtx *cx, const SlotInfo *in, const MirBasicBlock *bb, GlobalSummary *out) {
+    const GlobalFacts *facts = cx->facts;
+    uint32_t n = cx->t->n_slots + cx->n_global_ptrs, w = facts->words;
+    SlotInfo *cur = malloc(n * sizeof(SlotInfo));
+    memcpy(cur, in, n * sizeof(SlotInfo));
+    uint64_t *here = malloc(w * sizeof(uint64_t));
+    const uint64_t *entry = facts->entry + (size_t)cx->body_index * w;
+    const uint64_t *may_null = facts->may_null + (size_t)cx->body_index * w;
+    for (int s = 0; s < bb->stmt_count; s++) {
+        const MirStmt *st = &bb->stmts[s];
+        if (cur[0].state == STATE_BOTTOM) break;   // Not reached
+        int callee = st->kind == MIR_STMT_ASSIGN && st->assign.rhs.kind == MIR_RV_CALL
+                     ? facts_callee(facts, &st->assign.rhs) : -1;
+        if (callee >= 0 && !facts->is_root[callee]) {
+            // What this body does not read keeps its state at entry, unless the body may change it
+            for (uint32_t i = 0; i < w; i++) here[i] = entry[i] & ~may_null[i];
+            for (uint32_t k = 0; k < cx->n_global_ptrs; k++) {
+                uint32_t id = cx->global_ptrs[k].id;
+                if (id == NO_GLOBAL) continue;
+                here[id >> 6] &= ~((uint64_t)1 << (id & 63));
+                if (cur[cx->t->n_slots + k].null == NULL_NONNULL) bit_set(here, id);
+            }
+            uint64_t *to = out->entry + (size_t)callee * w;
+            for (uint32_t i = 0; i < w; i++) to[i] &= here[i];
+        }
+        summarize_store(cx, cur, st, out->stores);
+        transfer_with_globals(cx, cur, st);
+        if (stmt_is_noreturn(st)) memset(cur, 0, n * sizeof(SlotInfo));
+    }
+    if (bb->terminator.kind == MIR_TERM_RETURN && cur[0].state != STATE_BOTTOM) {
+        for (uint32_t i = 0; i < w; i++) here[i] = entry[i] & ~may_null[i];
+        for (uint32_t k = 0; k < cx->n_global_ptrs; k++) {
+            uint32_t id = cx->global_ptrs[k].id;
+            if (id == NO_GLOBAL) continue;
+            here[id >> 6] &= ~((uint64_t)1 << (id & 63));
+            if (cur[cx->t->n_slots + k].null == NULL_NONNULL) bit_set(here, id);
+        }
+        for (uint32_t i = 0; i < w; i++) out->exit[i] &= here[i];
+    }
+    free(here);
+    free(cur);
+}
+
 // Checks `body`. With `never_null_out`, reports nothing, and only clears the entries of the
-// global pointers that `body` may set to null.
+// global pointers that `body` may set to null. With `summary`, reports nothing either, and
+// only fills it in.
 static void mir_check_body(const MirModule *mir, const MirBody *body, DiagEngine *diag, const NeverNull *never_null,
-                           bool *never_null_out) {
+                           bool *never_null_out, const GlobalFacts *facts, int body_index, GlobalSummary *summary) {
     uint32_t n_blocks = body->block_count;
     if (n_blocks == 0 || body->local_count == 0) return;
 
@@ -6170,10 +6425,15 @@ static void mir_check_body(const MirModule *mir, const MirBody *body, DiagEngine
         .global_count = mir->global_count,
         .never_null = never_null,
         .emit_errors = false,
-        .spans = &spans
+        .spans = &spans,
+        .facts = facts,
+        .body_index = body_index
     };
     GlobalPtr *global_ptrs = find_global_ptrs(&cx, &cx.n_global_ptrs);
     cx.global_ptrs = global_ptrs;
+    for (uint32_t k = 0; facts && k < cx.n_global_ptrs; k++) {
+        if (!global_ptrs[k].in_union) global_ptrs[k].id = facts_find(facts, global_ptrs[k].symbol, global_ptrs[k].offset);
+    }
 
     uint32_t n_slots = table.n_slots + cx.n_global_ptrs;
     cx.reported = calloc(n_slots, sizeof(bool));
@@ -6203,7 +6463,12 @@ static void mir_check_body(const MirModule *mir, const MirBody *body, DiagEngine
             init = body->locals[l].is_param || is_aggregate;
         }
         in_state[0][l].state = init ? STATE_INIT : STATE_UNINIT;
-        if (l >= table.n_slots) in_state[0][l].null = NULL_MAYBE;
+        if (l >= table.n_slots) {
+            // Not null if it is so at every call of the function
+            uint32_t id = global_ptrs[l - table.n_slots].id;
+            bool set = id != NO_GLOBAL && bit_get(facts->entry + (size_t)body_index * facts->words, id);
+            in_state[0][l].null = set ? NULL_NONNULL : NULL_MAYBE;
+        }
     }
 
     // Iterate forward dataflow until fixed point across all loops & branches
@@ -6257,8 +6522,11 @@ static void mir_check_body(const MirModule *mir, const MirBody *body, DiagEngine
         }
     }
 
-    if (never_null_out) {
-        for (uint32_t b = 0; b < n_blocks; b++) forget_block_stores(&cx, never_null_out, in_state[b], &body->blocks[b]);
+    if (never_null_out || summary) {
+        for (uint32_t b = 0; b < n_blocks; b++) {
+            if (never_null_out) forget_block_stores(&cx, never_null_out, in_state[b], &body->blocks[b]);
+            else summarize_block(&cx, in_state[b], &body->blocks[b], summary);
+        }
         free(in_state);
         free(spans.spans);
         free(spans.slots);
@@ -6364,7 +6632,7 @@ static NeverNull find_never_null(const MirModule *mir, DiagEngine *diag) {
         before.is_set = malloc((size_t)count);
         memcpy(before.is_set, never.is_set, (size_t)count);
         for (int i = 0; i < mir->body_count; i++) {
-            if (stores[i]) mir_check_body(mir, mir->bodies[i], diag, &before, never.is_set);
+            if (stores[i]) mir_check_body(mir, mir->bodies[i], diag, &before, never.is_set, NULL, -1, NULL);
         }
         changed = memcmp(before.is_set, never.is_set, (size_t)count) != 0;
         free(before.is_set);
@@ -6373,8 +6641,601 @@ static NeverNull find_never_null(const MirModule *mir, DiagEngine *diag) {
     return never;
 }
 
+// ----------------------------------------------------------------------------
+// Global pointers across functions
+// ----------------------------------------------------------------------------
+//
+// `if (!(buf = malloc(n))) return 1; parse();` in `main` checks `buf` for `parse()` and
+// everything it calls. A function that only this file calls starts with what holds at every
+// call of it, and a call may only set to null the pointers that the function sets to null, or
+// one that it calls. Code outside the file changes only the pointers whose address is passed
+// on, and those that the functions it can call (by address) may set to null.
+//
+// A file that defines `main` is taken to be the whole program: no other file calls its
+// functions or sets its global variables.
+
+// What a statement does to the global pointers, for the flow that needs no dataflow of slots
+typedef enum {
+    GEV_CALL,          // Calls `callees[arg]`
+    GEV_OUTSIDE,       // Calls code outside the file, or through a pointer
+    GEV_THROUGH,       // Stores through a pointer, or calls a library function that may
+    GEV_STORE,         // Sets pointer number `arg`
+    GEV_NORETURN       // Never comes back
+} GlobalEventKind;
+
+typedef struct {
+    uint32_t kind;
+    uint32_t arg;
+} GlobalEvent;
+
+typedef struct {
+    int *callees;          // The bodies of this file that it calls by name, each once
+    int n_callees;
+    bool calls_outside;    // It calls code outside the file, or through a pointer
+    bool stores_through;   // It stores pointers through pointers other than a global's address
+    bool needs_dataflow;   // It sets one of the global pointers to a value that may be null
+    GlobalEvent *events;   // In order, block by block
+    uint32_t *first_event; // Per block, and one more at the end
+} BodyGlobalUse;
+
+static int compare_names(const void *a, const void *b) {
+    return strcmp(*(const char *const *)a, *(const char *const *)b);
+}
+
+static int compare_ptr_ids(const void *a, const void *b) {
+    const InternedStr *x = a, *y = b;
+    return (uintptr_t)*x < (uintptr_t)*y ? -1 : (uintptr_t)*x > (uintptr_t)*y;
+}
+
+typedef struct {
+    InternedStr symbol;
+    size_t offset;
+} GlobalPtrKey;
+
+static int compare_keys(const void *a, const void *b) {
+    const GlobalPtrKey *x = a, *y = b;
+    if (x->symbol != y->symbol) return (uintptr_t)x->symbol < (uintptr_t)y->symbol ? -1 : 1;
+    return x->offset < y->offset ? -1 : x->offset > y->offset;
+}
+
+// Functions that are only declared have a body with no statements and no end
+static bool is_defined_body(const MirBody *b) {
+    return b->block_count > 0 && b->blocks[0].terminator.kind != MIR_TERM_NONE;
+}
+
+static bool rows_differ(const uint64_t *a, const uint64_t *b, const uint64_t *mask, uint32_t w) {
+    for (uint32_t k = 0; k < w; k++) {
+        if ((a[k] ^ b[k]) & mask[k]) return true;
+    }
+    return false;
+}
+
+// may_null of every body, from the pointers that each sets to null itself
+static void spread_may_null(GlobalFacts *f, const MirModule *mir, const BodyGlobalUse *use,
+                            const bool *from_outside, const uint64_t *stores) {
+    uint32_t w = f->words;
+    for (bool changed = true; changed;) {
+        changed = false;
+        memcpy(f->outside, f->escaped, w * sizeof(uint64_t));
+        for (int i = 0; i < mir->body_count; i++) {
+            if (!from_outside[i]) continue;
+            for (uint32_t k = 0; k < w; k++) f->outside[k] |= f->may_null[(size_t)i * w + k];
+        }
+        for (int i = 0; i < mir->body_count; i++) {
+            uint64_t *m = f->may_null + (size_t)i * w;
+            for (uint32_t k = 0; k < w; k++) {
+                uint64_t v = stores[(size_t)i * w + k] | m[k];
+                if (use[i].stores_through) v |= f->escaped[k];
+                if (use[i].calls_outside) v |= f->outside[k];
+                for (int c = 0; c < use[i].n_callees; c++) v |= f->may_null[(size_t)use[i].callees[c] * w + k];
+                if (v != m[k]) {
+                    m[k] = v;
+                    changed = true;
+                }
+            }
+        }
+    }
+}
+
+// Works out GlobalFacts. Returns false if there is nothing to know.
+static bool find_global_facts(const MirModule *mir, DiagEngine *diag, const NeverNull *never_null, GlobalFacts *f) {
+    int n_bodies = mir->body_count;
+    *f = (GlobalFacts){0};
+    CheckCtx all = { .globals = mir->globals, .global_count = mir->global_count, .flows = mir->flows };
+
+    // The pointers that functions read
+    GlobalPtrKey *keys = NULL;
+    size_t n_keys = 0, cap = 0;
+    bool *reads = calloc((size_t)n_bodies + 1, sizeof(bool));
+    size_t *first_key = malloc(((size_t)n_bodies + 1) * sizeof(size_t));
+    for (int i = 0; i < n_bodies; i++) {
+        CheckCtx cx = all;
+        cx.body = mir->bodies[i];
+        uint32_t n;
+        GlobalPtr *ptrs = find_global_ptrs(&cx, &n);
+        first_key[i] = n_keys;
+        for (uint32_t k = 0; k < n; k++) {
+            if (ptrs[k].in_union) continue;
+            if (n_keys == cap) {
+                cap = cap ? cap * 2 : 64;
+                keys = realloc(keys, cap * sizeof(GlobalPtrKey));
+            }
+            keys[n_keys++] = (GlobalPtrKey){ ptrs[k].symbol, ptrs[k].offset };
+            reads[i] = true;
+        }
+        free(ptrs);
+    }
+    first_key[n_bodies] = n_keys;
+    if (n_keys == 0) {
+        free(reads);
+        free(first_key);
+        return false;
+    }
+    GlobalPtrKey *body_keys = malloc(n_keys * sizeof(GlobalPtrKey));   // In body order
+    memcpy(body_keys, keys, n_keys * sizeof(GlobalPtrKey));
+    qsort(keys, n_keys, sizeof(GlobalPtrKey), compare_keys);
+    uint32_t count = 0;
+    for (size_t k = 0; k < n_keys; k++) {
+        if (count == 0 || compare_keys(&keys[k], &keys[count - 1]) != 0) keys[count++] = keys[k];
+    }
+    uint32_t w = (count + 63) / 64;
+    f->count = count;
+    f->words = w;
+    f->symbol = malloc(count * sizeof(InternedStr));
+    f->offset = malloc(count * sizeof(size_t));
+    for (uint32_t k = 0; k < count; k++) {
+        f->symbol[k] = keys[k].symbol;
+        f->offset[k] = keys[k].offset;
+    }
+    free(keys);
+    // The pointers each body has slots for: only facts about these need its dataflow
+    uint64_t *tracked = calloc((size_t)n_bodies * w + 1, sizeof(uint64_t));
+    for (int i = 0; i < n_bodies; i++) {
+        for (size_t k = first_key[i]; k < first_key[i + 1]; k++) {
+            uint32_t id = facts_find(f, body_keys[k].symbol, body_keys[k].offset);
+            if (id != NO_GLOBAL) bit_set(tracked + (size_t)i * w, id);
+        }
+    }
+    free(body_keys);
+    free(first_key);
+
+    bool whole = false;
+    for (int i = 0; i < n_bodies; i++) {
+        const MirBody *b = mir->bodies[i];
+        if (is_defined_body(b) && !b->is_static && strcmp(b->name, "main") == 0) whole = true;
+    }
+
+    // Calls by name
+    f->names = malloc(((size_t)n_bodies + 1) * sizeof(InternedStr));
+    f->name_body = malloc(((size_t)n_bodies + 1) * sizeof(int));
+    for (int i = 0; i < n_bodies; i++) {
+        const MirBody *b = mir->bodies[i];
+        if (is_defined_body(b) && !b->is_weak) f->names[f->n_names++] = b->name;
+    }
+    qsort(f->names, (size_t)f->n_names, sizeof(InternedStr), compare_ptr_ids);
+    for (int i = 0; i < n_bodies; i++) {
+        const MirBody *b = mir->bodies[i];
+        if (!is_defined_body(b) || b->is_weak) continue;
+        InternedStr *at = bsearch(&b->name, f->names, (size_t)f->n_names, sizeof(InternedStr), compare_ptr_ids);
+        f->name_body[at - f->names] = i;
+    }
+
+    // Functions outside the file that call none of its code
+    f->quiet = malloc(64 * sizeof(InternedStr));
+    int cap_quiet = 64;
+    for (int i = 0; i < n_bodies; i++) {
+        const MirBody *body = mir->bodies[i];
+        for (uint32_t b = 0; b < body->block_count; b++) {
+            for (int s = 0; s < body->blocks[b].stmt_count; s++) {
+                const MirStmt *st = &body->blocks[b].stmts[s];
+                if (st->kind != MIR_STMT_ASSIGN || st->assign.rhs.kind != MIR_RV_CALL) continue;
+                const MirRvalue *rhs = &st->assign.rhs;
+                if (rhs->call.is_indirect || facts_callee(f, rhs) >= 0) continue;
+                if (!calls_no_program_code(rhs)) continue;
+                if (f->n_quiet == cap_quiet) {
+                    cap_quiet *= 2;
+                    f->quiet = realloc(f->quiet, (size_t)cap_quiet * sizeof(InternedStr));
+                }
+                f->quiet[f->n_quiet++] = rhs->call.func_name;
+            }
+        }
+    }
+    qsort(f->quiet, (size_t)f->n_quiet, sizeof(InternedStr), compare_ptr_ids);
+
+    // Globals whose address is passed on, and functions whose address is taken
+    bool *escaped = calloc((size_t)mir->global_count + 1, sizeof(bool));
+    const char **addressed = NULL;
+    size_t n_addressed = 0, cap_addressed = 0;
+    #define ADD_ADDRESSED(name) do { \
+        if (n_addressed == cap_addressed) { \
+            cap_addressed = cap_addressed ? cap_addressed * 2 : 64; \
+            addressed = realloc(addressed, cap_addressed * sizeof(char *)); \
+        } \
+        addressed[n_addressed++] = (name); \
+    } while (0)
+    for (int i = 0; i < mir->global_count; i++) {
+        const HirGlobal *g = &mir->globals[i];
+        if (g->is_extern || (!g->is_static && !whole)) escaped[i] = true;
+        for (int k = 0; k < g->init_count; k++) {
+            if (g->inits[k].kind != HIR_INIT_ADDR) continue;
+            const HirGlobal *to = find_global(&all, g->inits[k].str_val);
+            if (to) escaped[to - mir->globals] = true;
+            else ADD_ADDRESSED(g->inits[k].str_val);
+        }
+    }
+    for (int i = 0; i < mir->alias_count; i++) {
+        const HirGlobal *to = find_global(&all, mir->aliases[i].target);
+        if (to) escaped[to - mir->globals] = true;
+        else ADD_ADDRESSED(mir->aliases[i].target);
+    }
+    BodyGlobalUse *use = calloc((size_t)n_bodies + 1, sizeof(BodyGlobalUse));
+    uint64_t *stores = calloc((size_t)n_bodies * w + 1, sizeof(uint64_t));   // Set to what may be null
+    for (int i = 0; i < n_bodies; i++) {
+        const MirBody *body = mir->bodies[i];
+        BodyGlobalUse *u = &use[i];
+        CheckCtx cx = all;
+        cx.body = body;
+        cx.escaped_globals = escaped;
+        int cap_callees = 0;
+        uint32_t n_events = 0, cap_events = 0;
+        u->first_event = malloc(((size_t)body->block_count + 1) * sizeof(uint32_t));
+        #define ADD_EVENT(k, a) do { \
+            if (n_events == cap_events) { \
+                cap_events = cap_events ? cap_events * 2 : 16; \
+                u->events = realloc(u->events, cap_events * sizeof(GlobalEvent)); \
+            } \
+            u->events[n_events++] = (GlobalEvent){ (k), (a) }; \
+        } while (0)
+        for (uint32_t b = 0; b < body->block_count; b++) {
+            u->first_event[b] = n_events;
+            for (int s = 0; s < body->blocks[b].stmt_count; s++) {
+                const MirStmt *st = &body->blocks[b].stmts[s];
+                if (st->kind != MIR_STMT_ASSIGN) continue;
+                forget_global_addresses(&cx, st);
+                const MirRvalue *rhs = &st->assign.rhs;
+                if (rhs->kind == MIR_RV_FUNC_ADDR) ADD_ADDRESSED(rhs->global_name);
+                if (rhs->kind == MIR_RV_CALL && !leaves_globals_alone(&cx, rhs)) {
+                    int callee = rhs->call.atomic_op ? -1 : facts_callee(f, rhs);
+                    if (callee >= 0) {
+                        int c = 0;
+                        while (c < u->n_callees && u->callees[c] != callee) c++;
+                        if (c == u->n_callees) {
+                            if (u->n_callees == cap_callees) {
+                                cap_callees = cap_callees ? cap_callees * 2 : 8;
+                                u->callees = realloc(u->callees, (size_t)cap_callees * sizeof(int));
+                            }
+                            u->callees[u->n_callees++] = callee;
+                        }
+                        ADD_EVENT(GEV_CALL, (uint32_t)c);
+                    } else if (!rhs->call.atomic_op && is_quiet_outside_call(f, rhs)) {
+                        u->stores_through = true;
+                        ADD_EVENT(GEV_THROUGH, 0);
+                    } else {
+                        u->calls_outside = true;
+                        if (rhs->call.atomic_op) u->stores_through = true;
+                        ADD_EVENT(GEV_OUTSIDE, 0);
+                    }
+                }
+                MirPlace lhs = st->assign.lhs;
+                if (lhs.deref && lhs.local < body->local_count) {
+                    InternedStr symbol = body->locals[lhs.local].global;
+                    const HirType *ty = mir_place_type(body, lhs);
+                    if (symbol) {
+                        size_t lo = lhs.field ? lhs.field->offset : 0;
+                        if (type_is_pointer(ty)) {
+                            uint32_t id = facts_find(f, symbol, lo);
+                            if (id != NO_GLOBAL) {
+                                u->needs_dataflow = true;
+                                ADD_EVENT(GEV_STORE, id);
+                            }
+                        } else {   // A whole struct, say: what it sets may be null
+                            size_t hi = lo + (ty ? ty->size : SIZE_MAX / 2);
+                            for (uint32_t id = facts_first(f, symbol); id < count && f->symbol[id] == symbol; id++) {
+                                if (f->offset[id] >= hi || lo >= f->offset[id] + 8) continue;
+                                bit_set(stores + (size_t)i * w, id);
+                                ADD_EVENT(GEV_STORE, id);
+                            }
+                        }
+                    } else if (!ty || ty->kind == HIR_TY_POINTER || ty->kind == HIR_TY_STRUCT || ty->kind == HIR_TY_ARRAY) {
+                        u->stores_through = true;
+                        ADD_EVENT(GEV_THROUGH, 0);
+                    }
+                }
+                if (stmt_is_noreturn(st)) ADD_EVENT(GEV_NORETURN, 0);
+            }
+        }
+        u->first_event[body->block_count] = n_events;
+        #undef ADD_EVENT
+        if (!is_defined_body(body)) u->needs_dataflow = false;
+    }
+    #undef ADD_ADDRESSED
+    free(reads);
+    if (n_addressed > 0) qsort(addressed, n_addressed, sizeof(char *), compare_names);
+
+    // The functions that may run first, and those that code outside the file may call. One
+    // that nothing calls counts as running first too: it is checked as if it were called.
+    f->is_root = calloc((size_t)n_bodies + 1, sizeof(bool));
+    bool *from_outside = calloc((size_t)n_bodies + 1, sizeof(bool)), *called = calloc((size_t)n_bodies + 1, sizeof(bool));
+    for (int i = 0; i < n_bodies; i++) {
+        for (int c = 0; c < use[i].n_callees; c++) {
+            if (use[i].callees[c] != i) called[use[i].callees[c]] = true;
+        }
+    }
+    for (int i = 0; i < n_bodies; i++) {
+        const MirBody *b = mir->bodies[i];
+        bool taken = n_addressed > 0 &&
+                     (bsearch(&b->name, addressed, n_addressed, sizeof(char *), compare_names) ||
+                      (b->link_name && bsearch(&b->link_name, addressed, n_addressed, sizeof(char *), compare_names)));
+        from_outside[i] = taken || b->is_weak || (!whole && !b->is_static);
+        f->is_root[i] = from_outside[i] || !called[i] || strcmp(b->name, "main") == 0 || b->is_constructor ||
+                        b->is_destructor;
+    }
+    free(called);
+    free(addressed);
+
+    f->escaped = calloc(w, sizeof(uint64_t));
+    for (uint32_t k = 0; k < count; k++) {
+        const HirGlobal *g = find_global(&all, f->symbol[k]);
+        if (!g || escaped[g - mir->globals]) bit_set(f->escaped, k);
+    }
+    free(escaped);
+
+    // From the most that may be known, down to what is. A body that sets global pointers runs
+    // its dataflow again only when what that depends on has changed.
+    size_t size = (size_t)n_bodies * w, n_edges = 0;
+    size_t *first_edge = malloc(((size_t)n_bodies + 1) * sizeof(size_t));
+    for (int i = 0; i < n_bodies; i++) {
+        first_edge[i] = n_edges;
+        n_edges += (size_t)use[i].n_callees;
+    }
+    first_edge[n_bodies] = n_edges;
+    f->outside = calloc(w, sizeof(uint64_t));
+    f->entry = malloc((size + 1) * sizeof(uint64_t));
+    f->may_null = calloc(size + 1, sizeof(uint64_t));
+    f->exit = malloc((size + 1) * sizeof(uint64_t));
+    #define ROW(set, i) ((set) + (size_t)(i) * w)
+    #define ONES(p, n) memset((p), 0xff, (size_t)(n) * w * sizeof(uint64_t))
+    ONES(f->exit, n_bodies);
+    for (int i = 0; i < n_bodies; i++) memset(ROW(f->entry, i), f->is_root[i] ? 0 : 0xff, w * sizeof(uint64_t));
+    uint64_t *calls = malloc((n_edges * w + 1) * sizeof(uint64_t));   // At the calls of each callee
+    ONES(calls, n_edges);
+    uint64_t *full_exit = malloc((size + 1) * sizeof(uint64_t)), *full_calls = malloc((n_edges * w + 1) * sizeof(uint64_t));
+    ONES(full_exit, n_bodies);
+    ONES(full_calls, n_edges);
+    uint64_t *static_stores = malloc((size + 1) * sizeof(uint64_t));
+    memcpy(static_stores, stores, size * sizeof(uint64_t));
+    uint64_t *tracked_all = tracked;
+    uint64_t *scratch = malloc((size + 1) * sizeof(uint64_t));
+    uint64_t *old = malloc((size + 1) * sizeof(uint64_t));
+    // What each dataflow ran with: its entry, its callees' may_null and exit, and outside
+    uint64_t *seen_entry = calloc(size + 1, sizeof(uint64_t)), *seen_outside = calloc(size + 1, sizeof(uint64_t));
+    uint64_t *seen_may_null = calloc(n_edges * w + 1, sizeof(uint64_t)), *seen_exit = calloc(n_edges * w + 1, sizeof(uint64_t));
+    bool *has_run = calloc((size_t)n_bodies + 1, sizeof(bool));
+    uint32_t max_blocks = 1;
+    for (int i = 0; i < n_bodies; i++) {
+        if (mir->bodies[i]->block_count > max_blocks) max_blocks = mir->bodies[i]->block_count;
+    }
+    uint64_t *in = malloc(((size_t)max_blocks * w + 1) * sizeof(uint64_t)), *cur = malloc((w + 1) * sizeof(uint64_t));
+    int max_callees = 0;
+    for (int i = 0; i < n_bodies; i++) {
+        if (use[i].n_callees > max_callees) max_callees = use[i].n_callees;
+    }
+    uint64_t *old_calls = malloc(((size_t)max_callees * w + 1) * sizeof(uint64_t));
+
+    // Callees before their callers, so that what a body leaves set reaches its callers at once
+    int *order = malloc(((size_t)n_bodies + 1) * sizeof(int)), n_order = 0;
+    {
+        int *stack = malloc(((size_t)n_bodies + 1) * 2 * sizeof(int)), top = 0;
+        bool *seen = calloc((size_t)n_bodies + 1, sizeof(bool));
+        for (int r = 0; r < n_bodies; r++) {
+            if (seen[r]) continue;
+            seen[r] = true;
+            stack[top++] = r;
+            stack[top++] = 0;
+            while (top > 0) {
+                int i = stack[top - 2], *next = &stack[top - 1];
+                if (*next < use[i].n_callees) {
+                    int c = use[i].callees[(*next)++];
+                    if (!seen[c]) {
+                        seen[c] = true;
+                        stack[top++] = c;
+                        stack[top++] = 0;
+                    }
+                    continue;
+                }
+                order[n_order++] = i;
+                top -= 2;
+            }
+        }
+        free(stack);
+        free(seen);
+    }
+
+    bool settled = false;
+    for (int round = 0; round < 64 && !settled; round++) {
+        memset(f->may_null, 0, size * sizeof(uint64_t));
+        spread_may_null(f, mir, use, from_outside, stores);
+
+        // The flow of facts through calls, which needs no dataflow of slots, until it settles
+        for (bool moved = true; moved;) {
+            moved = false;
+            for (int o = 0; o < n_order; o++) {
+                int i = order[o];
+                const MirBody *body = mir->bodies[i];
+                const BodyGlobalUse *u = &use[i];
+                if (!is_defined_body(body)) {
+                    memcpy(ROW(f->exit, i), ROW(f->entry, i), w * sizeof(uint64_t));   // Never runs here
+                    continue;
+                }
+                uint64_t *exit = ROW(f->exit, i), *at = calls + first_edge[i] * w;
+                memcpy(old, exit, w * sizeof(uint64_t));
+                memcpy(old_calls, at, (size_t)u->n_callees * w * sizeof(uint64_t));
+                ONES(exit, 1);
+                ONES(at, u->n_callees);
+                ONES(in, body->block_count);
+                memcpy(in, ROW(f->entry, i), w * sizeof(uint64_t));
+                for (bool again = true; again;) {
+                    again = false;
+                    for (uint32_t b = 0; b < body->block_count; b++) {
+                        memcpy(cur, in + (size_t)b * w, w * sizeof(uint64_t));
+                        bool ends = false;
+                        for (uint32_t e = u->first_event[b]; e < u->first_event[b + 1] && !ends; e++) {
+                            GlobalEvent ev = u->events[e];
+                            switch (ev.kind) {
+                                case GEV_CALL: {
+                                    int callee = u->callees[ev.arg];
+                                    for (uint32_t k = 0; k < w; k++) {
+                                        at[(size_t)ev.arg * w + k] &= cur[k];
+                                        cur[k] = (cur[k] & ~ROW(f->may_null, callee)[k]) | ROW(f->exit, callee)[k];
+                                    }
+                                    break;
+                                }
+                                case GEV_OUTSIDE: for (uint32_t k = 0; k < w; k++) cur[k] &= ~f->outside[k]; break;
+                                case GEV_THROUGH: for (uint32_t k = 0; k < w; k++) cur[k] &= ~f->escaped[k]; break;
+                                case GEV_STORE: cur[ev.arg >> 6] &= ~((uint64_t)1 << (ev.arg & 63)); break;
+                                case GEV_NORETURN: ends = true; break;
+                            }
+                        }
+                        if (ends) continue;
+                        const MirTerminator *end = &body->blocks[b].terminator;
+                        MirBlockId succs[2];
+                        int n_succs = 0;
+                        if (end->kind == MIR_TERM_RETURN) {
+                            for (uint32_t k = 0; k < w; k++) exit[k] &= cur[k];
+                        } else if (end->kind == MIR_TERM_GOTO) {
+                            succs[n_succs++] = end->goto_target;
+                        } else if (end->kind == MIR_TERM_SWITCH_INT) {
+                            succs[n_succs++] = end->switch_int.then_bb;
+                            succs[n_succs++] = end->switch_int.else_bb;
+                        }
+                        for (int k2 = 0; k2 < n_succs; k2++) {
+                            uint64_t *to = in + (size_t)succs[k2] * w;
+                            for (uint32_t k = 0; k < w; k++) {
+                                if (to[k] & ~cur[k]) {
+                                    to[k] &= cur[k];
+                                    again = again || succs[k2] <= b;
+                                }
+                            }
+                        }
+                    }
+                }
+                if (u->needs_dataflow) {   // Its dataflow knows better about what it tracks
+                    const uint64_t *mine = ROW(tracked_all, i);
+                    for (uint32_t k = 0; k < w; k++) {
+                        exit[k] = (ROW(full_exit, i)[k] & mine[k]) | (exit[k] & ~mine[k]);
+                        for (int c = 0; c < u->n_callees; c++) {
+                            size_t x = (size_t)c * w + k;
+                            at[x] = (full_calls[first_edge[i] * w + x] & mine[k]) | (at[x] & ~mine[k]);
+                        }
+                    }
+                }
+                if (memcmp(old, exit, w * sizeof(uint64_t)) != 0 ||
+                    memcmp(old_calls, at, (size_t)u->n_callees * w * sizeof(uint64_t)) != 0) moved = true;
+            }
+            memcpy(old, f->entry, size * sizeof(uint64_t));
+            for (int i = 0; i < n_bodies; i++) memset(ROW(f->entry, i), f->is_root[i] ? 0 : 0xff, w * sizeof(uint64_t));
+            for (int i = 0; i < n_bodies; i++) {
+                for (int c = 0; c < use[i].n_callees; c++) {
+                    uint64_t *to = ROW(f->entry, use[i].callees[c]);
+                    for (uint32_t k = 0; k < w; k++) to[k] &= calls[(first_edge[i] + (size_t)c) * w + k];
+                }
+            }
+            if (memcmp(old, f->entry, size * sizeof(uint64_t)) != 0) moved = true;
+        }
+
+        // Then the dataflow of the bodies that set global pointers, if what it depends on changed
+        bool ran = false;
+        for (int o = 0; o < n_order; o++) {
+            int i = order[o];
+            const BodyGlobalUse *u = &use[i];
+            if (!u->needs_dataflow) continue;
+            const uint64_t *mine = ROW(tracked_all, i);
+            bool stale = !has_run[i] || rows_differ(ROW(seen_entry, i), ROW(f->entry, i), mine, w) ||
+                         (u->calls_outside && rows_differ(ROW(seen_outside, i), f->outside, mine, w));
+            for (int c = 0; c < u->n_callees && !stale; c++) {
+                size_t x = (first_edge[i] + (size_t)c) * w;
+                stale = rows_differ(seen_may_null + x, ROW(f->may_null, u->callees[c]), mine, w) ||
+                        rows_differ(seen_exit + x, ROW(f->exit, u->callees[c]), mine, w);
+            }
+            if (!stale) continue;
+            memcpy(ROW(seen_entry, i), ROW(f->entry, i), w * sizeof(uint64_t));
+            memcpy(ROW(seen_outside, i), f->outside, w * sizeof(uint64_t));
+            for (int c = 0; c < u->n_callees; c++) {
+                size_t x = (first_edge[i] + (size_t)c) * w;
+                memcpy(seen_may_null + x, ROW(f->may_null, u->callees[c]), w * sizeof(uint64_t));
+                memcpy(seen_exit + x, ROW(f->exit, u->callees[c]), w * sizeof(uint64_t));
+            }
+            has_run[i] = true;
+            ran = true;
+            for (int c = 0; c < u->n_callees; c++) ONES(ROW(scratch, u->callees[c]), 1);
+            memcpy(ROW(stores, i), ROW(static_stores, i), w * sizeof(uint64_t));
+            ONES(ROW(full_exit, i), 1);
+            GlobalSummary one = { .stores = ROW(stores, i), .entry = scratch, .exit = ROW(full_exit, i) };
+            mir_check_body(mir, mir->bodies[i], diag, never_null, NULL, f, i, &one);
+            for (int c = 0; c < u->n_callees; c++) {
+                memcpy(full_calls + (first_edge[i] + (size_t)c) * w, ROW(scratch, u->callees[c]), w * sizeof(uint64_t));
+            }
+            // What it leaves set, for its callers that run after it
+            uint64_t *exit = ROW(f->exit, i);
+            for (uint32_t k = 0; k < w; k++) exit[k] = (ROW(full_exit, i)[k] & mine[k]) | (exit[k] & ~mine[k]);
+        }
+        settled = !ran;
+    }
+    #undef ROW
+    #undef ONES
+    if (!settled) {   // Then know nothing, as without these facts
+        memset(f->entry, 0, size * sizeof(uint64_t));
+        memset(f->exit, 0, size * sizeof(uint64_t));
+        memset(f->may_null, 0xff, size * sizeof(uint64_t));
+        memset(f->outside, 0xff, w * sizeof(uint64_t));
+        memset(f->escaped, 0xff, w * sizeof(uint64_t));
+    }
+    free(first_edge);
+    free(calls);
+    free(full_exit);
+    free(full_calls);
+    free(static_stores);
+    free(scratch);
+    free(old);
+    free(seen_entry);
+    free(seen_outside);
+    free(seen_may_null);
+    free(seen_exit);
+    free(has_run);
+    free(in);
+    free(cur);
+    free(old_calls);
+    free(order);
+    free(stores);
+    free(from_outside);
+    free(tracked);
+    for (int i = 0; i < n_bodies; i++) {
+        free(use[i].callees);
+        free(use[i].events);
+        free(use[i].first_event);
+    }
+    free(use);
+    return true;
+}
+
+static void free_global_facts(GlobalFacts *f) {
+    free(f->symbol);
+    free(f->offset);
+    free(f->escaped);
+    free(f->outside);
+    free(f->entry);
+    free(f->may_null);
+    free(f->exit);
+    free(f->names);
+    free(f->name_body);
+    free(f->quiet);
+    free(f->is_root);
+}
+
 void mir_check_safety(const MirModule *mir, DiagEngine *diag) {
     NeverNull never_null = find_never_null(mir, diag);
+    GlobalFacts facts;
+    bool has_facts = find_global_facts(mir, diag, &never_null, &facts);
     for (int i = 0; i < mir->body_count; i++) {
         const MirBody *body = mir->bodies[i];
         if (body->is_noreturn && body->block_count > 0 && body->blocks[0].terminator.kind != MIR_TERM_NONE &&
@@ -6383,8 +7244,9 @@ void mir_check_safety(const MirModule *mir, DiagEngine *diag) {
             snprintf(msg, sizeof(msg), "`%s` is declared `noreturn`, but it may return", body->name);
             diag_emit(diag, DIAG_ERROR, body->span, msg, "null checks that call it rely on this");
         }
-        mir_check_body(mir, body, diag, &never_null, NULL);
+        mir_check_body(mir, body, diag, &never_null, NULL, has_facts ? &facts : NULL, i, NULL);
     }
+    if (has_facts) free_global_facts(&facts);
     free(never_null.first);
     free(never_null.offset);
     free(never_null.is_set);

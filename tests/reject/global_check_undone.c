@@ -10,15 +10,20 @@
 // expect-error: dereference of `in_union.p`, which may be null
 // expect-error: dereference of `between`, which may be null
 // expect-error: call through `after_itself`, which may be null
-// A null check of a global pointer ends when something may have changed the pointer.
+// A null check of a global pointer ends when something may have changed the pointer: a
+// function that may set it to null, a store through a pointer that may point to it (its
+// address is taken), or a call through a pointer to a function that may.
 #include <stdlib.h>
 #include <string.h>
 struct S { int *p, *q; };
 int *after_call, *after_store, *after_alias, *wrong_branch, *one_path, *in_loop, *between;
+int **alias_of = &after_alias;
 struct S after_struct, other_member, after_memset;
 union U { int *p; long n; } in_union;
 void (*after_itself)(void);
-void unknown(void);
+void unknown(void) { after_call = in_loop = between = NULL; }
+static void clear_itself(void) { after_itself = NULL; }
+void (*clears_itself)(void) = clear_itself;
 
 int a(void) { if (!after_call) return 0; unknown(); return *after_call; }
 int b(int *p, int c) { if (!after_store) return 0; if (c) p = NULL; after_store = p; return *after_store; }
