@@ -2331,6 +2331,16 @@ static void slot_give_to(const CheckCtx *cx, SlotInfo *slots, uint32_t from, uin
     slots[from].target_local = to;
 }
 
+// Whether `lhs` is in the memory that `value` owns: `p->next = p`, or through a pointer
+// computed from `p`
+static bool stores_into_itself(const SlotTable *t, const SlotInfo *slots, MirPlace lhs, MirOperand value) {
+    if (!lhs.deref || value.kind != MIR_OP_COPY) return false;
+    uint32_t base = slot_of_place(t, (MirPlace){ .local = lhs.local });
+    uint32_t owner = slot_of_place(t, value.place);
+    if (base == NO_SLOT || owner == NO_SLOT || slots[owner].prov != PROV_HEAP) return false;
+    return base == owner || (slots[base].prov == PROV_HEAP_BORROW && slots[base].target_local == owner);
+}
+
 // Moving a value out of `op`: a heap pointer, or every heap pointer field of a struct
 static void check_move_operand(const CheckCtx *cx, SlotInfo *slots, MirOperand op, Span span) {
     if (op.kind != MIR_OP_COPY) return;
@@ -2554,6 +2564,10 @@ static const struct { const char *name; int returned; } borrowing_libc[] = {
     { "asctime_r", 1 }, { "ctime_r", 1 }, { "gmtime_r", 1 }, { "localtime_r", 1 },
     { "inet_ntop", 2 }, { "inet_pton", -1 }, { "mbstowcs", -1 }, { "wcstombs", -1 },
     { "frexp", -1 }, { "modf", -1 },
+    // Handles and static data, which do not point into the names they are given
+    { "opendir", -1 }, { "popen", -1 }, { "dlopen", -1 }, { "dlsym", -1 }, { "setlocale", -1 },
+    { "getpwnam", -1 }, { "getgrnam", -1 }, { "gethostbyname", -1 }, { "ttyname", -1 },
+    { "mkstemp", -1 }, { "mkdtemp", 0 },
 };
 
 static const ResultFlow *find_flow(const ResultFlows *flows, const MirRvalue *call) {
@@ -2960,8 +2974,11 @@ static void transfer_stmt(const CheckCtx *cx, SlotInfo *slots, const MirStmt *st
     }
     uint32_t dst = slot_of_place(t, lhs);
     if (dst == NO_SLOT) {
-        // Storing through `*p` / `p->f` hands ownership to memory we do not track
-        if (rhs.kind == MIR_RV_USE) check_move_operand(cx, slots, rhs.use, span);
+        // Storing through `*p` / `p->f` hands ownership to memory we do not track, but for
+        // the memory it points into, as in `node->next = node`: that does not outlive itself
+        if (rhs.kind == MIR_RV_USE && !stores_into_itself(t, slots, lhs, rhs.use)) {
+            check_move_operand(cx, slots, rhs.use, span);
+        }
         return;
     }
 
@@ -4363,6 +4380,9 @@ static GlobalPtr *find_global_ptrs(const CheckCtx *cx, uint32_t *count) {
 typedef struct {
     uint32_t slot;
     bool nonnull_if_true;   // Non-null on the `then` edge (otherwise on the `else` edge)
+    // 1 + the slot whose memory `slot = realloc(p, n)` took in the same block, which is
+    // still `p`'s where the result is null; else 0
+    uint32_t realloc_from;
 } NullTest;
 
 static bool stmt_is_noreturn(const MirStmt *st) {
@@ -4431,6 +4451,20 @@ static void collect_null_tests(const CheckCtx *cx, const MirBasicBlock *bb,
                     collect_null_tests(cx, bb, rv.unary.operand, i, !polarity, out, n, depth + 1);
                 }
                 break;
+            case MIR_RV_CALL: {
+                // `q = realloc(p, n)`, with `p` not set again before the test
+                if (rv.call.is_indirect || strcmp(rv.call.func_name, "realloc") != 0 || rv.call.arg_count != 2 ||
+                    rv.call.args[0].kind != MIR_OP_COPY) break;
+                uint32_t from = slot_of_place(t, rv.call.args[0].place);
+                if (from == NO_SLOT || from == s || slot_assigned_in(body, t, bb, from, i + 1, bb->stmt_count)) break;
+                for (int k = *n - 1; k >= 0; k--) {
+                    if (out[k].slot == s) {
+                        out[k].realloc_from = from + 1;
+                        break;
+                    }
+                }
+                break;
+            }
             case MIR_RV_BINARY: {
                 bool ne = rv.binary.op == TOKEN_BANG_EQUAL;
                 if (!ne && rv.binary.op != TOKEN_EQUAL_EQUAL) break;
@@ -4490,6 +4524,14 @@ static bool apply_null_tests(const CheckCtx *cx, SlotInfo *slots, const NullTest
             si->null_fn = NULL;
             si->null_ptr = 0;
             si->null_src = tests[k].slot;
+            // `realloc` failed: the pointer it was given still owns the memory
+            uint32_t from = tests[k].realloc_from;
+            if (from && slots[from - 1].state == STATE_MOVED) {
+                SlotInfo *old = &slots[from - 1];
+                old->state = STATE_INIT;
+                old->prov = PROV_HEAP;
+                old->move_span = 0;
+            }
         }
     }
     return is_taken;
@@ -5162,6 +5204,12 @@ static uint64_t derived_transfer(const StoreCtx *sc, uint64_t *of, const MirStmt
     }
     uint32_t dst = slot_of_place(sc->t, st->assign.lhs);
     if (!type_is_pointer(mir_place_type(sc->body, st->assign.lhs))) return taken;
+    if (dst == NO_SLOT && st->assign.lhs.deref) {
+        // Into the memory it points into, as in `ret->weight = (double *)(ret + 1)`: that memory
+        // does not outlive itself, so its owner keeps it
+        uint32_t base = slot_of_place(sc->t, (MirPlace){ .local = st->assign.lhs.local });
+        if (base != NO_SLOT) value &= ~(of[base] | owner_bit(sc, base, first));
+    }
     if (dst == NO_SLOT) return taken | value;
     copy_derived(sc, of, dst, n == 1 && !sc->sources[0].is_derived ? sc->sources[0].slot : NO_SLOT, value, first);
     return taken;
@@ -6629,8 +6677,11 @@ static void drop_transfer_stmt(DropCtx *dc, OwnershipState *own, MirStmt stmt) {
     // 5. Assignment to a pointer local or pointer field (`dst = ...`)
     uint32_t dst = slot_of_place(t, lhs);
     if (dst == NO_SLOT) {
-        // Storing through `*p` / `p->f` hands ownership to memory we do not track
-        if (rhs.kind == MIR_RV_USE) own_move_operand(dc, own, rhs.use);
+        // Storing through `*p` / `p->f` hands ownership to memory we do not track, but for
+        // `p->next = p`, which does not outlive itself
+        bool into_itself = lhs.deref && rhs.kind == MIR_RV_USE && rhs.use.kind == MIR_OP_COPY &&
+                           slot_of_place(t, rhs.use.place) == slot_of_place(t, (MirPlace){ .local = lhs.local });
+        if (rhs.kind == MIR_RV_USE && !into_itself) own_move_operand(dc, own, rhs.use);
         return;
     }
     if (is_malloc_call(rhs)) {
