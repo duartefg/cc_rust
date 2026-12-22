@@ -6796,6 +6796,9 @@ typedef struct {
     // anything until it changes. In `p = n > 0 ? get(n) : NULL;`, setting `p` to null where
     // `n` is not above 0 keeps "`n` above 0 implies `p`" true, which the join then keeps.
     uint32_t never;
+    // Bit `a`: what entry `a` implies also holds when it is below 0, so `n != 0` is enough, as in
+    // `if (!p) n = 0; while (n--) use(p);`. Not where it was only known not to be above 0.
+    uint32_t nz_ok;
 } NullLinks;
 
 // Entries that are never true imply anything
@@ -6944,9 +6947,12 @@ static bool apply_zero_tests(const LinkedSlots *ls, NullLinks *links, SlotInfo *
         if (f == FACT_ZERO || f == FACT_NONPOS) {
             links->implies[a] = UINT32_MAX;
             links->never |= (uint32_t)1 << a;
+            if (f == FACT_ZERO) links->nz_ok |= (uint32_t)1 << a;
+            else links->nz_ok &= ~((uint32_t)1 << a);
             continue;
         }
-        if (f != FACT_POS && !(f == FACT_NONZERO && (ls->nonneg >> a & 1))) continue;
+        bool nonzero_will_do = (ls->nonneg >> a & 1) || (links->nz_ok >> a & 1);
+        if (f != FACT_POS && !(f == FACT_NONZERO && nonzero_will_do)) continue;
         if (links->never >> a & 1) return false;
         for (int b = 0; b < ls->count; b++) {
             links->implies[b] |= (uint32_t)1 << a;
@@ -7024,6 +7030,7 @@ static void links_transfer_inner(const LinkedSlots *ls, NullLinks *links, const 
             bool is_pos = (ls->nonneg >> x & 1) ? c != 0 : c > 0;
             links->implies[x] = is_pos ? bit : UINT32_MAX;
             if (!is_pos) links->never |= bit;
+            links->nz_ok = c >= 0 ? links->nz_ok | bit : links->nz_ok & ~bit;
             if (is_pos) {
                 for (int a = 0; a < ls->count; a++) links->implies[a] |= bit;
                 links_from_state(ls, links, after);   // The pointers set here, as `t` in `t && ...`
@@ -7038,7 +7045,7 @@ static void links_transfer_inner(const LinkedSlots *ls, NullLinks *links, const 
             MirOperand ops[2];
             int n_ops = nonzero_operands(ls->body, ls->slot[x], &st->assign.rhs, ops);
             uint32_t keep = 0;
-            bool is_self = false;
+            bool is_self = false, nz_ok = true;
             bool keeps_sign = false;
             if (st->assign.rhs.kind == MIR_RV_CAST) {
                 const HirType *from = st->assign.rhs.cast_from.type, *to = ls->body->locals[ls->slot[x]].type;
@@ -7049,10 +7056,13 @@ static void links_transfer_inner(const LinkedSlots *ls, NullLinks *links, const 
                 uint32_t s = slot_of_place(t, ops[k].place);
                 int y = linked_index(ls, s);
                 if (y < 0 || !(keeps_sign || (ls->nonneg >> y & 1))) continue;
+                // If it is not 0, nor are these operands: what they imply holds where they do
+                nz_ok = nz_ok && (links->nz_ok >> y & 1);
                 if (y == x) is_self = true;
                 else keep |= (links->implies[y] & ~bit) | (uint32_t)1 << y;
             }
             links->implies[x] = (is_self ? links->implies[x] : 0) | keep | bit;
+            links->nz_ok = nz_ok ? links->nz_ok | bit : links->nz_ok & ~bit;
             links_from_state(ls, links, after);
             return;
         }
@@ -7065,6 +7075,8 @@ static void links_transfer_inner(const LinkedSlots *ls, NullLinks *links, const 
     uint32_t bit = (uint32_t)1 << x;
     if (y >= 0) links->implies[x] = links->implies[y] | (uint32_t)1 << y;
     else links->implies[x] = 0;
+    bool nz_ok = y < 0 || (links->nz_ok >> y & 1);
+    links->nz_ok = nz_ok ? links->nz_ok | bit : links->nz_ok & ~bit;
     for (int a = 0; a < ls->count; a++) {
         bool is_linked = a == y || (y >= 0 && (links->implies[a] >> y & 1));
         if (a != x) links->implies[a] = is_linked ? links->implies[a] | bit : links->implies[a] & ~bit;
@@ -7138,6 +7150,10 @@ static bool links_on_edge(const LinkedSlots *ls, const NullLinks *links, SlotInf
     }
     if (dst_in->never & ~to.never) {
         dst_in->never &= to.never;
+        changed = true;
+    }
+    if (dst_in->nz_ok & ~to.nz_ok) {
+        dst_in->nz_ok &= to.nz_ok;
         changed = true;
     }
     return changed;
@@ -7312,6 +7328,7 @@ static void mir_check_body(const MirModule *mir, const MirBody *body, DiagEngine
     NullLinks *links_in = linked.count ? xmalloc(n_blocks * sizeof(NullLinks)) : NULL, links = {0};
     if (links_in) {
         memset(links_in, 0xff, n_blocks * sizeof(NullLinks));
+        links.nz_ok = UINT32_MAX;   // Nothing is implied yet
         links_in[0] = links;
     }
     // Each block's state at its start. What leaves a block goes into its successors' at once,
@@ -7347,21 +7364,32 @@ static void mir_check_body(const MirModule *mir, const MirBody *body, DiagEngine
         }
     }
 
-    // Iterate forward dataflow until fixed point across all loops & branches
+    // Iterate forward dataflow until fixed point across all loops & branches. Only blocks that a
+    // path reaches are followed: a `case` body may come before the test that leads to it, and
+    // running its assignments on no state at all would set some slots, say `p` to maybe null,
+    // while the others stay unreachable, and joins never take that back.
+    bool *reached = xcalloc(n_blocks + 1, sizeof(bool));
+    reached[0] = true;
     bool changed = true;
     while (changed) {
         changed = false;
 
         for (uint32_t b = 0; b < n_blocks; b++) {
+            if (!reached[b]) continue;
             memcpy(cur, in_state + (size_t)b * n_slots, n_slots * sizeof(SlotInfo));
 
             const MirBasicBlock *bb = &body->blocks[b];
             if (links_in) links = links_in[b];
-            for (int s = 0; s < bb->stmt_count; s++) {
+            bool ends = false;   // Nothing after `exit(1)` runs
+            for (int s = 0; s < bb->stmt_count && !ends; s++) {
                 transfer_with_globals(&cx, cur, &bb->stmts[s]);
                 if (links_in) links_transfer(&linked, &links, &table, cur, &bb->stmts[s]);
-                if (stmt_is_noreturn(&bb->stmts[s])) memset(cur, 0, n_slots * sizeof(SlotInfo));
+                if (stmt_is_noreturn(&bb->stmts[s])) {
+                    memset(cur, 0, n_slots * sizeof(SlotInfo));
+                    ends = true;
+                }
             }
+            if (ends) continue;
 
             // Propagate the state at the end of the block into its successors
             MirBlockId succs[2];
@@ -7387,6 +7415,10 @@ static void mir_check_body(const MirModule *mir, const MirBody *body, DiagEngine
                     changed = true;
                 }
                 if (dead) continue;   // Its test contradicts what holds on every path to it
+                if (!reached[dst]) {
+                    reached[dst] = true;
+                    changed = true;
+                }
                 for (uint32_t l = 0; l < n_slots; l++) {
                     if (memcmp(&edge[l], &in_state[(size_t)dst * n_slots + l], sizeof(SlotInfo)) == 0) continue;   // Most of them
                     SlotInfo joined = join_slot(in_state[(size_t)dst * n_slots + l], edge[l]);
@@ -7417,6 +7449,7 @@ static void mir_check_body(const MirModule *mir, const MirBody *body, DiagEngine
         free(ztests);
         free(n_ztests);
         free(links_in);
+        free(reached);
         free(global_ptrs);
         slot_table_free(&table);
         return;
@@ -7436,6 +7469,7 @@ static void mir_check_body(const MirModule *mir, const MirBody *body, DiagEngine
     free(ztests);
     free(n_ztests);
     free(links_in);
+    free(reached);
     free(global_ptrs);
     slot_table_free(&table);
 }
