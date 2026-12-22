@@ -36,6 +36,8 @@ typedef struct {
     ArenaVec computed_gotos;     // JumpPoint, each `goto *p` (with no label)
     MirLocalId computed_target;  // The local that each `goto *p` sets to `p`
     bool has_computed_target;
+    HirType *wide_types[3];      // `unsigned long`, `long` and `int`, for the halves of an `__int128`
+    HirField *wide_fields[3];    // Its low half, and its high half as unsigned or signed
 } MirBuilder;
 
 // Where a `goto` or label is: the locals in scope there tell which ones a jump leaves
@@ -262,7 +264,7 @@ static bool arg_takes_ownership(const MirRvalue *rhs, int a) {
 // pointer of `p++` or `++p`, but it is only borrowed: `p` stays in charge.
 static MirOperand copy_assigned_value(MirBuilder *b, const HirExpr *expr, MirPlace target) {
     MirOperand value = { .kind = MIR_OP_COPY, .type = expr->type, .place = target };
-    bool is_number = hir_is_integer(expr->type) || expr->type->kind == HIR_TY_FLOAT ||
+    bool is_number = hir_is_integer(expr->type) || expr->type->kind == HIR_TY_INT128 || expr->type->kind == HIR_TY_FLOAT ||
                      expr->type->kind == HIR_TY_DOUBLE;
     if (expr->assign.is_unused || !(is_number || expr->assign.is_step)) return value;
     MirLocalId copy = mir_new_temp(b, expr->type, expr->span);
@@ -333,6 +335,220 @@ static MirOperand negate(MirBuilder *b, MirOperand x, Span span) {
     return new_value(b, x.type, (MirRvalue){ .kind = MIR_RV_UNARY, .unary = { .op = TOKEN_MINUS, .operand = x } }, span);
 }
 
+// ---- 128-bit integers ----
+// An `__int128` is 16 bytes in memory, the low half first, and is copied and passed as a
+// struct of two `unsigned long`s would be, which is how the ABI passes it. Arithmetic is
+// on the halves; multiplication, division, shifts and conversions to and from floating
+// point call libgcc's helpers, as gcc does.
+
+static bool is_wide(const HirType *t) {
+    return t && t->kind == HIR_TY_INT128;
+}
+
+static HirType *wide_type(MirBuilder *b, int k) {   // 0: `unsigned long`, 1: `long`, 2: `int`
+    if (!b->wide_types[k]) {
+        HirType *t = ARENA_NEW(b->arena, HirType);
+        t->kind = k == 2 ? HIR_TY_INT : HIR_TY_LONG;
+        t->size = t->align = k == 2 ? 4 : 8;
+        t->is_unsigned = k == 0;
+        b->wide_types[k] = t;
+    }
+    return b->wide_types[k];
+}
+
+// Half `k` of `v`: the low one (0), always unsigned, or the high one (1), seen as signed
+// when `is_signed`
+static MirOperand wide_half(MirBuilder *b, MirOperand v, int k, bool is_signed, Span span) {
+    HirType *ty = wide_type(b, k == 1 && is_signed ? 1 : 0);
+    if (v.kind == MIR_OP_CONST_INT) {
+        // A constant is a 64-bit value of the type it was converted from: here, signed
+        long long half = k == 0 ? v.int_val : v.int_val < 0 && !v.type->is_unsigned ? -1 : 0;
+        return (MirOperand){ .kind = MIR_OP_CONST_INT, .type = ty, .int_val = half };
+    }
+    if (v.kind != MIR_OP_COPY) v = new_value(b, v.type, (MirRvalue){ .kind = MIR_RV_USE, .use = v }, span);
+    int f = k == 0 ? 0 : is_signed ? 2 : 1;
+    if (!b->wide_fields[f]) {
+        HirField *field = ARENA_NEW(b->arena, HirField);
+        field->name = k == 0 ? "lo" : "hi";
+        field->type = ty;
+        field->offset = k == 0 ? 0 : 8;
+        b->wide_fields[f] = field;
+    }
+    MirPlace p = v.place;
+    if (p.field) {
+        HirField *combined = ARENA_NEW(b->arena, HirField);
+        *combined = *b->wide_fields[f];
+        combined->offset += p.field->offset;
+        p.field = combined;
+    } else {
+        p.field = b->wide_fields[f];
+    }
+    return (MirOperand){ .kind = MIR_OP_COPY, .type = ty, .place = p };
+}
+
+static MirOperand make_wide(MirBuilder *b, HirType *ty, MirOperand lo, MirOperand hi, Span span) {
+    MirOperand whole = { .kind = MIR_OP_COPY, .type = ty, .place = { .local = mir_new_temp(b, ty, span) } };
+    MirOperand parts[2] = { lo, hi };
+    for (int k = 0; k < 2; k++) {
+        mir_push_stmt(b, (MirStmt){
+            .kind = MIR_STMT_ASSIGN,
+            .span = span,
+            .assign = { .lhs = wide_half(b, whole, k, false, span).place,
+                        .rhs = { .kind = MIR_RV_USE, .use = parts[k] } }
+        });
+    }
+    return whole;
+}
+
+static MirOperand half_op(MirBuilder *b, TokenType op, MirOperand x, MirOperand y, HirType *ty, Span span) {
+    return new_value(b, ty, (MirRvalue){ .kind = MIR_RV_BINARY, .binary = { .op = op, .lhs = x, .rhs = y } }, span);
+}
+
+static MirOperand half_cast(MirBuilder *b, MirOperand v, HirType *to, Span span) {
+    if (v.kind == MIR_OP_CONST_INT && hir_is_integer(to)) {
+        v.type = to;
+        return v;
+    }
+    return new_value(b, to, (MirRvalue){ .kind = MIR_RV_CAST, .cast_from = v }, span);
+}
+
+// A call of libgcc's `name`, which returns a `ret`
+static MirOperand wide_libcall(MirBuilder *b, const char *name, HirType *ret, MirOperand *args, int n, Span span) {
+    MirOperand *copy = ARENA_ARRAY(b->arena, MirOperand, (size_t)n);
+    memcpy(copy, args, (size_t)n * sizeof(MirOperand));
+    return new_value(b, ret, (MirRvalue){
+        .kind = MIR_RV_CALL,
+        .call = { .func_name = intern_cstr(b->interner, name), .args = copy, .arg_count = n,
+                  .fixed_arg_count = n, .result_type = ret }
+    }, span);
+}
+
+static MirOperand convert_value(MirBuilder *b, MirOperand v, HirType *to, Span span);
+
+// Converts `v` to or from an `__int128`
+static MirOperand convert_wide(MirBuilder *b, MirOperand v, HirType *to, Span span) {
+    bool from_wide = is_wide(v.type), to_wide = is_wide(to);
+    bool is_fp = to->kind == HIR_TY_FLOAT || to->kind == HIR_TY_DOUBLE ||
+                 v.type->kind == HIR_TY_FLOAT || v.type->kind == HIR_TY_DOUBLE;
+    if (from_wide && to_wide) {
+        if (v.type->is_unsigned == to->is_unsigned) return v;
+        return make_wide(b, to, wide_half(b, v, 0, false, span), wide_half(b, v, 1, false, span), span);
+    }
+    if (is_fp) {
+        // `__floattidf`, `__floatuntisf`, `__fixdfti`, `__fixunssfti`, ...
+        const HirType *fp = from_wide ? to : v.type, *wide = from_wide ? v.type : to;
+        char name[24];
+        snprintf(name, sizeof(name), from_wide ? "__float%sti%cf" : "__fix%s%cfti",
+                 !wide->is_unsigned ? "" : from_wide ? "un" : "uns", fp->kind == HIR_TY_FLOAT ? 's' : 'd');
+        return wide_libcall(b, name, to, &v, 1, span);
+    }
+    if (from_wide) {
+        MirOperand lo = wide_half(b, v, 0, false, span);
+        if (to->kind == HIR_TY_BOOL) {
+            MirOperand any = half_op(b, TOKEN_PIPE, lo, wide_half(b, v, 1, false, span), wide_type(b, 0), span);
+            return convert_value(b, any, to, span);
+        }
+        return convert_value(b, lo, to, span);
+    }
+    // A narrower integer: its value, extended by its sign or by zeros
+    if (v.kind == MIR_OP_CONST_INT) {
+        MirOperand c = v;
+        if (v.type->is_unsigned && v.type->size < 8) c.int_val = (long long)((unsigned long long)v.int_val & ((1ULL << (8 * v.type->size)) - 1));
+        long long hi = !v.type->is_unsigned && v.int_val < 0 ? -1 : 0;
+        return make_wide(b, to, (MirOperand){ .kind = MIR_OP_CONST_INT, .type = wide_type(b, 0), .int_val = c.int_val },
+                         (MirOperand){ .kind = MIR_OP_CONST_INT, .type = wide_type(b, 0), .int_val = hi }, span);
+    }
+    bool is_signed = !v.type->is_unsigned && v.type->kind != HIR_TY_BOOL && v.type->kind != HIR_TY_POINTER;
+    MirOperand lo = half_cast(b, v, wide_type(b, is_signed ? 1 : 0), span);
+    MirOperand hi = is_signed
+        ? half_op(b, TOKEN_RSHIFT, lo, (MirOperand){ .kind = MIR_OP_CONST_INT, .type = wide_type(b, 2), .int_val = 63 },
+                  wide_type(b, 1), span)
+        : (MirOperand){ .kind = MIR_OP_CONST_INT, .type = wide_type(b, 0), .int_val = 0 };
+    return make_wide(b, to, half_cast(b, lo, wide_type(b, 0), span), half_cast(b, hi, wide_type(b, 0), span), span);
+}
+
+// `x op y` where `x` or `y` is an `__int128`: of type `ty`, the `__int128` both have, or
+// `int` for a comparison. For a shift, `y` is the count.
+static MirOperand lower_wide_binary(MirBuilder *b, TokenType op, MirOperand x, MirOperand y, HirType *ty, Span span) {
+    HirType *u64 = wide_type(b, 0), *i64 = wide_type(b, 1);
+    if (op == TOKEN_LSHIFT || op == TOKEN_RSHIFT) {
+        MirOperand count = is_wide(y.type) ? wide_half(b, y, 0, false, span) : convert_value(b, y, i64, span);
+        if (!is_wide(x.type)) {   // `n << w`: only the count is an `__int128`
+            return half_op(b, op, x, half_cast(b, count, x.type->size > 4 ? x.type : wide_type(b, 2), span), ty, span);
+        }
+        const char *name = op == TOKEN_LSHIFT ? "__ashlti3" : x.type->is_unsigned ? "__lshrti3" : "__ashrti3";
+        MirOperand args[2] = { x, half_cast(b, count, i64, span) };
+        return wide_libcall(b, name, x.type, args, 2, span);
+    }
+    HirType *w = is_wide(x.type) ? x.type : y.type;
+    if (!is_wide(x.type)) x = convert_value(b, x, w, span);
+    if (!is_wide(y.type)) y = convert_value(b, y, w, span);
+    MirOperand xl = wide_half(b, x, 0, false, span), yl = wide_half(b, y, 0, false, span);
+    MirOperand xh = wide_half(b, x, 1, false, span), yh = wide_half(b, y, 1, false, span);
+    HirType *int_ty = wide_type(b, 2);
+    switch (op) {
+        case TOKEN_PLUS: {
+            MirOperand lo = half_op(b, TOKEN_PLUS, xl, yl, u64, span);
+            MirOperand carry = half_cast(b, half_op(b, TOKEN_LT, lo, xl, int_ty, span), u64, span);
+            MirOperand hi = half_op(b, TOKEN_PLUS, half_op(b, TOKEN_PLUS, xh, yh, u64, span), carry, u64, span);
+            return make_wide(b, w, lo, hi, span);
+        }
+        case TOKEN_MINUS: {
+            MirOperand lo = half_op(b, TOKEN_MINUS, xl, yl, u64, span);
+            MirOperand borrow = half_cast(b, half_op(b, TOKEN_LT, xl, yl, int_ty, span), u64, span);
+            MirOperand hi = half_op(b, TOKEN_MINUS, half_op(b, TOKEN_MINUS, xh, yh, u64, span), borrow, u64, span);
+            return make_wide(b, w, lo, hi, span);
+        }
+        case TOKEN_AMPERSAND:
+        case TOKEN_PIPE:
+        case TOKEN_CARET:
+            return make_wide(b, w, half_op(b, op, xl, yl, u64, span), half_op(b, op, xh, yh, u64, span), span);
+        case TOKEN_STAR:
+        case TOKEN_SLASH:
+        case TOKEN_PERCENT: {
+            const char *name = op == TOKEN_STAR ? "__multi3"
+                             : op == TOKEN_SLASH ? (w->is_unsigned ? "__udivti3" : "__divti3")
+                             : (w->is_unsigned ? "__umodti3" : "__modti3");
+            MirOperand args[2] = { x, y };
+            return wide_libcall(b, name, w, args, 2, span);
+        }
+        case TOKEN_EQUAL_EQUAL:
+        case TOKEN_BANG_EQUAL: {
+            MirOperand diff = half_op(b, TOKEN_PIPE, half_op(b, TOKEN_CARET, xl, yl, u64, span),
+                                      half_op(b, TOKEN_CARET, xh, yh, u64, span), u64, span);
+            return half_op(b, op, diff, (MirOperand){ .kind = MIR_OP_CONST_INT, .type = u64, .int_val = 0 }, ty, span);
+        }
+        default: {   // `<`, `<=`, `>`, `>=`: the high halves decide, unless they are equal
+            bool is_signed = !w->is_unsigned;
+            MirOperand sxh = wide_half(b, x, 1, is_signed, span), syh = wide_half(b, y, 1, is_signed, span);
+            TokenType strict = op == TOKEN_LT || op == TOKEN_LT_EQUAL ? TOKEN_LT : TOKEN_GT;
+            MirOperand high = half_op(b, strict, sxh, syh, int_ty, span);
+            MirOperand same = half_op(b, TOKEN_EQUAL_EQUAL, xh, yh, int_ty, span);
+            MirOperand low = half_op(b, op, xl, yl, int_ty, span);
+            MirOperand r = half_op(b, TOKEN_PIPE, high, half_op(b, TOKEN_AMPERSAND, same, low, int_ty, span), int_ty, span);
+            return convert_value(b, r, ty, span);
+        }
+    }
+}
+
+static MirOperand lower_wide_unary(MirBuilder *b, TokenType op, MirOperand x, HirType *ty, Span span) {
+    if (op == TOKEN_MINUS) {
+        MirOperand zero = { .kind = MIR_OP_CONST_INT, .type = wide_type(b, 2), .int_val = 0 };
+        return lower_wide_binary(b, TOKEN_MINUS, zero, x, ty, span);
+    }
+    if (op == TOKEN_TILDE) {
+        HirType *u64 = wide_type(b, 0);
+        MirOperand halves[2];
+        for (int k = 0; k < 2; k++) {
+            halves[k] = new_value(b, u64, (MirRvalue){ .kind = MIR_RV_UNARY,
+                                                       .unary = { .op = TOKEN_TILDE, .operand = wide_half(b, x, k, false, span) } },
+                                  span);
+        }
+        return make_wide(b, ty, halves[0], halves[1], span);
+    }
+    return convert_value(b, x, ty, span);   // `+x`
+}
+
 // Converts `v` between numeric types, complex ones too
 static MirOperand convert_value(MirBuilder *b, MirOperand v, HirType *to, Span span) {
     bool from_complex = is_complex(v.type), to_complex = is_complex(to);
@@ -348,6 +564,7 @@ static MirOperand convert_value(MirBuilder *b, MirOperand v, HirType *to, Span s
         MirOperand zero = { .kind = MIR_OP_CONST_FLOAT, .type = part, .float_val = 0.0 };
         return make_complex(b, to, convert_value(b, v, part, span), zero, span);
     }
+    if (is_wide(v.type) || is_wide(to)) return convert_wide(b, v, to, span);
     if (v.type->kind == to->kind && v.type->is_unsigned == to->is_unsigned) return v;
     if (v.kind == MIR_OP_CONST_INT && (to->kind == HIR_TY_FLOAT || to->kind == HIR_TY_DOUBLE)) {
         double f = v.type->is_unsigned ? (double)(unsigned long long)v.int_val : (double)v.int_val;
@@ -414,6 +631,11 @@ static MirOperand lower_expr_to_operand(MirBuilder *b, const HirExpr *expr) {
             return make_complex(b, expr->type, re, im, expr->span);
         }
         case HIR_EXPR_INT_LIT:
+            if (is_wide(expr->type)) {
+                MirOperand v = { .kind = MIR_OP_CONST_INT, .type = expr->type, .int_val = expr->int_val };
+                return make_wide(b, expr->type, wide_half(b, v, 0, false, expr->span),
+                                 wide_half(b, v, 1, false, expr->span), expr->span);
+            }
             return (MirOperand){ .kind = MIR_OP_CONST_INT, .type = expr->type, .int_val = expr->int_val };
         case HIR_EXPR_FLOAT_LIT:
             return (MirOperand){ .kind = MIR_OP_CONST_FLOAT, .type = expr->type, .float_val = expr->float_val };
@@ -507,7 +729,9 @@ static MirOperand lower_expr_to_operand(MirBuilder *b, const HirExpr *expr) {
                 // `(void)expr`: evaluated above, value discarded
                 return (MirOperand){ .kind = MIR_OP_CONST_INT, .type = expr->type, .int_val = 0 };
             }
-            if (is_complex(expr->type) || is_complex(inner.type)) return convert_value(b, inner, expr->type, expr->span);
+            if (is_complex(expr->type) || is_complex(inner.type) || is_wide(expr->type) || is_wide(inner.type)) {
+                return convert_value(b, inner, expr->type, expr->span);
+            }
             bool to_ptr = expr->type->kind == HIR_TY_POINTER;
             bool adds_const = to_ptr && expr->type->pointee->is_const &&
                               !(inner.type && inner.type->kind == HIR_TY_POINTER && inner.type->pointee->is_const);
@@ -540,6 +764,7 @@ static MirOperand lower_expr_to_operand(MirBuilder *b, const HirExpr *expr) {
         case HIR_EXPR_UNARY: {
             MirOperand inner = lower_expr_to_operand(b, expr->unary.operand);
             if (is_complex(expr->type)) return lower_complex_unary(b, expr->unary.op, inner, expr->type, expr->span);
+            if (is_wide(expr->type)) return lower_wide_unary(b, expr->unary.op, inner, expr->type, expr->span);
             MirLocalId tmp = mir_new_temp(b, expr->type, expr->span);
             MirPlace lhs = { .local = tmp };
             mir_push_stmt(b, (MirStmt){
@@ -581,6 +806,9 @@ static MirOperand lower_expr_to_operand(MirBuilder *b, const HirExpr *expr) {
             MirOperand rhs_op = lower_expr_to_operand(b, expr->binary.rhs);
             if (is_complex(lhs_op.type) || is_complex(rhs_op.type)) {
                 return lower_complex_binary(b, expr->binary.op, lhs_op, rhs_op, expr->type, expr->span);
+            }
+            if (is_wide(lhs_op.type) || is_wide(rhs_op.type)) {
+                return lower_wide_binary(b, expr->binary.op, lhs_op, rhs_op, expr->type, expr->span);
             }
             MirLocalId tmp = mir_new_temp(b, expr->type, expr->span);
             MirPlace lhs = { .local = tmp };
@@ -706,6 +934,19 @@ static MirOperand lower_expr_to_operand(MirBuilder *b, const HirExpr *expr) {
                 MirOperand result = cur_val;
                 if (expr->assign.yields_old) result = copy_assigned_value(b, expr, target);
                 HirType *op_ty = rhs_op.type;
+                if (is_wide(op_ty) || is_wide(expr->type)) {
+                    // In `__int128`, the type the checker gave the value, and back to the target's
+                    HirType *in = is_wide(op_ty) ? op_ty : expr->type;
+                    MirOperand r = lower_wide_binary(b, bin_op, convert_value(b, cur_val, in, expr->span), rhs_op,
+                                                     in, expr->span);
+                    mir_push_stmt(b, (MirStmt){
+                        .kind = MIR_STMT_ASSIGN,
+                        .span = expr->span,
+                        .assign = { .lhs = target,
+                                    .rhs = { .kind = MIR_RV_USE, .use = convert_value(b, r, expr->type, expr->span) } }
+                    });
+                    return expr->assign.yields_old ? result : copy_assigned_value(b, expr, target);
+                }
                 // The type checker gave the value the type to compute in; when the target's
                 // type differs (in kind or signedness), convert there and back
                 bool numeric_op = op_ty && (hir_is_integer(op_ty) || op_ty->kind == HIR_TY_FLOAT ||
@@ -2703,6 +2944,12 @@ static void transfer_stmt(const CheckCtx *cx, SlotInfo *slots, const MirStmt *st
         return;
     }
 
+    // MIR sets an `__int128` by its two halves, one after the other
+    if (!lhs.deref && lhs.field && lhs.local < t->n_locals && body->locals[lhs.local].type &&
+        body->locals[lhs.local].type->kind == HIR_TY_INT128) {
+        slots[lhs.local] = (SlotInfo){ .state = STATE_INIT };
+        return;
+    }
     uint32_t dst = slot_of_place(t, lhs);
     if (dst == NO_SLOT) {
         // Storing through `*p` / `p->f` hands ownership to memory we do not track

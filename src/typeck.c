@@ -265,8 +265,20 @@ static const HirType *pointed_type(const HirType *t) {
     return t->kind == HIR_TY_ARRAY ? t->array.elem : t->pointee;
 }
 
+// `__int128`, signed or not. It takes part in arithmetic, conversions and comparisons, but
+// is not an integer type to the rest of the checks: no `switch`, index, bit-field or
+// constant expression of it. MIR lowers it to two 64-bit halves.
+static bool is_wide_int(const HirType *t) {
+    return t && t->kind == HIR_TY_INT128;
+}
+
+// An integer for the operators that only take integers: `%`, `&`, `<<`, `~`, ...
+static bool is_int_operand(const HirType *t) {
+    return is_integer_type(t) || is_wide_int(t);
+}
+
 static bool is_numeric_type(const HirType *t) {
-    return is_integer_type(t) || is_float_type(t);
+    return is_integer_type(t) || is_float_type(t) || is_wide_int(t);
 }
 
 // `T _Complex` is a struct of two `T`s, the real and the imaginary part, which is how it is
@@ -313,7 +325,7 @@ static bool same_arith_type(const HirType *a, const HirType *b) {
     if (is_complex_type(a) || is_complex_type(b)) {
         return is_complex_type(a) && is_complex_type(b) && a->struct_def == b->struct_def;
     }
-    return a->kind == b->kind && (!hir_is_integer(a) || a->is_unsigned == b->is_unsigned);
+    return a->kind == b->kind && ((!hir_is_integer(a) && !is_wide_int(a)) || a->is_unsigned == b->is_unsigned);
 }
 
 // The integer type of `kind` and signedness
@@ -375,6 +387,10 @@ static HirType *arith_common_type(TypeChecker *tc, const HirType *a, const HirTy
     }
     if (a->kind == HIR_TY_DOUBLE || b->kind == HIR_TY_DOUBLE) return tc->ty_double;
     if (a->kind == HIR_TY_FLOAT || b->kind == HIR_TY_FLOAT) return tc->ty_float;
+    // `__int128` outranks every other integer, and holds all their values
+    if (is_wide_int(a) || is_wide_int(b)) {
+        return tc->ty_int128[(is_wide_int(a) && a->is_unsigned) || (is_wide_int(b) && b->is_unsigned)];
+    }
     HirType *pa = promote(tc, a), *pb = promote(tc, b);
     if (pa->is_twin || pb->is_twin) return pa->is_unsigned && pa->kind == HIR_TY_LONG ? tc->ty_ullong
                                          : pb->is_unsigned && pb->kind == HIR_TY_LONG ? tc->ty_ullong : tc->ty_llong;
@@ -386,7 +402,7 @@ static HirType *arith_common_type(TypeChecker *tc, const HirType *a, const HirTy
 // Literals are converted at compile time instead.
 // `z != 0` for a complex `z`, which is how one is tested as a condition; else `e` itself
 static HirExpr *truth_value(TypeChecker *tc, HirExpr *e) {
-    if (!is_complex_type(e->type)) return e;
+    if (!is_complex_type(e->type) && !is_wide_int(e->type)) return e;
     HirExpr *zero = ARENA_NEW(tc->arena, HirExpr);
     zero->kind = HIR_EXPR_INT_LIT;
     zero->span = e->span;
@@ -397,14 +413,16 @@ static HirExpr *truth_value(TypeChecker *tc, HirExpr *e) {
     test->type = tc->ty_int;
     test->binary.op = TOKEN_BANG_EQUAL;
     test->binary.lhs = e;
-    test->binary.rhs = coerce_numeric(tc, zero, complex_of(tc, complex_elem(e->type)));
+    test->binary.rhs = coerce_numeric(tc, zero, is_wide_int(e->type) ? e->type : complex_of(tc, complex_elem(e->type)));
     return test;
 }
 
 static HirExpr *coerce_numeric(TypeChecker *tc, HirExpr *e, HirType *target) {
     if (!e || !target || !is_arith_type(e->type) || !is_arith_type(target)) return e;
     if (same_arith_type(e->type, target)) return e;
-    if (is_complex_type(e->type) && target->kind == HIR_TY_BOOL) return coerce_numeric(tc, truth_value(tc, e), target);
+    if ((is_complex_type(e->type) || is_wide_int(e->type)) && target->kind == HIR_TY_BOOL) {
+        return coerce_numeric(tc, truth_value(tc, e), target);
+    }
     if (is_complex_type(e->type) || is_complex_type(target)) {
         // Part by part; a real number has an imaginary part of 0, and a complex one
         // becomes real by dropping it. MIR lowers this.
@@ -1163,8 +1181,7 @@ static Label *find_label(TypeChecker *tc, InternedStr name, Span span);
 
 // The types that can be declared, but of which no value can be computed yet
 static bool is_declaration_only(const HirType *t) {
-    return t->kind == HIR_TY_LONG_DOUBLE || t->kind == HIR_TY_FLOAT128 || t->kind == HIR_TY_INT128 ||
-           t->kind == HIR_TY_VECTOR;
+    return t->kind == HIR_TY_LONG_DOUBLE || t->kind == HIR_TY_FLOAT128 || t->kind == HIR_TY_VECTOR;
 }
 static HirExpr *transparent_arg(TypeChecker *tc, const HirType *param, const AstExpr *ast, HirExpr *arg);
 
@@ -1995,10 +2012,10 @@ static bool reject_long_double(TypeChecker *tc, const HirType *ty, Span span, co
 }
 
 // The type of a member of struct or array `t` that the ABI passes in its own way (a
-// `__float128` or a vector, in SSE registers; an `__int128`, aligned to 16): such a struct
-// cannot be passed or returned by value yet. NULL if there is none.
+// `__float128` or a vector, in SSE registers): such a struct cannot be passed or returned
+// by value yet. NULL if there is none.
 static const HirType *special_member(const HirType *t) {
-    if (t->kind == HIR_TY_FLOAT128 || t->kind == HIR_TY_INT128 || t->kind == HIR_TY_VECTOR) return t;
+    if (t->kind == HIR_TY_FLOAT128 || t->kind == HIR_TY_VECTOR) return t;
     if (t->kind == HIR_TY_ARRAY) return special_member(t->array.elem);
     if (t->kind != HIR_TY_STRUCT || !t->struct_def->is_complete) return NULL;
     for (int i = 0; i < t->struct_def->field_count; i++) {
@@ -2468,8 +2485,9 @@ static HirExpr *check_expr_kind(TypeChecker *tc, const AstExpr *expr) {
                 }
             }
 
+            if (expr->unary.op == TOKEN_BANG && is_wide_int(operand->type)) operand = truth_value(tc, operand);
             if (expr->unary.op == TOKEN_TILDE) {
-                if (!is_integer_type(operand->type)) {
+                if (!is_int_operand(operand->type)) {
                     char ty_buf[128], msg[256];
                     format_type_name(operand->type, ty_buf, sizeof(ty_buf));
                     snprintf(msg, sizeof(msg), "cannot apply `~` to type `%s`", ty_buf);
@@ -2632,6 +2650,13 @@ static HirExpr *check_expr_kind(TypeChecker *tc, const AstExpr *expr) {
                 return out;
             }
 
+            // `p + n` with an `__int128` `n` moves by its low 64 bits, as in gcc
+            if ((op == TOKEN_PLUS || op == TOKEN_MINUS) && is_address_type(lhs->type) && is_wide_int(rhs->type)) {
+                rhs = coerce_numeric(tc, rhs, tc->ty_long);
+            }
+            if (op == TOKEN_PLUS && is_address_type(rhs->type) && is_wide_int(lhs->type)) {
+                lhs = coerce_numeric(tc, lhs, tc->ty_long);
+            }
             // `int + ptr` is `ptr + int`
             if (op == TOKEN_PLUS && is_integer_type(lhs->type) &&
                 (rhs->type->kind == HIR_TY_POINTER || rhs->type->kind == HIR_TY_ARRAY)) {
@@ -2660,7 +2685,7 @@ static HirExpr *check_expr_kind(TypeChecker *tc, const AstExpr *expr) {
             }
 
             if (is_integer_only_op(op) &&
-                (!is_integer_type(lhs->type) || !is_integer_type(rhs->type))) {
+                (!is_int_operand(lhs->type) || !is_int_operand(rhs->type))) {
                 char lbuf[128], rbuf[128], msg[320];
                 format_type_name(lhs->type, lbuf, sizeof(lbuf));
                 format_type_name(rhs->type, rbuf, sizeof(rbuf));
@@ -2835,7 +2860,7 @@ static HirExpr *check_expr_kind(TypeChecker *tc, const AstExpr *expr) {
                 TokenType bin = compound_assign_binop(expr->assign.op);
                 bool ok;
                 if (is_integer_only_op(bin)) {
-                    ok = is_integer_type(target->type) && is_integer_type(val->type);
+                    ok = is_int_operand(target->type) && is_int_operand(val->type);
                 } else if ((bin == TOKEN_PLUS || bin == TOKEN_MINUS) &&
                            target->type->kind == HIR_TY_POINTER) {
                     ok = is_integer_type(val->type);
@@ -3348,6 +3373,7 @@ static HirExpr *check_expr_kind(TypeChecker *tc, const AstExpr *expr) {
                           "cannot index into non-pointer/non-array value", "expected pointer or array");
                 return out;
             }
+            if (is_wide_int(idx->type)) idx = coerce_numeric(tc, idx, tc->ty_long);   // As gcc: an address is 64 bits
             if (!is_integer_type(idx->type)) {
                 diag_emit(tc->diag, DIAG_ERROR, expr->index.index->span,
                           "array index must be an integer", "expected integer index");
@@ -4399,7 +4425,10 @@ static HirStmt *check_stmt(TypeChecker *tc, const AstStmt *stmt) {
         case STMT_SWITCH: {
             HirExpr *cond = check_expr(tc, stmt->switch_stmt.cond);
             bool int_cond = is_integer_type(cond->type);
-            if (!int_cond && cond->type->kind != HIR_TY_ERROR) {
+            if (is_wide_int(cond->type)) {
+                diag_emit(tc->diag, DIAG_ERROR, stmt->switch_stmt.cond->span,
+                          "a `switch` on an `__int128` is not supported yet", "convert it to `long` first");
+            } else if (!int_cond && cond->type->kind != HIR_TY_ERROR) {
                 diag_emit(tc->diag, DIAG_ERROR, stmt->switch_stmt.cond->span,
                           "`switch` condition must have an integer or `char` type",
                           "expected integer expression");
@@ -4701,7 +4730,8 @@ static bool eval_const(const HirExpr *e, ConstVal *out, const char **why) {
                     *out = (ConstVal){ .i = const_wrap(e->type, (unsigned long long)v.i) };
                 }
             } else {
-                *why = "only numeric casts can be evaluated at compile time";
+                *why = is_wide_int(e->type) ? "constant expressions of `__int128` are not supported yet"
+                                            : "only numeric casts can be evaluated at compile time";
                 return false;
             }
             return true;
@@ -4890,7 +4920,8 @@ static int bit_field_width(TypeChecker *tc, const AstField *af, const HirType *f
     if (!is_integer_type(fty)) {
         char tbuf[128];
         format_type_name(fty, tbuf, sizeof(tbuf));
-        snprintf(msg, sizeof(msg), "a bit-field must have an integer type, not `%s`", tbuf);
+        snprintf(msg, sizeof(msg), is_wide_int(fty) ? "an `%s` bit-field is not supported yet"
+                                                    : "a bit-field must have an integer type, not `%s`", tbuf);
         diag_emit(tc->diag, DIAG_ERROR, af->span, msg, "invalid bit-field type");
         return -1;
     }
@@ -5239,6 +5270,37 @@ static bool fold_constant(TypeChecker *tc, const HirGlobal *g, HirType *ty, size
     return true;
 }
 
+// The two halves of an `__int128` constant, which `item` sets. Constant expressions are
+// 64-bit, so the value is one of another integer type converted to `__int128`, as in
+// `__int128 n = -5;` or `unsigned __int128 m = ~0ULL;`.
+static void fold_wide(TypeChecker *tc, const HirGlobal *g, const HirInitItem *item, ArenaVec *folded) {
+    if (item->value->type->kind == HIR_TY_ERROR) return;   // Reported
+    const HirExpr *from = item->value;
+    while (from->kind == HIR_EXPR_CAST && is_wide_int(from->type)) from = from->unary.operand;
+    ConstVal v;
+    const char *why = "only a value of another integer type converted to `__int128` can be evaluated";
+    bool ok = !is_wide_int(from->type) && eval_const(from, &v, &why);
+    if (ok && v.is_float && !(v.f > -9223372036854775808.0 && v.f < 9223372036854775808.0)) {
+        why = "a floating-point constant converted to `__int128` must fit in 64 bits";
+        ok = false;
+    }
+    if (!ok) {
+        char msg[256];
+        snprintf(msg, sizeof(msg), "the initializer of %s `%s` is not a constant", global_word(g), g->name);
+        diag_emit(tc->diag, DIAG_ERROR, item->value->span, msg, why);
+        return;
+    }
+    long long lo = v.is_float ? (long long)v.f : v.i;
+    bool negative = v.is_float ? v.f < 0 : !from->type->is_unsigned && lo < 0;
+    long long halves[2] = { lo, negative ? -1 : 0 };
+    for (int k = 0; k < 2; k++) {
+        if (halves[k] == 0) continue;
+        ARENA_VEC_PUSH(tc->arena, *folded, HirConstInit) = (HirConstInit){
+            .kind = HIR_INIT_INT, .offset = item->offset + 8 * (size_t)k, .type = tc->ty_ulong, .int_val = halves[k]
+        };
+    }
+}
+
 // The two parts of a complex constant, which `item` sets
 static void fold_complex(TypeChecker *tc, const HirGlobal *g, const HirInitItem *item, ArenaVec *folded) {
     if (item->value->type->kind == HIR_TY_ERROR) return;   // Reported
@@ -5298,6 +5360,10 @@ static void fold_global_init(TypeChecker *tc, const AstExpr *init, bool is_unsiz
         HirConstInit c;
         if (is_complex_type(all[i].type)) {
             fold_complex(tc, g, &all[i], &folded);
+            continue;
+        }
+        if (is_wide_int(all[i].type)) {
+            fold_wide(tc, g, &all[i], &folded);
             continue;
         }
         if (!fold_constant(tc, g, all[i].type, all[i].offset, all[i].value, &c)) continue;

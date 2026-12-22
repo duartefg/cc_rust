@@ -512,7 +512,9 @@ static void classify_at(const HirType *t, size_t off, AbiClass outer[2]) {
         }
     } else if (off % t->size != 0) {
         cls[0] = CLASS_MEMORY;
-    } else if (t->kind == HIR_TY_FLOAT128 || t->kind == HIR_TY_INT128 || t->kind == HIR_TY_VECTOR) {
+    } else if (t->kind == HIR_TY_INT128) {
+        cls[0] = cls[1] = CLASS_INTEGER;   // At `off` 0: a struct with one in a later eightbyte is larger than 16
+    } else if (t->kind == HIR_TY_FLOAT128 || t->kind == HIR_TY_VECTOR) {
         cls[0] = CLASS_MEMORY;   // SSE and SSEUP, which typeck does not let reach here
     } else if (t->kind == HIR_TY_LONG_DOUBLE) {
         cls[0] = CLASS_X87;
@@ -525,8 +527,10 @@ static void classify_at(const HirType *t, size_t off, AbiClass outer[2]) {
     outer[1] = merge_class(outer[1], cls[1]);
 }
 
+// A value kept in memory and copied byte by byte: a struct, or an `__int128`, which is
+// passed and returned as a struct of two integer eightbytes
 static bool is_struct(const HirType *t) {
-    return t && t->kind == HIR_TY_STRUCT;
+    return t && (t->kind == HIR_TY_STRUCT || t->kind == HIR_TY_INT128);
 }
 
 // Classifies a value being passed or returned. Returns its number of eightbytes, or 0 if
@@ -570,6 +574,7 @@ typedef struct {
 // The alignment of `t` as an argument. That of the struct itself: a typedef or variable
 // that raises it does not change how the struct is passed.
 static size_t arg_align(const HirType *t) {
+    if (t && t->kind == HIR_TY_INT128) return 16;
     return is_struct(t) && t->struct_def->align > 8 ? t->struct_def->align : 8;
 }
 
@@ -1137,7 +1142,7 @@ static void emit_stmt(CodegenCtx *cg, MirStmt stmt) {
 
     switch (rhs.kind) {
         case MIR_RV_USE:
-            if (lhs_ty && lhs_ty->kind == HIR_TY_STRUCT && rhs.use.kind == MIR_OP_COPY) {
+            if (is_struct(lhs_ty) && rhs.use.kind == MIR_OP_COPY) {
                 // Aggregate copy: move the whole struct, not just one 8-byte word
                 emit_place_addr(cg, rhs.use.place);
                 fprintf(cg->out, "    movq %%rcx, %%rsi\n");
