@@ -32,6 +32,10 @@ typedef struct {
     int ctrl_cap;
     ArenaVec labels;             // JumpPoint, each label of the function used so far
     ArenaVec gotos;              // JumpPoint
+    const HirFunction *fn;
+    ArenaVec computed_gotos;     // JumpPoint, each `goto *p` (with no label)
+    MirLocalId computed_target;  // The local that each `goto *p` sets to `p`
+    bool has_computed_target;
 } MirBuilder;
 
 // Where a `goto` or label is: the locals in scope there tell which ones a jump leaves
@@ -398,6 +402,7 @@ static MirOperand lower_expr_to_operand(MirBuilder *b, const HirExpr *expr) {
             return (MirOperand){ .kind = MIR_OP_CONST_INT, .type = expr->type, .int_val = expr->int_val };
         case HIR_EXPR_FLOAT_LIT:
             return (MirOperand){ .kind = MIR_OP_CONST_FLOAT, .type = expr->type, .float_val = expr->float_val };
+        case HIR_EXPR_LABEL_ADDR:   // A local symbol, which codegen takes the address of directly
         case HIR_EXPR_FUNC: {
             MirLocalId tmp = mir_new_temp(b, expr->type, expr->span);
             mir_push_stmt(b, (MirStmt){
@@ -961,6 +966,109 @@ static void finish_gotos(MirBuilder *b) {
     }
 }
 
+// The tests of `goto *p` from block `start`, where locals `active` are in scope: `p` (local
+// `p`) against the address of each label that `&&label` takes but the last, each followed by
+// a `goto` to that label, which finish_gotos completes. Every analysis sees the jumps as
+// plain ones. Code generation jumps through `p` instead, when nothing has to be done on the
+// way (see emit_computed_goto).
+static void lower_dispatch(MirBuilder *b, MirBlockId start, const MirLocalId *active, int active_count,
+                           MirLocalId p, Span span) {
+    const HirFunction *fn = b->fn;
+    HirType *ptr = b->body->locals[p].type;
+    b->current_bb = start;
+    for (int i = 0; i < fn->label_addr_count; i++) {
+        MirBlockId else_bb = 0;
+        if (i + 1 < fn->label_addr_count) {
+            MirLocalId addr = mir_new_temp(b, ptr, span);
+            mir_push_stmt(b, (MirStmt){
+                .kind = MIR_STMT_ASSIGN, .span = span,
+                .assign = { .lhs = { .local = addr }, .rhs = { .kind = MIR_RV_FUNC_ADDR, .global_name = fn->label_syms[i] } }
+            });
+            HirType *int_ty = ARENA_NEW(b->arena, HirType);
+            int_ty->kind = HIR_TY_INT;
+            int_ty->size = int_ty->align = 4;
+            MirLocalId same = mir_new_temp(b, int_ty, span);
+            mir_push_stmt(b, (MirStmt){
+                .kind = MIR_STMT_ASSIGN, .span = span,
+                .assign = { .lhs = { .local = same }, .rhs = { .kind = MIR_RV_BINARY, .binary = {
+                    .op = TOKEN_EQUAL_EQUAL,
+                    .lhs = { .kind = MIR_OP_COPY, .type = ptr, .place = { .local = p } },
+                    .rhs = { .kind = MIR_OP_COPY, .type = ptr, .place = { .local = addr } } } } }
+            });
+            MirBlockId then_bb = mir_new_block(b);
+            else_bb = mir_new_block(b);
+            mir_terminate(b, (MirTerminator){
+                .kind = MIR_TERM_SWITCH_INT, .span = span,
+                .switch_int = { .cond = { .kind = MIR_OP_COPY, .type = int_ty, .place = { .local = same } },
+                                .then_bb = then_bb, .else_bb = else_bb, .is_computed_goto = true }
+            });
+            b->current_bb = then_bb;
+        }
+        // The last label is the only one left: `p` points nowhere else
+        ARENA_VEC_PUSH(b->arena, b->gotos, JumpPoint) = (JumpPoint){
+            fn->label_addrs[i], b->current_bb, span, active, active_count
+        };
+        find_jump_label(b, fn->label_addrs[i]);
+        if (else_bb) b->current_bb = else_bb;
+    }
+}
+
+// gcc's `goto *p;`: `p` goes to the function's one local for it, and the block ends;
+// finish_computed_gotos adds the tests
+static void lower_computed_goto(MirBuilder *b, const HirStmt *stmt) {
+    Span span = stmt->span;
+    MirOperand target = lower_expr_to_operand(b, stmt->jump.target);
+    if (!b->has_computed_target) {
+        b->computed_target = mir_new_temp(b, stmt->jump.target->type, span);
+        b->has_computed_target = true;
+    }
+    mir_push_stmt(b, (MirStmt){
+        .kind = MIR_STMT_ASSIGN, .span = span,
+        .assign = { .lhs = { .local = b->computed_target }, .rhs = { .kind = MIR_RV_USE, .use = target } }
+    });
+    ARENA_VEC_PUSH(b->arena, b->computed_gotos, JumpPoint) = (JumpPoint){
+        NULL, b->current_bb, span, copy_active_locals(b), b->active_local_count
+    };
+    // Code after it is not reached
+    b->current_bb = mir_new_block(b);
+    mir_terminate(b, (MirTerminator){ .kind = MIR_TERM_GOTO, .span = span, .goto_target = b->current_bb });
+}
+
+// The tests of each `goto *p`. When every label whose address is taken has the same locals
+// in scope, as in an interpreter's loop, the jumps share one chain of tests, which a jump
+// to leaves the locals that a jump to any of the labels would leave. Else each has its own,
+// whose size grows with the number of labels.
+static void finish_computed_gotos(MirBuilder *b) {
+    const HirFunction *fn = b->fn;
+    const JumpPoint *sites = b->computed_gotos.data;
+    if (b->computed_gotos.len == 0 || fn->label_addr_count == 0) return;
+    const JumpPoint *first = find_jump_label(b, fn->label_addrs[0]);
+    bool shared = b->computed_gotos.len > 1;
+    for (int i = 1; i < fn->label_addr_count && shared; i++) {
+        const JumpPoint *l = find_jump_label(b, fn->label_addrs[i]);
+        shared = l->active_count == first->active_count &&
+                 memcmp(l->active, first->active, (size_t)first->active_count * sizeof(MirLocalId)) == 0;
+    }
+    if (!shared) {
+        for (size_t g = 0; g < b->computed_gotos.len; g++) {
+            lower_dispatch(b, sites[g].bb, sites[g].active, sites[g].active_count, b->computed_target, sites[g].span);
+        }
+        return;
+    }
+    MirBlockId dispatch = mir_new_block(b);
+    InternedStr name = intern_cstr(b->interner, "(goto *)");   // Not a C label
+    JumpPoint *point = find_jump_label(b, name);
+    point->bb = dispatch;
+    point->active = first->active;
+    point->active_count = first->active_count;
+    for (size_t g = 0; g < b->computed_gotos.len; g++) {
+        ARENA_VEC_PUSH(b->arena, b->gotos, JumpPoint) = (JumpPoint){
+            name, sites[g].bb, sites[g].span, sites[g].active, sites[g].active_count
+        };
+    }
+    lower_dispatch(b, dispatch, first->active, first->active_count, b->computed_target, sites[0].span);
+}
+
 static bool has_label(const HirStmt *s) {
     if (!s) return false;
     switch (s->kind) {
@@ -1197,6 +1305,10 @@ static void lower_stmt(MirBuilder *b, const HirStmt *stmt) {
         }
 
         case HIR_STMT_GOTO:
+            if (stmt->jump.target && b->fn->label_addr_count > 0) {
+                lower_computed_goto(b, stmt);
+                break;
+            }
             if (!stmt->jump.label) break;
             ARENA_VEC_PUSH(b->arena, b->gotos, JumpPoint) = (JumpPoint){
                 stmt->jump.label, b->current_bb, stmt->span, copy_active_locals(b), b->active_local_count
@@ -1363,7 +1475,8 @@ MirModule *mir_lower_hir(const HirModule *hir, Arena *mir_arena,
             .interner = interner,
             .body = body,
             .current_bb = 0,
-            .ctrl_top = -1
+            .ctrl_top = -1,
+            .fn = fn
         };
         MirBlockId entry = mir_new_block(&builder);
         builder.current_bb = entry;
@@ -1379,7 +1492,14 @@ MirModule *mir_lower_hir(const HirModule *hir, Arena *mir_arena,
             }
         }
 
+        finish_computed_gotos(&builder);
         finish_gotos(&builder);
+        body->label_addr_count = fn->label_addr_count;
+        body->label_syms = fn->label_syms;
+        body->label_blocks = ARENA_ARRAY(mir_arena, MirBlockId, (size_t)fn->label_addr_count + 1);
+        for (int l = 0; l < fn->label_addr_count; l++) {
+            body->label_blocks[l] = find_jump_label(&builder, fn->label_addrs[l])->bb;
+        }
         for (uint32_t l = 0; l < body->local_count; l++) {
             if (body->locals[l].type) continue;   // Of code that is never evaluated, as in `sizeof`
             HirType *unused = ARENA_NEW(mir_arena, HirType);

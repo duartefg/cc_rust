@@ -1553,6 +1553,16 @@ static AstExpr *parse_prefix(Parser *p) {
         return parse_alignof(p, tok);
     }
 
+    if (tok.type == TOKEN_AMP_AMP && peek(p)->type == TOKEN_IDENTIFIER) {   // gcc's `&&label`
+        advance(p);
+        AstExpr *expr = ARENA_NEW(p->arena, AstExpr);
+        expr->kind = EXPR_LABEL_ADDR;
+        expr->span = p->current.span;
+        expr->ident = intern_slice(p->interner, p->current.start, (size_t)p->current.length);
+        advance(p);
+        return expr;
+    }
+
     if (token_is(tok, "__real__") || token_is(tok, "__imag__")) {   // gcc's parts of a complex value
         advance(p);
         AstExpr *expr = ARENA_NEW(p->arena, AstExpr);
@@ -2438,11 +2448,15 @@ static AstStmt *parse_statement_node(Parser *p) {
         AstStmt *stmt = ARENA_NEW(p->arena, AstStmt);
         stmt->kind = STMT_GOTO;
         stmt->span = p->previous.span;
-        if (check(p, TOKEN_IDENTIFIER)) {
-            stmt->jump.label = intern_slice(p->interner, p->current.start, (size_t)p->current.length);
-            stmt->span = p->current.span;
+        if (match(p, TOKEN_STAR)) {   // gcc's `goto *p;`, to the label whose address `p` holds
+            stmt->jump.target = parse_expression(p);
+        } else {
+            if (check(p, TOKEN_IDENTIFIER)) {
+                stmt->jump.label = intern_slice(p->interner, p->current.start, (size_t)p->current.length);
+                stmt->span = p->current.span;
+            }
+            consume(p, TOKEN_IDENTIFIER, "expected a label or `*` after `goto`", "expected a name");
         }
-        consume(p, TOKEN_IDENTIFIER, "expected a label after `goto`", "expected a name");
         consume(p, TOKEN_SEMICOLON, "expected `;` after `goto`", "expected `;`");
         return stmt;
     }
@@ -2696,6 +2710,9 @@ static void print_expr(const AstExpr *e) {
             print_expr(e->unary.operand);
             printf(")");
             break;
+        case EXPR_LABEL_ADDR:
+            printf("&&%s", e->ident);
+            break;
         case EXPR_COMPLEX_PART:
             printf("(%s ", e->int_lit_flags & LIT_IMAGINARY ? "__imag__" : "__real__");
             print_expr(e->unary.operand);
@@ -2928,7 +2945,7 @@ static void print_stmt(const AstStmt *s, int depth) {
             print_indent(depth); printf("Break\n");
             break;
         case STMT_GOTO:
-            print_indent(depth); printf("Goto %s\n", s->jump.label ? s->jump.label : "");
+            print_indent(depth); printf("Goto %s\n", s->jump.label ? s->jump.label : "*");
             break;
         case STMT_LABEL:
             print_indent(depth); printf("Label %s:\n", s->jump.label);

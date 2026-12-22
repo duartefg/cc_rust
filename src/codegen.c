@@ -1178,8 +1178,12 @@ static void emit_stmt(CodegenCtx *cg, MirStmt stmt) {
 
         case MIR_RV_FUNC_ADDR:
             // Through the GOT: the function may be in a shared library, and C requires one
-            // address for it program-wide
-            fprintf(cg->out, "    movq %s@GOTPCREL(%%rip), %%rax\n", rhs.global_name);
+            // address for it program-wide. A label's (`&&label`, a `.L` symbol) is in this one.
+            if (strncmp(rhs.global_name, ".L", 2) == 0) {
+                fprintf(cg->out, "    leaq %s(%%rip), %%rax\n", rhs.global_name);
+            } else {
+                fprintf(cg->out, "    movq %s@GOTPCREL(%%rip), %%rax\n", rhs.global_name);
+            }
             emit_store_place(cg, lhs, lhs_ty);
             break;
 
@@ -1589,6 +1593,14 @@ static bool *find_reachable(CodegenCtx *cg) {
     uint32_t count = 0;
     is_reached[0] = true;
     work[count++] = 0;
+    // A label whose address `&&label` takes keeps its block, where its symbol is
+    for (int l = 0; l < body->label_addr_count; l++) {
+        MirBlockId bb = body->label_blocks[l];
+        if (!is_reached[bb]) {
+            is_reached[bb] = true;
+            work[count++] = bb;
+        }
+    }
     while (count > 0) {
         MirBlockId targets[2];
         int k = terminator_targets(&body->blocks[work[--count]].terminator, targets);
@@ -1690,6 +1702,82 @@ static void assign_registers(CodegenCtx *cg, const bool *is_reached, bool *needs
 
 // The block's last statement if it only calculates the condition the block ends with, else
 // NULL. Such a comparison sets the flags for the jump directly.
+static bool is_label_block(const MirBody *body, MirBlockId bb) {
+    for (int l = 0; l < body->label_addr_count; l++) {
+        if (body->label_blocks[l] == bb) return true;
+    }
+    return false;
+}
+
+// Whether `bb` emits no code: it has only the ends of locals' scopes
+static bool is_empty_block(const MirBasicBlock *bb) {
+    for (int s = 0; s < bb->stmt_count; s++) {
+        if (bb->stmts[s].kind != MIR_STMT_STORAGE_DEAD) return false;
+    }
+    return true;
+}
+
+// Whether a jump to `from` ends up at block `to` with no code run on the way
+static bool leads_to(const MirBody *body, MirBlockId from, MirBlockId to) {
+    for (uint32_t hops = 0; hops <= body->block_count; hops++) {
+        if (from == to) return true;
+        const MirBasicBlock *bb = &body->blocks[from];
+        if (!is_empty_block(bb) || bb->terminator.kind != MIR_TERM_GOTO) return false;
+        from = bb->terminator.goto_target;
+    }
+    return false;
+}
+
+static MirBlockId label_block(const MirBody *body, InternedStr symbol) {
+    for (int l = 0; l < body->label_addr_count; l++) {
+        if (body->label_syms[l] == symbol) return body->label_blocks[l];
+    }
+    return UINT32_MAX;
+}
+
+// Whether `goto *p` can be one `jmp *`: each test in the chain that lower_dispatch made at
+// `bb` leads straight to the label it tests for, with no `free()` or other code run on the
+// way, as there may be when the jump leaves a scope. Sets `p`, which holds the address.
+static bool is_direct_dispatch(const MirBody *body, const MirBasicBlock *bb, MirOperand *p) {
+    const MirBasicBlock *t = bb;
+    for (int i = 0; i + 1 < body->label_addr_count; i++) {
+        const MirTerminator *term = &t->terminator;
+        if (term->kind != MIR_TERM_SWITCH_INT || !term->switch_int.is_computed_goto || t->stmt_count < 2 ||
+            (t != bb && t->stmt_count != 2)) {
+            return false;
+        }
+        const MirStmt *addr = &t->stmts[t->stmt_count - 2], *same = &t->stmts[t->stmt_count - 1];
+        if (addr->kind != MIR_STMT_ASSIGN || addr->assign.rhs.kind != MIR_RV_FUNC_ADDR ||
+            same->kind != MIR_STMT_ASSIGN || same->assign.rhs.kind != MIR_RV_BINARY ||
+            !leads_to(body, term->switch_int.then_bb, label_block(body, addr->assign.rhs.global_name))) {
+            return false;
+        }
+        *p = same->assign.rhs.binary.lhs;
+        t = &body->blocks[term->switch_int.else_bb];
+    }
+    return leads_to(body, t->id, body->label_blocks[body->label_addr_count - 1]);
+}
+
+// `goto *p` as one `jmp *` when is_direct_dispatch says so; then its tests are not emitted.
+// Else false, and they are emitted one by one.
+static bool emit_computed_goto(CodegenCtx *cg, const MirBasicBlock *bb, bool *is_done) {
+    const MirBody *body = cg->body;
+    MirOperand p;
+    if (!is_direct_dispatch(body, bb, &p)) return false;
+    for (int s = 0; s < bb->stmt_count - 2; s++) emit_stmt(cg, bb->stmts[s]);
+    emit_load_operand(cg, p);
+    fprintf(cg->out, "    jmp *%%rax\n");
+    // The other tests, and the blocks between them and the labels, are left out
+    const MirBasicBlock *t = bb;
+    for (int i = 0; i + 1 < body->label_addr_count; i++) {
+        MirBlockId then_bb = t->terminator.switch_int.then_bb;
+        if (!is_label_block(body, then_bb)) is_done[then_bb] = true;
+        t = &body->blocks[t->terminator.switch_int.else_bb];
+        if (!is_label_block(body, t->id)) is_done[t->id] = true;
+    }
+    return true;
+}
+
 static const MirRvalue *find_condition(const CodegenCtx *cg, const MirBasicBlock *bb) {
     if (bb->terminator.kind != MIR_TERM_SWITCH_INT || bb->stmt_count == 0) return NULL;
     const MirStmt *st = &bb->stmts[bb->stmt_count - 1];
@@ -1866,6 +1954,25 @@ static void emit_function(CodegenCtx *cg, const MirBody *body) {
         cg->next_bb = b + 1;
         while (cg->next_bb < body->block_count && (!is_reached[cg->next_bb] || is_done[cg->next_bb])) cg->next_bb++;
         fprintf(cg->out, ".L_%s_bb%u:\n", body->name, bb->id);
+        for (int l = 0; l < body->label_addr_count; l++) {
+            if (body->label_blocks[l] == b) fprintf(cg->out, "%s:\n", body->label_syms[l]);
+        }
+        if (bb->terminator.kind == MIR_TERM_SWITCH_INT && bb->terminator.switch_int.is_computed_goto &&
+            emit_computed_goto(cg, bb, is_done)) {
+            continue;
+        }
+        // A `goto *p` that leads to the function's shared tests jumps through `p` itself
+        MirOperand target;
+        if (bb->terminator.kind == MIR_TERM_GOTO && body->label_addr_count > 0) {
+            const MirBasicBlock *to = &body->blocks[cg->jump_to[bb->terminator.goto_target]];
+            if (to->stmt_count == 2 && to->terminator.kind == MIR_TERM_SWITCH_INT &&
+                to->terminator.switch_int.is_computed_goto && is_direct_dispatch(body, to, &target)) {
+                for (int s = 0; s < bb->stmt_count; s++) emit_stmt(cg, bb->stmts[s]);
+                emit_load_operand(cg, target);
+                fprintf(cg->out, "    jmp *%%rax\n");
+                continue;
+            }
+        }
         for (int s = 0; s < bb->stmt_count - (is_switch || condition); s++) {
             emit_stmt(cg, bb->stmts[s]);
         }

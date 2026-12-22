@@ -136,6 +136,8 @@ typedef struct {
             MirBlockId else_bb;
             bool is_case;      // Tests one `case` of a `switch`: the block's last statement
                                // compares, and only `else_bb` goes on to the next one
+            bool is_computed_goto;   // Tests one target of `goto *p`: the block's last statement
+                                     // compares `p` with a label's address (see lower_computed_goto)
         } switch_int;
         MirOperand return_val; // Valid if has_return_val == true
     };
@@ -180,6 +182,11 @@ typedef struct {
     uint32_t block_count;
     uint32_t block_cap;
     Span span;
+
+    // The labels whose addresses `&&label` takes: their assembly symbols, and their blocks
+    InternedStr *label_syms;
+    MirBlockId *label_blocks;
+    int label_addr_count;
 } MirBody;
 
 typedef struct {

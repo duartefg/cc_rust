@@ -142,7 +142,8 @@ typedef enum {
     EXPR_GENERIC,     // _Generic(expr, int: a, default: b)
     EXPR_STMT,        // ({ int x = f(); x + 1; })
     EXPR_INIT_LIST,   // { 1, .x = 2, [3] = 4 }: only as (part of) a variable's initializer
-    EXPR_COMPLEX_PART // `__real__ z` or, with LIT_IMAGINARY in int_lit_flags, `__imag__ z`: unary.operand
+    EXPR_COMPLEX_PART, // `__real__ z` or, with LIT_IMAGINARY in int_lit_flags, `__imag__ z`: unary.operand
+    EXPR_LABEL_ADDR   // gcc's `&&label`: the address of a label, `ident`
 } AstExprKind;
 
 // One step of a member designator, of `offsetof` or in an initializer: `.field` or `[index]`
@@ -371,6 +372,7 @@ typedef struct AstStmt {
         struct {
             InternedStr label;
             struct AstStmt *body;     // STMT_LABEL: the statement after `label:`, or NULL
+            struct AstExpr *target;   // gcc's computed `goto *target;`, whose `label` is NULL
         } jump;                       // STMT_GOTO, STMT_LABEL
 
         struct {

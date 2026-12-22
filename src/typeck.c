@@ -50,6 +50,7 @@ typedef struct {
     InternedStr name;
     Span span;           // Of its definition, or else of the first `goto`
     bool is_defined;
+    InternedStr symbol;  // Once `&&name` takes its address: the assembly label it gets
 } Label;
 
 typedef struct {
@@ -95,6 +96,7 @@ typedef struct {
 
     // Current function & control-flow nesting context
     HirFunction *current_func;
+    Span computed_goto_span;   // Of the first `goto *p;` in the function, or line 0
     uint32_t next_local_id;
     int loop_depth;
     int switch_depth;
@@ -1126,6 +1128,7 @@ static HirExpr *check_expr(TypeChecker *tc, const AstExpr *expr);
 // reaches one ends, also for the safety checks. `__builtin_expect(e, c)` is `e`, as a
 // `long`. NULL for another name.
 static HirExpr *plain_value(TypeChecker *tc, HirExpr *e, HirType **type);
+static Label *find_label(TypeChecker *tc, InternedStr name, Span span);
 
 // The types that can be declared, but of which no value can be computed yet
 static bool is_declaration_only(const HirType *t) {
@@ -2245,6 +2248,24 @@ static HirExpr *check_expr_kind(TypeChecker *tc, const AstExpr *expr) {
                 out->binary.rhs = im;
             }
             return out;
+
+        case EXPR_LABEL_ADDR: {   // gcc's `&&label`: a `void *` that `goto *` takes
+            if (!tc->current_func) {
+                diag_emit(tc->diag, DIAG_ERROR, expr->span, "`&&label` can only be used in a function", "outside one");
+                return out;
+            }
+            Label *label = find_label(tc, expr->ident, expr->span);
+            if (!label->symbol) {
+                char sym[256];
+                snprintf(sym, sizeof(sym), ".L_%s_label_%s", tc->current_func->name, expr->ident);
+                label->symbol = intern_cstr(tc->interner, sym);
+            }
+            out->kind = HIR_EXPR_LABEL_ADDR;
+            out->type = make_pointer_type(tc->arena, tc->ty_void, false);
+            out->var.name = expr->ident;
+            out->var.link_name = label->symbol;
+            return out;
+        }
 
         case EXPR_COMPLEX_PART: {
             // gcc's `__real__ z` and `__imag__ z`: a part of a complex number, an lvalue if
@@ -3732,7 +3753,7 @@ static Label *find_label(TypeChecker *tc, InternedStr name, Span span) {
     for (size_t i = 0; i < tc->labels.len; i++) {
         if (all[i].name == name) return &all[i];
     }
-    ARENA_VEC_PUSH(tc->arena, tc->labels, Label) = (Label){ name, span, false };
+    ARENA_VEC_PUSH(tc->arena, tc->labels, Label) = (Label){ name, span, false, NULL };
     all = tc->labels.data;
     return &all[tc->labels.len - 1];
 }
@@ -4359,6 +4380,20 @@ static HirStmt *check_stmt(TypeChecker *tc, const AstStmt *stmt) {
             out->kind = HIR_STMT_GOTO;
             out->jump.label = stmt->jump.label;
             if (stmt->jump.label) find_label(tc, stmt->jump.label, stmt->span);
+            if (stmt->jump.target) {   // `goto *p;`
+                HirType *ty;
+                HirExpr *target = plain_value(tc, check_expr(tc, stmt->jump.target), &ty);
+                if (ty->kind == HIR_TY_ERROR) return out;
+                if (ty->kind != HIR_TY_POINTER) {
+                    char tbuf[128], msg[200];
+                    format_type_name(ty, tbuf, sizeof(tbuf));
+                    snprintf(msg, sizeof(msg), "`goto *` needs a pointer, not `%s`", tbuf);
+                    diag_emit(tc->diag, DIAG_ERROR, target->span, msg, "not a label's address");
+                    return out;
+                }
+                out->jump.target = target;
+                if (!tc->computed_goto_span.line) tc->computed_goto_span = stmt->span;
+            }
             return out;
 
         case STMT_LABEL: {
@@ -4996,7 +5031,8 @@ static bool eval_place(const HirExpr *e, InternedStr *symbol, long long *addend)
     }
 }
 
-// Evaluates an address constant (C11 6.6): `f`, `&x`, `arr`, `&arr[2]`, `&s.field`, `arr + 1`
+// Evaluates an address constant (C11 6.6): `f`, `&x`, `arr`, `&arr[2]`, `&s.field`, `arr + 1`,
+// and gcc's `&&label`
 static bool eval_address(const HirExpr *e, InternedStr *symbol, long long *addend) {
     if (e->type->kind == HIR_TY_ARRAY) return eval_place(e, symbol, addend);
     if (e->type->kind != HIR_TY_POINTER) return false;
@@ -5005,6 +5041,7 @@ static bool eval_address(const HirExpr *e, InternedStr *symbol, long long *adden
             *symbol = NULL;
             *addend = e->int_val;
             return true;
+        case HIR_EXPR_LABEL_ADDR:
         case HIR_EXPR_FUNC:
             *symbol = e->var.link_name;
             *addend = 0;
@@ -5719,13 +5756,24 @@ HirModule *typeck_lower_ast(const AstTranslationUnit *tu, Arena *hir_arena,
         }
 
         tc.labels.len = 0;
+        tc.computed_goto_span = (Span){0};
         fn->body = check_stmt(&tc, d->func.body);
         const Label *labels = tc.labels.data;
+        fn->label_addrs = ARENA_ARRAY(hir_arena, InternedStr, tc.labels.len + 1);
+        fn->label_syms = ARENA_ARRAY(hir_arena, InternedStr, tc.labels.len + 1);
         for (size_t l = 0; l < tc.labels.len; l++) {
+            if (labels[l].symbol) {
+                fn->label_addrs[fn->label_addr_count] = labels[l].name;
+                fn->label_syms[fn->label_addr_count++] = labels[l].symbol;
+            }
             if (labels[l].is_defined) continue;
             char msg[160];
             snprintf(msg, sizeof(msg), "there is no label `%s` in this function", labels[l].name);
             diag_emit(diag, DIAG_ERROR, labels[l].span, msg, "unknown label");
+        }
+        if (tc.computed_goto_span.line && fn->label_addr_count == 0) {
+            diag_emit(diag, DIAG_ERROR, tc.computed_goto_span, "`goto *` needs a label whose address `&&label` takes",
+                      "there is none in this function");
         }
         fn->local_count = tc.next_local_id;
         pop_scope(&tc);
@@ -5761,6 +5809,7 @@ static void hir_print_expr(const HirExpr *e) {
             else printf("%s#%u: %s", e->var.name, e->var.local_id, ty_buf);
             break;
         case HIR_EXPR_FUNC:       printf("fn %s: %s", e->var.name, ty_buf); break;
+        case HIR_EXPR_LABEL_ADDR: printf("&&%s: %s", e->var.name, ty_buf); break;
         case HIR_EXPR_ADDR_OF:
             printf("(&"); hir_print_expr(e->unary.operand); printf("): %s", ty_buf); break;
         case HIR_EXPR_DEREF:
@@ -5873,7 +5922,7 @@ static void hir_print_stmt(const HirStmt *s, int depth) {
             printf("HirBreak\n");
             break;
         case HIR_STMT_GOTO:
-            printf("HirGoto %s\n", s->jump.label ? s->jump.label : "");
+            printf("HirGoto %s\n", s->jump.label ? s->jump.label : "*");
             break;
         case HIR_STMT_LABEL:
             printf("HirLabel %s\n", s->jump.label);

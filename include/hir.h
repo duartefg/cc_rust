@@ -128,6 +128,7 @@ typedef enum {
     HIR_EXPR_COMPOUND,    // `(T){ ... }`: a local without a name, set when this is evaluated
     HIR_EXPR_STMT,        // `({ ... })`: runs `block`, and gives `block.value`, if not NULL
     HIR_EXPR_COMPLEX,     // A complex value from its parts: binary.lhs + binary.rhs * i, both of its element type
+    HIR_EXPR_LABEL_ADDR,  // `&&label`: `var.name` is the label, `var.link_name` its assembly symbol
 } HirExprKind;
 
 // How an operand of `__asm__` is passed
@@ -340,6 +341,7 @@ typedef struct HirStmt {
         struct {
             InternedStr label;
             struct HirStmt *body;   // HIR_STMT_LABEL: the statement after it, or NULL
+            struct HirExpr *target; // `goto *target;`, to one of the function's `label_addrs`
         } jump;                     // HIR_STMT_GOTO, HIR_STMT_LABEL
     };
 } HirStmt;
@@ -363,6 +365,9 @@ typedef struct {
     bool is_constructor, is_destructor;   // Runs before `main`, or after it returns
     int ctor_priority, dtor_priority;     // `constructor(N)`: lower runs first; -1 for none
     uint32_t local_count; // Total locals + params in function (for MIR slots)
+    // The labels whose addresses `&&label` takes, with their assembly symbols: where `goto *p` may go
+    InternedStr *label_addrs, *label_syms;
+    int label_addr_count;
     HirStmt *body;
     Span span;
 } HirFunction;
