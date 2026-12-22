@@ -44,7 +44,7 @@ A program that passes the checks has none of the errors they look for on the pat
 - **Bounds.** Indexes and pointer arithmetic are not checked: `a[i]` with `i` out of range is accepted.
 - **Null from elsewhere.** Only `malloc`, `calloc` and `realloc` results, those of the file's allocators that may return null, and global pointers, may be null to the checker. Pointers from parameters, from other functions (`strchr`, `getenv`, `fopen`, `strdup`), and loaded from memory are trusted not to be.
 - **Integers cast to pointers** are trusted, as a pointer from another file is.
-- **Other files.** A function that is only declared is assumed to keep any non-`const` pointer it gets, but not a pointer into the middle of owned memory (`write_all(buf + n, len)`). A file that defines `main` is taken to be the whole program: no other file calls its functions or sets its global variables.
+- **Other files.** A function that is only declared, and not defined in one of the files checked together, is assumed to keep any non-`const` pointer it gets, but not a pointer into the middle of owned memory (`write_all(buf + n, len)`). A file that defines `main` is taken to be the whole program: no other file calls its functions or sets its global variables, apart from the files checked together with it, whose uses of them are followed. Give all of a program's files in one run to have them checked together (`cc_rust main.c list.c -o prog`).
 - **Library functions** are known by name: which arguments they keep or return, and that they free nothing and run no code of the program unless they get a function pointer. The exceptions are known too: `raise`, `kill` and `fork` may run handlers, and once the file makes a stream of its own functions (`fopencookie`) any stdio call may run them. A library function the checker does not know is treated as unknown code. `strtok(NULL, ...)` is not known to point into the string an earlier call got.
 - **`setjmp` and `longjmp`.** A second return from `setjmp` is not followed: freeing memory and then calling a function that jumps back to code that frees it again is not caught.
 - **Inline assembly** is assumed to read its inputs, write its outputs and do nothing else: not to call functions or free memory.
@@ -92,7 +92,7 @@ With the checks, cc_rust stops at the 117 errors they report and takes as long a
 
 cc_rust's code runs 1.2 to 1.45 times as long as gcc `-O0`'s, and 2.2 to 2.6 times as long as `-O2`'s. It does no optimization beyond folding constants, using constants and comparisons directly in instructions, and keeping short-lived values in registers: other variables live in memory.
 
-**The compiler itself:** 24,800 lines of C11 (`src/` and `include/`): the safety checks and MIR lowering 6,600 (`mir.c`) plus 740 (`freed.c`), the type checker 6,100, the parser 3,000, code generation 2,400 and the preprocessor 1,800. It is tested by 71 programs compared with gcc, 189 programs that must be rejected with exact diagnostics, 61 that must be accepted, the system-header and preprocessor comparisons, and generated programs (random expressions, initializers, bit-fields, ownership and struct-passing ABI tests).
+**The compiler itself:** 24,800 lines of C11 (`src/` and `include/`): the safety checks and MIR lowering 6,600 (`mir.c`) plus 740 (`freed.c`), the type checker 6,100, the parser 3,000, code generation 2,400 and the preprocessor 1,800. It is tested by 71 programs compared with gcc, 190 programs that must be rejected with exact diagnostics, 62 that must be accepted, the system-header and preprocessor comparisons, and generated programs (random expressions, initializers, bit-fields, ownership and struct-passing ABI tests).
 
 ## Architecture
 
@@ -226,18 +226,24 @@ make
 ./cc_rust tests/auto_drop_test.c --emit-hir
 ./cc_rust tests/auto_drop_test.c --emit-mir
 ./cc_rust tests/auto_drop_test.c -S -o out.s
+
+# Check and link a program of several files: each call to a function of another
+# of them uses what that function does with its arguments
+./cc_rust main.c list.c -o prog
+./cc_rust src/*.c -Iinclude --check    # Only the checks: no output
 ```
 
 ### Command-line options
 
 ```
-./cc_rust <input.c> [options]
+./cc_rust <input.c>... [options]
 ```
 
 | Option | Effect |
 |---|---|
 | `-o <file>` | Write the binary (or the assembly, with `-S`) to `<file>`. Default: `a.out` |
-| `-S` | Emit x86-64 assembly only; do not assemble or link |
+| `-S` | Emit x86-64 assembly only; do not assemble or link. With several input files, each goes to its name with `.s` for `.c`, in the current directory, and `-o` is an error |
+| `--check` | Run the checks only, and write nothing |
 | `-E` | Preprocess only: print the expanded tokens to stdout |
 | `-I <dir>` | Search `<dir>` for `#include` files, before the system directories |
 | `-D <name>[=value]` | Define a macro (the value defaults to `1`) |
@@ -249,7 +255,7 @@ make
 | `--no-color` | Print diagnostics without ANSI colors |
 | `-h`, `--help` | Show the usage message |
 
-One input file is compiled per run. Linking uses `gcc`, so programs can call libc, and libm without `-lm`, and `#include <stdio.h>` reads the system's own C library headers (see the preprocessor above for what is supported). `va_list`, `va_start` and the rest of `<stdarg.h>` are built in, so including it is optional.
+Several input files are checked together and linked into one program: what a function does with the pointers it gets is worked out across all of them, and a call to a function of another file uses that, as a call within one file does. A `static` function belongs to its own file only. Each file is preprocessed and compiled on its own, as with gcc. Linking uses `gcc`, so programs can call libc, and libm without `-lm`, and `#include <stdio.h>` reads the system's own C library headers (see the preprocessor above for what is supported). `va_list`, `va_start` and the rest of `<stdarg.h>` are built in, so including it is optional.
 
 ### Make targets
 
@@ -284,6 +290,7 @@ Compiles and runs the programs in `tests/`, checking their output. It also links
 Safety checker tests are data-driven:
 
 - `tests/reject/*.c`: each program must fail to compile with exactly the diagnostics listed in its `// expect-error:` (and `// expect-note:`) header lines, and no others.
+- A test in either directory is compiled together with the files its `// also-compile:` lines name, relative to it (in `parts/`), to test checks across files.
 - `tests/accept/*.c`: each program must compile cleanly and exit with the status in its `// expect-exit:` header, guarding against false positives. CI also runs these under Valgrind to verify that automatic drop insertion neither leaks nor double-frees.
 
 To add a case, drop a new file into either directory.

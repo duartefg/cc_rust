@@ -214,7 +214,12 @@ MirModule *mir_lower_hir(const HirModule *hir, Arena *mir_arena,
                          StringInterner *interner, DiagEngine *diag);
 void mir_elaborate_drops(MirModule *mir, Arena *mir_arena,
                          StringInterner *interner);
-void mir_check_safety(const MirModule *mir, DiagEngine *diag);
+// Works out what each function does with its pointer parameters, for all the files to be
+// checked together: a call to a function of another of them uses what it does. Run after
+// lowering, also without the checks.
+void mir_infer_flows(MirModule *const *mods, int mod_count, Arena *arena);
+// The safety checks, of files checked together
+void mir_check_safety(MirModule *const *mods, int mod_count, DiagEngine *diag);
 // ".inner.x": the path inside struct `ty` to the field of type `want` at byte offset `off`
 bool mir_field_path(const HirType *ty, size_t off, const HirType *want, char *buf, size_t cap);
 void mir_print(const MirModule *mir);

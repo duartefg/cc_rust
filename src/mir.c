@@ -253,7 +253,7 @@ static MirPlace lower_lvalue_to_place(MirBuilder *b, const HirExpr *expr) {
 
 // Whether argument `a` takes ownership of the heap pointer passed in it. Arguments passed
 // through `...` (e.g. `printf("%p", p)`) are borrows, and so are those that
-// infer_borrowed_args found.
+// mir_infer_flows found.
 static bool arg_takes_ownership(const MirRvalue *rhs, int a) {
     if (rhs->call.has_varargs && a >= rhs->call.fixed_arg_count) return false;
     return a >= 64 || !(rhs->call.borrowed >> a & 1);
@@ -1704,7 +1704,6 @@ static void lower_stmt(MirBuilder *b, const HirStmt *stmt) {
     }
 }
 
-static void infer_borrowed_args(MirModule *mir, Arena *arena);
 static bool is_malloc_call(MirRvalue rhs);
 struct ResultFlows;
 static bool allocator_is_nonnull(const struct ResultFlows *flows, const MirRvalue *call);
@@ -1854,7 +1853,6 @@ MirModule *mir_lower_hir(const HirModule *hir, Arena *mir_arena,
     }
 
     mark_callbacks(mod);
-    infer_borrowed_args(mod, mir_arena);
     return mod;
 }
 
@@ -2023,9 +2021,11 @@ typedef struct {
 } SlotInfo;
 
 // Which parameters the result of a function may point into: `char *skip(char *s)` returns
-// `s` or a pointer computed from it. Only functions with a body in this file have one.
+// `s` or a pointer computed from it. Only functions with a body in one of the files checked
+// together have one.
 typedef struct {
     const MirBody *body;
+    int module;              // The file it is in: its index among the files checked together
     uint64_t params;         // Bit i: parameter i
     // For ownership, on the safe side: `kept` parameters may be freed or stored somewhere,
     // and `returned` ones may be in the result, also through functions we know nothing about
@@ -2051,10 +2051,14 @@ typedef struct GlobalPtr {
 
 #define NO_GLOBAL UINT32_MAX
 
+// The functions of all the files checked together, as seen from one of them, `module`: its
+// own functions, and those of the others that are not `static`. Every file has one, and they
+// share `items`.
 typedef struct ResultFlows {
     ResultFlow *items;
     int count;
-    bool ints_become_pointers;   // The file casts integers to pointers somewhere
+    int module;
+    bool ints_become_pointers;   // Some file casts integers to pointers somewhere
 } ResultFlows;
 
 // The pointers in global variables that are never null, see find_never_null
@@ -2712,10 +2716,16 @@ static const struct { const char *name; int returned; } borrowing_libc[] = {
 };
 
 static const ResultFlow *find_flow(const ResultFlows *flows, const MirRvalue *call) {
+    const ResultFlow *other = NULL;   // One in another file, which the call may reach by linking
     for (int i = 0; i < flows->count && !call->call.is_indirect; i++) {
-        if (flows->items[i].body->name == call->call.func_name) return &flows->items[i];
+        const ResultFlow *flow = &flows->items[i];
+        if (flow->body->name != call->call.func_name) continue;
+        if (flow->module == flows->module) return flow;
+        // A `weak` one may be replaced when linking, and one renamed by `__asm__` has another symbol
+        const MirBody *body = flow->body;
+        if (!other && !body->is_static && !body->is_weak && body->link_name == body->name) other = flow;
     }
-    return NULL;
+    return other;
 }
 
 // Whether `call`, of an allocator, never returns null
@@ -5834,48 +5844,64 @@ done:
     return result;
 }
 
-static void find_allocators(MirModule *mir, ResultFlows *flows) {
+static void find_allocators(MirModule *const *mods, int mod_count, ResultFlows *all) {
     // An allocator may call another: callees are found first
     for (bool changed = true; changed;) {
         changed = false;
-        for (int i = 0; i < flows->count; i++) {
-            ResultFlow *flow = &flows->items[i];
+        for (int i = 0; i < all->count; i++) {
+            ResultFlow *flow = &all->items[i];
             const HirType *ret = flow->body->return_type;
             if (flow->allocates || !ret || ret->kind != HIR_TY_POINTER) continue;
-            if (returns_new_memory(flows, flow->body)) flow->allocates = changed = true;
+            if (returns_new_memory(mods[flow->module]->flows, flow->body)) flow->allocates = changed = true;
         }
     }
-    for (int i = 0; i < mir->body_count; i++) {
-        MirBody *body = mir->bodies[i];
-        for (uint32_t b = 0; b < body->block_count; b++) {
-            for (int s = 0; s < body->blocks[b].stmt_count; s++) {
-                MirStmt *st = &body->blocks[b].stmts[s];
-                if (st->kind != MIR_STMT_ASSIGN || st->assign.rhs.kind != MIR_RV_CALL) continue;
-                MirRvalue *call = &st->assign.rhs;
-                const ResultFlow *flow = find_flow(flows, call);
-                call->call.allocates = flow && flow->allocates;
+    for (int m = 0; m < mod_count; m++) {
+        for (int i = 0; i < mods[m]->body_count; i++) {
+            MirBody *body = mods[m]->bodies[i];
+            for (uint32_t b = 0; b < body->block_count; b++) {
+                for (int s = 0; s < body->blocks[b].stmt_count; s++) {
+                    MirStmt *st = &body->blocks[b].stmts[s];
+                    if (st->kind != MIR_STMT_ASSIGN || st->assign.rhs.kind != MIR_RV_CALL) continue;
+                    MirRvalue *call = &st->assign.rhs;
+                    const ResultFlow *flow = find_flow(mods[m]->flows, call);
+                    call->call.allocates = flow && flow->allocates;
+                }
             }
         }
     }
 }
 
-static void infer_borrowed_args(MirModule *mir, Arena *arena) {
-    find_noreturn_calls(mir);
-    ResultFlows *flows = ARENA_NEW(arena, ResultFlows);
-    for (int i = 0; i < mir->body_count; i++) {
-        flows->ints_become_pointers = flows->ints_become_pointers || casts_int_to_pointer(mir->bodies[i]);
+void mir_infer_flows(MirModule *const *mods, int mod_count, Arena *arena) {
+    // One list of the functions of all the files, which each file sees through its own header
+    ResultFlows all = {0};
+    size_t total = 0;
+    for (int m = 0; m < mod_count; m++) {
+        find_noreturn_calls(mods[m]);
+        total += (size_t)mods[m]->body_count;
+        for (int i = 0; i < mods[m]->body_count; i++) {
+            all.ints_become_pointers = all.ints_become_pointers || casts_int_to_pointer(mods[m]->bodies[i]);
+        }
     }
-    flows->items = ARENA_ARRAY(arena, ResultFlow, (size_t)mir->body_count + 1);
-    for (int i = 0; i < mir->body_count; i++) {
-        const MirBody *body = mir->bodies[i];
-        bool is_prototype = body->block_count == 0 || body->blocks[0].terminator.kind == MIR_TERM_NONE;
-        if (!is_prototype) flows->items[flows->count++] = (ResultFlow){ .body = body };
+    all.items = ARENA_ARRAY(arena, ResultFlow, total + 1);
+    for (int m = 0; m < mod_count; m++) {
+        for (int i = 0; i < mods[m]->body_count; i++) {
+            const MirBody *body = mods[m]->bodies[i];
+            bool is_prototype = body->block_count == 0 || body->blocks[0].terminator.kind == MIR_TERM_NONE;
+            if (!is_prototype) all.items[all.count++] = (ResultFlow){ .body = body, .module = m };
+        }
+    }
+    for (int m = 0; m < mod_count; m++) {
+        ResultFlows *flows = ARENA_NEW(arena, ResultFlows);
+        *flows = all;
+        flows->module = m;
+        mods[m]->flows = flows;
     }
     // Functions can pass their parameters on to each other, also in circles
     for (bool changed = true; changed;) {
         changed = false;
-        for (int i = 0; i < flows->count; i++) {
-            ResultFlow *flow = &flows->items[i];
+        for (int i = 0; i < all.count; i++) {
+            ResultFlow *flow = &all.items[i];
+            const ResultFlows *flows = mods[flow->module]->flows;
             if (flow->body->param_count == 0) continue;
             uint64_t params = compute_result_flow(flows, flow->body);
             PointerUse use = compute_pointer_use(flows, flow->body, NULL, 0);
@@ -5891,23 +5917,24 @@ static void infer_borrowed_args(MirModule *mir, Arena *arena) {
     }
     for (bool changed = true; changed;) {
         changed = false;
-        for (int i = 0; i < flows->count; i++) changed |= compute_reach(flows, &flows->items[i]);
+        for (int i = 0; i < all.count; i++) changed |= compute_reach(mods[all.items[i].module]->flows, &all.items[i]);
     }
     for (bool changed = true; changed;) {
         changed = false;
-        for (int i = 0; i < flows->count; i++) {
-            ResultFlow *flow = &flows->items[i];
-            if (flow->may_free || !calls_what_may_free(flows, flow->body)) continue;
+        for (int i = 0; i < all.count; i++) {
+            ResultFlow *flow = &all.items[i];
+            if (flow->may_free || !calls_what_may_free(mods[flow->module]->flows, flow->body)) continue;
             flow->may_free = changed = true;
         }
     }
-    find_allocators(mir, flows);
-    for (int i = 0; i < mir->body_count; i++) {
-        if (mir->bodies[i]->block_count == 0) continue;
-        mark_borrowed_args(flows, mir->bodies[i]);
-        find_given_up(flows, mir->bodies[i], arena);
+    find_allocators(mods, mod_count, &all);
+    for (int m = 0; m < mod_count; m++) {
+        for (int i = 0; i < mods[m]->body_count; i++) {
+            if (mods[m]->bodies[i]->block_count == 0) continue;
+            mark_borrowed_args(mods[m]->flows, mods[m]->bodies[i]);
+            find_given_up(mods[m]->flows, mods[m]->bodies[i], arena);
+        }
     }
-    mir->flows = flows;
 }
 
 // ----------------------------------------------------------------------------
@@ -7054,6 +7081,92 @@ static int compare_ptr_ids(const void *a, const void *b) {
     return (uintptr_t)*x < (uintptr_t)*y ? -1 : (uintptr_t)*x > (uintptr_t)*y;
 }
 
+// The names of functions and globals that the files checked together refer to: a call, an
+// address, or a use of a global, also in a global's initializer
+typedef struct NameUses {
+    InternedStr *names;   // Sorted
+    int *module;          // Per name: the one file that refers to it, or -1 for several
+    int count;
+} NameUses;
+
+typedef struct {
+    InternedStr name;
+    int module;
+} NameUse;
+
+static int compare_name_uses(const void *a, const void *b) {
+    return compare_ptr_ids(&((const NameUse *)a)->name, &((const NameUse *)b)->name);
+}
+
+static void add_name_use(NameUse **uses, size_t *n, size_t *cap, InternedStr name, int module) {
+    if (!name) return;
+    if (*n == *cap) {
+        *cap *= 2;
+        *uses = xrealloc(*uses, *cap * sizeof(NameUse));
+    }
+    (*uses)[(*n)++] = (NameUse){ name, module };
+}
+
+static NameUses *find_name_uses(MirModule *const *mods, int mod_count) {
+    size_t n = 0, cap = 256;
+    NameUse *uses = xmalloc(cap * sizeof(NameUse));
+    for (int m = 0; m < mod_count; m++) {
+        const MirModule *mir = mods[m];
+        for (int i = 0; i < mir->body_count; i++) {
+            const MirBody *body = mir->bodies[i];
+            for (uint32_t l = 0; l < body->local_count; l++) add_name_use(&uses, &n, &cap, body->locals[l].global, m);
+            for (uint32_t b = 0; b < body->block_count; b++) {
+                for (int s = 0; s < body->blocks[b].stmt_count; s++) {
+                    const MirStmt *st = &body->blocks[b].stmts[s];
+                    if (st->kind != MIR_STMT_ASSIGN) continue;
+                    const MirRvalue *rhs = &st->assign.rhs;
+                    if (rhs->kind == MIR_RV_CALL && !rhs->call.is_indirect) add_name_use(&uses, &n, &cap, rhs->call.func_name, m);
+                    if (rhs->kind == MIR_RV_CALL && rhs->call.link_name) add_name_use(&uses, &n, &cap, rhs->call.link_name, m);
+                    if (rhs->kind == MIR_RV_GLOBAL_ADDR || rhs->kind == MIR_RV_FUNC_ADDR) {
+                        add_name_use(&uses, &n, &cap, rhs->global_name, m);
+                    }
+                }
+            }
+        }
+        for (int i = 0; i < mir->global_count; i++) {
+            const HirGlobal *g = &mir->globals[i];
+            for (int k = 0; k < g->init_count; k++) {
+                if (g->inits[k].kind == HIR_INIT_ADDR) add_name_use(&uses, &n, &cap, g->inits[k].str_val, m);
+            }
+        }
+        for (int i = 0; i < mir->alias_count; i++) add_name_use(&uses, &n, &cap, mir->aliases[i].target, m);
+    }
+    if (n > 0) qsort(uses, n, sizeof(NameUse), compare_name_uses);
+    NameUses *out = xmalloc(sizeof(NameUses));
+    out->names = xmalloc((n + 1) * sizeof(InternedStr));
+    out->module = xmalloc((n + 1) * sizeof(int));
+    out->count = 0;
+    for (size_t i = 0; i < n; i++) {
+        int last = out->count - 1;
+        if (last >= 0 && out->names[last] == uses[i].name) {
+            if (out->module[last] != uses[i].module) out->module[last] = -1;
+            continue;
+        }
+        out->names[out->count] = uses[i].name;
+        out->module[out->count++] = uses[i].module;
+    }
+    free(uses);
+    return out;
+}
+
+static void free_name_uses(NameUses *uses) {
+    free(uses->names);
+    free(uses->module);
+    free(uses);
+}
+
+// Whether a file other than number `module` refers to `name`
+static bool used_elsewhere(const NameUses *uses, int module, InternedStr name) {
+    if (!uses || !name || uses->count == 0) return false;
+    InternedStr *at = bsearch(&name, uses->names, (size_t)uses->count, sizeof(InternedStr), compare_ptr_ids);
+    return at && uses->module[at - uses->names] != module;
+}
+
 typedef struct {
     InternedStr symbol;
     size_t offset;
@@ -7105,7 +7218,9 @@ static void spread_may_null(GlobalFacts *f, const MirModule *mir, const BodyGlob
 }
 
 // Works out GlobalFacts. Returns false if there is nothing to know.
-static bool find_global_facts(const MirModule *mir, DiagEngine *diag, const NeverNull *never_null, GlobalFacts *f) {
+// `uses` is of the files checked together, of which this is number `module`, or NULL
+static bool find_global_facts(const MirModule *mir, DiagEngine *diag, const NeverNull *never_null,
+                              const NameUses *uses, int module, GlobalFacts *f) {
     int n_bodies = mir->body_count;
     *f = (GlobalFacts){0};
     CheckCtx all = { .globals = mir->globals, .global_count = mir->global_count, .flows = mir->flows };
@@ -7172,6 +7287,9 @@ static bool find_global_facts(const MirModule *mir, DiagEngine *diag, const Neve
         const MirBody *b = mir->bodies[i];
         if (is_defined_body(b) && !b->is_static && strcmp(b->name, "main") == 0) whole = true;
     }
+    // Of files checked together, the others may use what they name of this one
+    #define OUTSIDE_SEES(x) (!(x)->is_static && (!whole || used_elsewhere(uses, module, (x)->name) || \
+                                                  used_elsewhere(uses, module, (x)->link_name)))
 
     // Calls by name
     f->names = xmalloc(((size_t)n_bodies + 1) * sizeof(InternedStr));
@@ -7223,7 +7341,7 @@ static bool find_global_facts(const MirModule *mir, DiagEngine *diag, const Neve
     } while (0)
     for (int i = 0; i < mir->global_count; i++) {
         const HirGlobal *g = &mir->globals[i];
-        if (g->is_extern || (!g->is_static && !whole)) escaped[i] = true;
+        if (g->is_extern || OUTSIDE_SEES(g)) escaped[i] = true;
         for (int k = 0; k < g->init_count; k++) {
             if (g->inits[k].kind != HIR_INIT_ADDR) continue;
             const HirGlobal *to = find_global(&all, g->inits[k].str_val);
@@ -7334,10 +7452,11 @@ static bool find_global_facts(const MirModule *mir, DiagEngine *diag, const Neve
         bool taken = n_addressed > 0 &&
                      (bsearch(&b->name, addressed, n_addressed, sizeof(char *), compare_names) ||
                       (b->link_name && bsearch(&b->link_name, addressed, n_addressed, sizeof(char *), compare_names)));
-        from_outside[i] = taken || b->is_weak || (!whole && !b->is_static);
+        from_outside[i] = taken || b->is_weak || OUTSIDE_SEES(b);
         f->is_root[i] = from_outside[i] || !called[i] || strcmp(b->name, "main") == 0 || b->is_constructor ||
                         b->is_destructor;
     }
+    #undef OUTSIDE_SEES
     free(called);
     free(addressed);
 
@@ -7602,50 +7721,69 @@ static void free_global_facts(GlobalFacts *f) {
 
 // Works out which allocators (see find_allocators) never return null, as `xmalloc` does when
 // it stops the program if `malloc` fails. Returns whether any does.
-static bool find_allocator_nulls(const MirModule *mir, DiagEngine *diag, const NeverNull *never_null) {
-    bool any = false;
+static void free_never_null(NeverNull *never_null) {
+    free(never_null->first);
+    free(never_null->offset);
+    free(never_null->is_set);
+}
+
+// The flow of `body`, of the file whose functions `flows` shows, or NULL for a prototype
+static ResultFlow *body_flow(const ResultFlows *flows, const MirBody *body) {
+    for (int k = 0; k < flows->count; k++) {
+        if (flows->items[k].body == body) return &flows->items[k];
+    }
+    return NULL;
+}
+
+// Finds the allocators, in all the files, that never return null
+static void find_allocator_nulls(MirModule *const *mods, int mod_count, DiagEngine *diag) {
     // An allocator may return another's result: what is known of callees helps their callers
     for (bool changed = true; changed;) {
         changed = false;
-        for (int i = 0; i < mir->body_count; i++) {
-            ResultFlow *flow = NULL;
-            for (int k = 0; k < mir->flows->count; k++) {
-                if (mir->flows->items[k].body == mir->bodies[i]) flow = &mir->flows->items[k];
+        for (int m = 0; m < mod_count; m++) {
+            const MirModule *mir = mods[m];
+            bool any = false;
+            for (int i = 0; i < mir->body_count && !any; i++) {
+                const ResultFlow *flow = body_flow(mir->flows, mir->bodies[i]);
+                any = flow && flow->allocates && !flow->nonnull;
             }
-            if (!flow || !flow->allocates || flow->nonnull) continue;
-            bool nonnull = false;
-            mir_check_body(mir, mir->bodies[i], diag, never_null, NULL, NULL, i, NULL, &nonnull);
-            if (nonnull) flow->nonnull = changed = any = true;
+            if (!any) continue;
+            // The global pointers never null so far: allocators found may add to them
+            NeverNull never_null = find_never_null(mir, diag);
+            for (int i = 0; i < mir->body_count; i++) {
+                ResultFlow *flow = body_flow(mir->flows, mir->bodies[i]);
+                if (!flow || !flow->allocates || flow->nonnull) continue;
+                bool nonnull = false;
+                mir_check_body(mir, mir->bodies[i], diag, &never_null, NULL, NULL, i, NULL, &nonnull);
+                if (nonnull) flow->nonnull = changed = true;
+            }
+            free_never_null(&never_null);
         }
     }
-    return any;
 }
 
-void mir_check_safety(const MirModule *mir, DiagEngine *diag) {
-    NeverNull never_null = find_never_null(mir, diag);
-    if (find_allocator_nulls(mir, diag, &never_null)) {
-        // Global pointers set from them may now be known never to be null
-        free(never_null.first);
-        free(never_null.offset);
-        free(never_null.is_set);
-        never_null = find_never_null(mir, diag);
-    }
-    GlobalFacts facts;
-    bool has_facts = find_global_facts(mir, diag, &never_null, &facts);
-    for (int i = 0; i < mir->body_count; i++) {
-        const MirBody *body = mir->bodies[i];
-        if (body->is_noreturn && body->block_count > 0 && body->blocks[0].terminator.kind != MIR_TERM_NONE &&
-            can_return(body)) {
-            char msg[200];
-            snprintf(msg, sizeof(msg), "`%s` is declared `noreturn`, but it may return", body->name);
-            diag_emit(diag, DIAG_ERROR, body->span, msg, "null checks that call it rely on this");
+void mir_check_safety(MirModule *const *mods, int mod_count, DiagEngine *diag) {
+    find_allocator_nulls(mods, mod_count, diag);
+    NameUses *name_uses = mod_count > 1 ? find_name_uses(mods, mod_count) : NULL;
+    for (int m = 0; m < mod_count; m++) {
+        const MirModule *mir = mods[m];
+        NeverNull never_null = find_never_null(mir, diag);
+        GlobalFacts facts;
+        bool has_facts = find_global_facts(mir, diag, &never_null, name_uses, m, &facts);
+        for (int i = 0; i < mir->body_count; i++) {
+            const MirBody *body = mir->bodies[i];
+            if (body->is_noreturn && body->block_count > 0 && body->blocks[0].terminator.kind != MIR_TERM_NONE &&
+                can_return(body)) {
+                char msg[200];
+                snprintf(msg, sizeof(msg), "`%s` is declared `noreturn`, but it may return", body->name);
+                diag_emit(diag, DIAG_ERROR, body->span, msg, "null checks that call it rely on this");
+            }
+            mir_check_body(mir, body, diag, &never_null, NULL, has_facts ? &facts : NULL, i, NULL, NULL);
         }
-        mir_check_body(mir, body, diag, &never_null, NULL, has_facts ? &facts : NULL, i, NULL, NULL);
+        if (has_facts) free_global_facts(&facts);
+        free_never_null(&never_null);
     }
-    if (has_facts) free_global_facts(&facts);
-    free(never_null.first);
-    free(never_null.offset);
-    free(never_null.is_set);
+    if (name_uses) free_name_uses(name_uses);
 }
 
 // ============================================================================

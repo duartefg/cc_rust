@@ -105,10 +105,12 @@ test: $(TARGET) | $(OBJ_DIR)
 	@grep -q "error: cannot apply \`&\` to \`double\` and \`int\`" $(OBJ_DIR)/bitwise_err.txt
 	@grep -q "error: cannot apply \`%=\` to \`double\` and \`int\`" $(OBJ_DIR)/bitwise_err.txt
 	@echo "  bitwise_type_error -> non-integer operands rejected"
-	@# Each tests/reject/*.c must fail with exactly its `// expect-error:` lines (plus any `// expect-note:`)
+	@# Each tests/reject/*.c must fail with exactly its `// expect-error:` lines (plus any `// expect-note:`).
+	@# A test is checked together with the files its `// also-compile:` lines name, next to it.
 	@for f in $(TEST_DIR)/reject/*.c; do \
 		err=$(OBJ_DIR)/reject_err.txt; \
-		if timeout 10 $(CC_RUST) $$f --no-color -o $(OBJ_DIR)/reject_bin 2> $$err; then \
+		also=$$(sed -n "s|^// also-compile: |$$(dirname $$f)/|p" $$f); \
+		if timeout 10 $(CC_RUST) $$f $$also --no-color -o $(OBJ_DIR)/reject_bin 2> $$err; then \
 			echo "FAIL: $$f should have been rejected"; exit 1; \
 		fi; \
 		want=$$(grep -c '^// expect-error: ' $$f); \
@@ -125,7 +127,8 @@ test: $(TARGET) | $(OBJ_DIR)
 	@# Each tests/accept/*.c must compile cleanly and exit with its `// expect-exit:` status
 	@for f in $(TEST_DIR)/accept/*.c; do \
 		name=$$(basename $$f .c); \
-		$(CC_RUST) $$f --no-color -o $(OBJ_DIR)/accept_$$name || { echo "FAIL: $$f was rejected"; exit 1; }; \
+		also=$$(sed -n "s|^// also-compile: |$$(dirname $$f)/|p" $$f); \
+		$(CC_RUST) $$f $$also --no-color -o $(OBJ_DIR)/accept_$$name || { echo "FAIL: $$f was rejected"; exit 1; }; \
 		want=$$(sed -n 's|^// expect-exit: ||p' $$f); \
 		./$(OBJ_DIR)/accept_$$name; got=$$?; \
 		if [ "$$want" != "$$got" ]; then echo "FAIL: $$f exited $$got, expected $$want"; exit 1; fi; \
