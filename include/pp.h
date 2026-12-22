@@ -5,6 +5,10 @@
 #include "lexer.h"
 #include "diag.h"
 
+// Whether `name` is `__builtin_` and a library function gcc also has as a built-in, such
+// as `__builtin_memcpy`
+bool pp_is_library_builtin(const char *name, size_t len);
+
 // Open `#include` files. Exceeding it is a compile error (it stops unbounded recursion).
 #define PP_MAX_INCLUDE_DEPTH 200
 // Macros expanding inside macros. Exceeding it is a compile error.

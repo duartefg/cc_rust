@@ -1103,6 +1103,24 @@ static const char *const FEATURES[] = {
     "c_alignas", "c_alignof", "c_atomic", "c_generic_selections", "c_static_assert", "c_thread_local",
 };
 
+// Library functions that gcc also has as `__builtin_NAME`: a call of `__builtin_memcpy` is
+// one of `memcpy`, which the program declares
+static const char *const LIBRARY_BUILTINS[] = {
+    "memcpy", "memmove", "memset", "memcmp", "memchr", "strlen", "strcmp", "strncmp", "strcpy", "strncpy",
+    "strcat", "strchr", "strrchr", "strstr", "abs", "labs", "llabs", "fabs", "fabsf", "floor", "floorf", "ceil",
+    "ceilf", "round", "roundf", "trunc", "truncf", "sqrt", "sqrtf", "fmod", "pow", "exp", "log", "log2", "log10",
+    "sin", "cos", "fmin", "fmax", "copysign", "malloc", "calloc", "realloc", "free", "abort", "exit",
+    "printf", "fprintf", "snprintf", "sprintf", "puts", "putchar",
+};
+
+bool pp_is_library_builtin(const char *name, size_t len) {
+    if (len <= 10 || memcmp(name, "__builtin_", 10) != 0) return false;
+    for (size_t i = 0; i < sizeof(LIBRARY_BUILTINS) / sizeof(LIBRARY_BUILTINS[0]); i++) {
+        if (strlen(LIBRARY_BUILTINS[i]) == len - 10 && memcmp(LIBRARY_BUILTINS[i], name + 10, len - 10) == 0) return true;
+    }
+    return false;
+}
+
 // `__has_builtin(name)` and the others, read raw from the queue: 1 if `name` is in `names`
 static PPToken eval_has_name(Preprocessor *pp, const PPToken *name, const char *const *names, size_t count) {
     PPToken result = { .tok = token_with_text(pp, name->tok, TOKEN_NUMBER, "0") };
@@ -1124,11 +1142,11 @@ static PPToken eval_has_name(Preprocessor *pp, const PPToken *name, const char *
         s += 2;
         len -= 4;
     }
-    for (size_t i = 0; i < count; i++) {
-        if ((int)strlen(names[i]) == len && memcmp(names[i], s, len) == 0) {
-            result.tok = token_with_text(pp, name->tok, TOKEN_NUMBER, "1");
-        }
+    bool found = names == BUILTINS && pp_is_library_builtin(s, (size_t)len);
+    for (size_t i = 0; i < count && !found; i++) {
+        found = (int)strlen(names[i]) == len && memcmp(names[i], s, len) == 0;
     }
+    if (found) result.tok = token_with_text(pp, name->tok, TOKEN_NUMBER, "1");
     return result;
 }
 

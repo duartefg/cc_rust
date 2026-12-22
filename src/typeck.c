@@ -1,4 +1,5 @@
 #include "hir.h"
+#include "pp.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -2954,6 +2955,25 @@ static HirExpr *check_expr_kind(TypeChecker *tc, const AstExpr *expr) {
                 if (strncmp(name, "__atomic_", 9) == 0 || strncmp(name, "__sync_", 7) == 0) {
                     HirExpr *done = check_atomic_builtin(tc, expr, out);
                     if (done) return done;
+                }
+                // `__builtin_memcpy(...)` is `memcpy(...)`
+                if (pp_is_library_builtin(name, strlen(name))) {
+                    InternedStr lib = intern_cstr(tc->interner, name + 10);
+                    Symbol *sym = lookup_symbol(tc, lib);
+                    if (sym && sym->func_def) {
+                        AstExpr *callee = ARENA_NEW(tc->arena, AstExpr);
+                        *callee = *callee_ast;
+                        callee->ident = lib;
+                        AstExpr *call = ARENA_NEW(tc->arena, AstExpr);
+                        *call = *expr;
+                        call->call.callee = callee;
+                        return check_expr_kind(tc, call);
+                    }
+                    char msg[160], label[96];
+                    snprintf(msg, sizeof(msg), "`%s` is `%s`, which is not declared here", name, lib);
+                    snprintf(label, sizeof(label), "declare `%s`, or include the header that does", lib);
+                    diag_emit(tc->diag, DIAG_ERROR, callee_ast->span, msg, label);
+                    return out;
                 }
                 char msg[128];
                 snprintf(msg, sizeof(msg), "cannot find function `%s` in this scope", name);
