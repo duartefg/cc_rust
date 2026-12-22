@@ -3455,6 +3455,7 @@ typedef struct {
     bool is_unknown_call; // ACC_MOVE: passed to a function that may do anything with it
     bool is_plain_data;   // ACC_BORROW_MUT: lent to a function, and there are no pointers in it
     bool frees_nothing;   // ACC_BORROW_MUT: only lent to a function that frees no memory
+    bool leaves_alive;    // ACC_BORROW_MUT: lent to a function that neither frees nor keeps the pointer
     bool is_reassigned;   // ACC_WRITE: the memory that a pointer pointed to before it was set
     bool is_handoff;      // ACC_READ: a copy of the pointer is handed out, see access_pointer_handoff
     bool ends_with_call;  // ACC_READ, ACC_BORROW_SHARED: only lent to calls that keep nothing of it
@@ -3473,6 +3474,7 @@ typedef enum {
     HOLD_CERTAIN,            // Not only as the result of an unknown function
     HOLD_INTO,               // It, or a pointer stored where it points, may point into that memory itself
     HOLD_DIRECT,             // The function borrowed the memory itself, and did not get the pointer from a call
+    HOLD_LOADED,             // It may have been read out of the borrowed memory, or out of what that leads to
     HOLD_CLASSES
 } LoanClass;
 
@@ -3845,10 +3847,14 @@ static void holds_add_classes(const BorrowCk *bc, uint64_t *H, MirOperand op, ui
     for (uint32_t w = 0; w < bc->lw; w++) {
         if (gives[w / bc->cw]) acc[w] |= src[w];
     }
+    // `e = *d`, `e = d->next`: a pointer read through the borrowing pointer
+    if (op.place.deref && gives[HOLD_LOADED]) {
+        for (uint32_t w = 0; w < bc->cw; w++) acc[HOLD_LOADED * bc->cw + w] |= src[HOLD_ANY * bc->cw + w];
+    }
 }
 
 static void holds_add_operand(const BorrowCk *bc, uint64_t *H, MirOperand op, uint64_t *acc) {
-    static const bool all[HOLD_CLASSES] = { true, true, true, true };
+    static const bool all[HOLD_CLASSES] = { true, true, true, true, true };
     holds_add_classes(bc, H, op, acc, all);
 }
 
@@ -3972,7 +3978,7 @@ static void holds_transfer(const BorrowCk *bc, uint64_t *H, const MirStmt *st, i
     uint64_t *acc = bc->scratch;
     memset(acc, 0, lw * sizeof(uint64_t));
     if (loan >= 0) {
-        for (int c = 0; c < HOLD_CLASSES; c++) bit_set(acc + c * bc->cw, (uint32_t)loan);
+        for (int c = 0; c < HOLD_LOADED; c++) bit_set(acc + c * bc->cw, (uint32_t)loan);
     }
     // Only pointers carry borrows: `int v = *p` does not keep `p`'s loans alive
     HirType *dst_ty = mir_place_type(bc->body, lhs);
@@ -4013,8 +4019,16 @@ static void holds_transfer(const BorrowCk *bc, uint64_t *H, const MirStmt *st, i
                     [HOLD_CERTAIN] = !is_unknown_call(bc->flows, &rhs),
                     [HOLD_INTO] = is_captured ||
                                   (returned && may_be_inside(dst_ty->pointee, pointed_to(rhs.call.args[a].type), 0)),
+                    [HOLD_LOADED] = true,
                 };
                 holds_add_classes(bc, H, rhs.call.args[a], acc, gives);
+                // `e = first(d)` may be a pointer that was stored in the borrowed memory
+                MirOperand arg = rhs.call.args[a];
+                uint32_t as = arg.kind != MIR_OP_COPY ? NO_SLOT : arg.place.deref ? arg.place.local : slot_of_place(t, arg.place);
+                if (as != NO_SLOT) {
+                    const uint64_t *src = holds(bc, H, as);
+                    for (uint32_t w = 0; w < bc->cw; w++) acc[HOLD_LOADED * bc->cw + w] |= src[HOLD_ANY * bc->cw + w];
+                }
             }
             break;
         default:
@@ -4182,6 +4196,7 @@ static void add_access(AccessList *list, BorrowPlace place, AccessKind kind, con
     a->place = place;
     a->kind = kind;
     a->is_unknown_call = a->is_plain_data = a->frees_nothing = a->is_reassigned = false;
+    a->leaves_alive = false;
     a->is_handoff = a->ends_with_call = false;
     snprintf(a->name, sizeof(a->name), "%s", name);
 }
@@ -4295,6 +4310,8 @@ static void collect_accesses(const BorrowCk *bc, const MirStmt *st, AccessList *
                         if (lent->kind == ACC_BORROW_MUT && only_reads_arg(bc->flows, &rhs, a)) lent->kind = ACC_BORROW_SHARED;
                         lent->ends_with_call = !call_may_keep(bc->flows, &rhs, a);
                         lent->frees_nothing = frees_nothing(bc->flows, &rhs);
+                        ArgUse au = arg_use(bc->flows, &rhs, a);
+                        lent->leaves_alive = !au.kept && !au.freed && !au.numbered;
                         list->items[before].is_unknown_call = is_unknown_call(bc->flows, &rhs);
                         list->items[before].is_plain_data = !may_hold_pointer(pointed_to(arg.type));
                     }
@@ -4479,11 +4496,12 @@ static bool is_harmless_access(const BorrowCk *bc, const Access *acc, const Slot
     bool is_lent = acc->kind == ACC_BORROW_MUT && acc->is_plain_data;
     bool may_free = acc->kind == ACC_WRITE && (acc->is_reassigned || owns_in(bc, slots, acc->place));
     if (acc->kind == ACC_BORROW_MUT) {
-        bool any_certain = false, any_direct = false;
+        bool any_certain = false, any_direct = false, any_loaded = false;
         for (uint32_t s = 0; s < bc->n_slots; s++) {
             if (!bit_get(holders, s)) continue;
             any_certain = any_certain || holds_loan(bc, s, l, HOLD_CERTAIN);
             any_direct = any_direct || holds_loan(bc, s, l, HOLD_DIRECT);
+            any_loaded = any_loaded || holds_loan(bc, s, l, HOLD_LOADED);
         }
         // `Node *node = find(table); Node *slot = free_slot(table);`: `node` points into
         // `*table`, and all of that is still there after the second call
@@ -4492,6 +4510,11 @@ static bool is_harmless_access(const BorrowCk *bc, const Access *acc, const Slot
         // to it. Memory this function owns, or its locals, keep the strict rule.
         bool is_foreign = acc->place.deref && slots[acc->place.key].prov == PROV_UNKNOWN && bc->loans[l].mut;
         if (acc->frees_nothing && (!any_direct || is_foreign)) return true;
+        // `strm = &state->strm; gz_init(state); strm->avail_in = 0;`: `gz_init` may free other
+        // memory, but neither frees `state` nor keeps it where something else could, so
+        // `*state` is still there, and `strm` still points into it. A pointer read out of
+        // `*state` before the call, as `buf = *(&state->buf)`, may have been freed by it.
+        if (acc->leaves_alive && is_foreign && !any_loaded) return true;
         // `found = lookup(list); list->head = NULL;`, see is_harmless_move: a guess
         if (acc->place.deref && slots[acc->place.key].prov == PROV_UNKNOWN && !any_certain) return true;
     }

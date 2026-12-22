@@ -62,7 +62,7 @@ int maybe_owner(int *other, int c) {
     return *view;
 }
 int same_member(struct Pair *r) { int *x = &r->x; r->x = 2; return *x; }
-int whole(struct Vec *w) { int **d = &w->data; clear(w); return **d; }
+int whole(struct Vec *w) { int **d = &w->data; int *e = *d; clear(w); return *e; }
 int lent(struct Vec *s) { const struct Vec *view = s; clear(s); return view->data[0]; }
 // Pointers kept in arrays
 struct Table { char *names[4]; struct { int *p; } rows[2]; };
