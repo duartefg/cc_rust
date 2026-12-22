@@ -1883,6 +1883,17 @@ static void emit_function(CodegenCtx *cg, const MirBody *body) {
     if (cg->entry_off) fprintf(cg->out, "    leaq -8(%%r10), %%rsp\n");
     fprintf(cg->out, "    ret\n");
     fprintf(cg->out, "    .size %s, .-%s\n\n", sym, sym);
+    // A constructor's address in `.init_array`, which the loader calls before `main`, and a
+    // destructor's in `.fini_array`, after it. As in gcc, the linker sorts `.init_array.N`
+    // by `N`, and runs `.fini_array` backwards.
+    for (int k = 0; k < 2; k++) {
+        if (!(k ? body->is_destructor : body->is_constructor)) continue;
+        const char *section = k ? ".fini_array" : ".init_array";
+        int priority = k ? body->dtor_priority : body->ctor_priority;
+        if (priority >= 0) fprintf(cg->out, "    .section %s.%05d,\"aw\"\n", section, priority);
+        else fprintf(cg->out, "    .section %s,\"aw\"\n", section);
+        fprintf(cg->out, "    .balign 8\n    .quad %s\n    .text\n\n", sym);
+    }
 
     free(cg->local_offsets);
     free(cg->local_regs);

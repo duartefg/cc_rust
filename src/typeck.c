@@ -5263,6 +5263,17 @@ static bool declares_function(TypeChecker *tc, const AstDecl *d) {
     return ty && ty->kind == HIR_TY_FUNC;
 }
 
+// The priority of `constructor(N)` or `destructor(N)`: -1 for none, or after an error
+static int init_priority(TypeChecker *tc, const AstExpr *e) {
+    long long n = 0;
+    if (!e || !eval_int_constant(tc, e, "priority", &n)) return -1;
+    if (n < 0 || n > 65535) {
+        diag_emit(tc->diag, DIAG_ERROR, e->span, "a priority must be from 0 to 65535", "out of range");
+        return -1;
+    }
+    return (int)n;
+}
+
 // Registers function declaration `d`. A function may be declared any number of times
 // with the same type, and defined once; calls use the first declaration.
 static HirFunction *declare_function(TypeChecker *tc, const AstDecl *d) {
@@ -5276,8 +5287,21 @@ static HirFunction *declare_function(TypeChecker *tc, const AstDecl *d) {
     fn->span = d->span;
     fn->is_noreturn = !by_typedef && d->func.is_noreturn;
     fn->has_volatile = !by_typedef && d->func.has_volatile;
+    fn->ctor_priority = fn->dtor_priority = -1;
+    if (!by_typedef) {
+        const AstInitAttrs *init = &d->func.init;
+        fn->is_constructor = init->is_constructor;
+        fn->is_destructor = init->is_destructor;
+        fn->ctor_priority = init_priority(tc, init->ctor_priority);
+        fn->dtor_priority = init_priority(tc, init->dtor_priority);
+    }
     fn->return_type = tc->ty_error;
     if (fty->kind == HIR_TY_FUNC) {
+        if ((fn->is_constructor || fn->is_destructor) && (fty->func.param_count > 0 || fty->func.is_variadic)) {
+            diag_emit(tc->diag, DIAG_ERROR, d->span,
+                      fn->is_constructor ? "a constructor cannot have parameters" : "a destructor cannot have parameters",
+                      "it is called with no arguments");
+        }
         fn->return_type = fty->func.ret;
         fn->param_count = fty->func.param_count;
         fn->is_variadic = fty->func.is_variadic;
@@ -5327,6 +5351,15 @@ static HirFunction *declare_function(TypeChecker *tc, const AstDecl *d) {
     fn->is_static = first->is_static;
     first->is_noreturn = first->is_noreturn || fn->is_noreturn;
     fn->is_noreturn = first->is_noreturn;
+    // `constructor` on any declaration counts for the definition
+    first->is_constructor = first->is_constructor || fn->is_constructor;
+    first->is_destructor = first->is_destructor || fn->is_destructor;
+    if (fn->ctor_priority >= 0) first->ctor_priority = fn->ctor_priority;
+    if (fn->dtor_priority >= 0) first->dtor_priority = fn->dtor_priority;
+    fn->is_constructor = first->is_constructor;
+    fn->is_destructor = first->is_destructor;
+    fn->ctor_priority = first->ctor_priority;
+    fn->dtor_priority = first->dtor_priority;
     prev->is_defined = prev->is_defined || has_body;
     return fn;
 }

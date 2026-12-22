@@ -320,6 +320,26 @@ static void parse_attribute(Parser *p, AstAttr **attrs) {
     }
     if (token_is(name, "noreturn") || token_is(name, "__noreturn__")) p->is_noreturn = true;
     if (token_is(name, "transparent_union") || token_is(name, "__transparent_union__")) p->saw_transparent = true;
+    bool is_ctor = token_is(name, "constructor") || token_is(name, "__constructor__");
+    if (is_ctor || token_is(name, "destructor") || token_is(name, "__destructor__")) {
+        AstExpr *priority = NULL;
+        if (match(p, TOKEN_LPAREN)) {
+            priority = parse_constant_operand(p);
+            consume(p, TOKEN_RPAREN, "expected `)` after the priority", "expected `)`");
+        }
+        if (is_ctor) {
+            p->init_attrs.is_constructor = true;
+            if (priority) p->init_attrs.ctor_priority = priority;
+        } else {
+            p->init_attrs.is_destructor = true;
+            if (priority) p->init_attrs.dtor_priority = priority;
+        }
+        return;
+    }
+    if ((token_is(name, "cleanup") || token_is(name, "__cleanup__"))) {
+        parser_error_at(p, name, "`__attribute__((cleanup))` is not supported",
+                        "its function would not be called at the end of the scope");
+    }
     if (token_is(name, "mode") || token_is(name, "__mode__")) {
         parse_mode(p, name);
         return;
@@ -1035,8 +1055,10 @@ static AstType *parse_declarator_suffixes(Parser *p, AstType *type) {
         ArenaVec params = {0};
         bool variadic = false;
         bool is_noreturn = p->is_noreturn;   // Not that of a function pointer in the list
+        AstInitAttrs init_attrs = p->init_attrs;
         parse_param_list(p, &params, &variadic);
         p->is_noreturn = is_noreturn;
+        p->init_attrs = init_attrs;
         consume(p, TOKEN_RPAREN, "expected `)` after function parameters", "expected `)`");
         t->kind = TYPE_FUNCTION;
         t->func.params = params.data;
@@ -2449,6 +2471,7 @@ static void parse_external_declaration(Parser *p, ArenaVec *out) {
     }
     DeclSpecs specs;
     p->is_noreturn = false;
+    p->init_attrs = (AstInitAttrs){0};
     p->has_volatile = p->in_typedef;
     parse_decl_specs(p, &specs);
     flush_pending(p, out);
@@ -2493,6 +2516,7 @@ static void parse_external_declaration(Parser *p, ArenaVec *out) {
             decl->asm_name = asm_name;
             decl->func.type = type;
             decl->func.is_noreturn = p->is_noreturn;
+            decl->func.init = p->init_attrs;
             refuse_aligned(p, attrs, "a function");
             ARENA_VEC_PUSH(p->arena, *out, AstDecl *) = decl;
             if (first && match(p, TOKEN_LBRACE)) {

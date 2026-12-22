@@ -38,6 +38,12 @@ struct HirType;
 
 // `packed` or `aligned` from an `__attribute__`: the attributes that change a layout.
 // Lists run from the last one written to the first.
+// `constructor` and `destructor`: the function runs before `main`, or after it returns
+typedef struct {
+    bool is_constructor, is_destructor;
+    struct AstExpr *ctor_priority, *dtor_priority;   // `constructor(N)`: lower runs first; NULL for none
+} AstInitAttrs;
+
 typedef struct AstAttr {
     bool is_packed;            // Else `aligned`
     struct AstExpr *align;     // `aligned(N)`; NULL for plain `aligned`, which means 16
@@ -416,6 +422,7 @@ typedef struct AstDecl {
             AstStmt *body;     // NULL for a declaration
             bool is_noreturn;  // `_Noreturn` or `__attribute__((noreturn))`
             bool has_volatile; // `volatile` appears in it, maybe through a typedef
+            AstInitAttrs init; // `constructor`, `destructor`
         } func;
 
         struct {
@@ -482,6 +489,7 @@ typedef struct {
     bool had_error;
     bool is_noreturn;   // The declaration being parsed has said so far that the function never returns
     bool saw_transparent;   // `transparent_union` was among the attributes read since it was cleared
+    AstInitAttrs init_attrs;  // `constructor` and `destructor` read for the declaration being parsed
     bool has_volatile;  // `volatile` appeared in the declaration being parsed, or in a typedef
     int mode;           // `mode(...)` in the attributes just read: size in bytes, -4 and -8 for SF and DF, or 0
     bool in_typedef;    // It appeared in a typedef, so any later function may use it

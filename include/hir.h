@@ -358,6 +358,8 @@ typedef struct {
     bool is_variadic;     // Declared with a trailing `...`
     bool is_noreturn;     // Declared never to return
     bool has_volatile;    // `volatile` appears in its definition
+    bool is_constructor, is_destructor;   // Runs before `main`, or after it returns
+    int ctor_priority, dtor_priority;     // `constructor(N)`: lower runs first; -1 for none
     uint32_t local_count; // Total locals + params in function (for MIR slots)
     HirStmt *body;
     Span span;

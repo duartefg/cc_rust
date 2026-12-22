@@ -169,6 +169,8 @@ typedef struct {
     bool is_variadic;
     bool is_noreturn;     // Declared never to return
     bool has_volatile;    // `volatile` appears in it: its named locals stay in memory
+    bool is_constructor, is_destructor;   // Runs before `main`, or after it returns
+    int ctor_priority, dtor_priority;     // `constructor(N)`: lower runs first; -1 for none
 
     MirLocalDecl *locals;
     uint32_t local_count;
