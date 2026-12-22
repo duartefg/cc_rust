@@ -70,6 +70,13 @@ static void parser_error_at(Parser *p, Token tok, const char *msg, const char *l
     diag_emit(p->diag, DIAG_ERROR, tok.span, msg, label);
 }
 
+// An error in what was read, at `span`: parsing goes on as usual
+static void parser_error_at_span(Parser *p, Span span, const char *msg, const char *label) {
+    if (p->too_deep) return;
+    p->had_error = true;
+    diag_emit(p->diag, DIAG_ERROR, span, msg, label);
+}
+
 static bool consume(Parser *p, TokenType type, const char *msg, const char *label) {
     if (check(p, type)) {
         advance(p);
@@ -317,6 +324,46 @@ static AstType *with_mode(Parser *p, AstType *type, AstModeAttr specs_mode) {
 }
 
 // One attribute inside `__attribute__((...))`. `packed` and `aligned` are added to
+// The string of `section("name")` or `alias("target")`: a name the assembler takes as it is
+static InternedStr parse_symbol_attribute(Parser *p, bool is_section) {
+    const char *what = is_section ? "section" : "alias";
+    char msg[128];
+    snprintf(msg, sizeof(msg), "expected `(` after `%s`", what);
+    if (!consume(p, TOKEN_LPAREN, msg, "expected `(`")) return NULL;
+    char buf[256];
+    size_t len = 0;
+    bool fits = true;
+    if (!check(p, TOKEN_STRING)) {
+        snprintf(msg, sizeof(msg), "`%s` takes a string literal", what);
+        parser_error_at(p, p->current, msg, is_section ? "expected the section's name" : "expected the target's name");
+    }
+    Token first = p->current;
+    while (check(p, TOKEN_STRING)) {   // Adjacent literals are joined, as in C
+        for (int i = 1; i + 1 < p->current.length; i++) {
+            if (len + 1 < sizeof(buf)) buf[len++] = p->current.start[i];
+            else fits = false;
+        }
+        advance(p);
+    }
+    buf[len] = '\0';
+    snprintf(msg, sizeof(msg), "expected `)` after the %s", is_section ? "section's name" : "alias target");
+    consume(p, TOKEN_RPAREN, msg, "expected `)`");
+    // Letters, digits and `_ . $`, and `-` in a section: what the assembler reads as a name
+    bool valid = len > 0 && fits;
+    for (size_t i = 0; i < len && valid; i++) {
+        char c = buf[i];
+        valid = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '.' ||
+                c == '$' || (is_section && c == '-');
+    }
+    if (!valid && first.type == TOKEN_STRING) {
+        snprintf(msg, sizeof(msg), "`%s` needs a name of letters, digits, `_`, `.`%s and `$`", what,
+                 is_section ? ", `-`" : "");
+        parser_error_at(p, first, msg, len == 0 ? "empty name" : "not a name the assembler takes");
+        return NULL;
+    }
+    return valid ? intern_slice(p->interner, buf, len) : NULL;
+}
+
 // `attrs`; the others only give hints to gcc (`nonnull`, `format`, `nothrow`, ...).
 static void parse_attribute(Parser *p, AstAttr **attrs) {
     Token name = p->current;
@@ -354,6 +401,18 @@ static void parse_attribute(Parser *p, AstAttr **attrs) {
     }
     if (token_is(name, "weak") || token_is(name, "__weak__")) {
         p->init_attrs.is_weak = true;
+        return;
+    }
+    bool is_section = token_is(name, "section") || token_is(name, "__section__");
+    if (is_section || token_is(name, "alias") || token_is(name, "__alias__")) {
+        InternedStr arg = parse_symbol_attribute(p, is_section);
+        if (is_section) {
+            p->init_attrs.section = arg;
+            p->init_attrs.section_span = name.span;
+        } else {
+            p->init_attrs.alias = arg;
+            p->init_attrs.alias_span = name.span;
+        }
         return;
     }
     if ((token_is(name, "cleanup") || token_is(name, "__cleanup__"))) {
@@ -2082,7 +2141,9 @@ static AstStmt *parse_statement(Parser *p) {
 static AstStmt *parse_local_declaration(Parser *p) {
     Span start_span = p->current.span;
     DeclSpecs specs;
+    p->init_attrs = (AstInitAttrs){0};
     parse_decl_specs(p, &specs);
+    AstInitAttrs spec_init = p->init_attrs;
     if (specs.is_thread_local && (specs.is_typedef || specs.storage == STORAGE_NONE)) {
         parser_error_at(p, specs.thread_tok, specs.is_typedef ? "a typedef cannot be `__thread`"
                         : "a `__thread` variable in a function must be `static` or `extern`",
@@ -2095,10 +2156,20 @@ static AstStmt *parse_local_declaration(Parser *p) {
     } else {
         do {
             DeclName name = { .span = p->current.span };
+            p->init_attrs = spec_init;
             AstType *type = parse_declarator(p, specs.type, &name, DECLARATOR_NAMED);
             AstAttr *attrs = specs.attrs;
             p->saw_transparent = false;
             parse_attributes(p, &attrs);
+            if (p->init_attrs.alias) {
+                parser_error_at_span(p, p->init_attrs.alias_span, "`alias` is only supported at file scope",
+                                     "a declaration in a function cannot be an alias");
+            }
+            if (p->init_attrs.section && (specs.storage != STORAGE_STATIC || specs.is_typedef)) {
+                parser_error_at_span(p, p->init_attrs.section_span,
+                                     "`section` in a function is only supported on a `static` variable",
+                                     "other locals live on the stack");
+            }
             if (p->saw_transparent) {
                 parser_error_at(p, p->previous, "`transparent_union` is only supported on a union or typedef at file scope",
                                 "not supported here");
@@ -2124,6 +2195,7 @@ static AstStmt *parse_local_declaration(Parser *p) {
             stmt->var_decl.is_extern = specs.storage == STORAGE_EXTERN;
             stmt->var_decl.is_typedef = specs.is_typedef;
             stmt->var_decl.is_thread_local = specs.is_thread_local;
+            stmt->var_decl.section = p->init_attrs.section;
             if (specs.is_typedef && check(p, TOKEN_EQUAL)) {
                 parser_error_at(p, p->current, "a typedef cannot have an initializer", "remove the `= ...`");
             }
@@ -2521,6 +2593,8 @@ static void parse_external_declaration(Parser *p, ArenaVec *out) {
     p->init_attrs = (AstInitAttrs){0};
     p->has_volatile = p->in_typedef;
     parse_decl_specs(p, &specs);
+    // Those before the declarators are for all of them; each one's own are only for it
+    AstInitAttrs spec_init = p->init_attrs;
     flush_pending(p, out);
     if (match(p, TOKEN_SEMICOLON)) {   // `struct T { ... };` or `struct T;`
         warn_ignored_attributes(p, specs.attrs, false, PACKED_PLACEMENT);
@@ -2529,6 +2603,7 @@ static void parse_external_declaration(Parser *p, ArenaVec *out) {
 
     for (bool first = true;; first = false) {
         DeclName name = { .span = p->current.span };
+        p->init_attrs = spec_init;
         AstType *type = parse_declarator(p, specs.type, &name, DECLARATOR_NAMED);
         InternedStr asm_name = parse_asm_label(p);
         AstAttr *attrs = specs.attrs;
@@ -2563,7 +2638,7 @@ static void parse_external_declaration(Parser *p, ArenaVec *out) {
             decl->asm_name = asm_name;
             decl->func.type = type;
             decl->func.is_noreturn = p->is_noreturn;
-            decl->func.init = p->init_attrs;
+            decl->sym = p->init_attrs;
             refuse_aligned(p, attrs, "a function");
             ARENA_VEC_PUSH(p->arena, *out, AstDecl *) = decl;
             if (first && match(p, TOKEN_LBRACE)) {
@@ -2586,7 +2661,7 @@ static void parse_external_declaration(Parser *p, ArenaVec *out) {
             decl->var.type = type;
             decl->var.attrs = attrs;
             decl->var.is_thread_local = specs.is_thread_local;
-            decl->var.is_weak = p->init_attrs.is_weak;
+            decl->sym = p->init_attrs;
             warn_ignored_attributes(p, attrs, true, PACKED_PLACEMENT);
             if (asm_name) {
                 parser_error_at(p, p->previous, "`__asm__` labels are only supported on functions",

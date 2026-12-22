@@ -47,10 +47,14 @@ typedef struct {
     struct AstExpr *vector_size;   // `vector_size(N)`: the bytes of the vector; else NULL
 } AstModeAttr;
 
-// `constructor` and `destructor`: the function runs before `main`, or after it returns. And
-// `weak`: another definition of the symbol replaces this one, and it may be missing.
+// The attributes of a declaration's symbol. `constructor` and `destructor`: the function runs
+// before `main`, or after it returns. `weak`: another definition of the symbol replaces this
+// one, and it may be missing. `section("name")`: the section it goes in. `alias("target")`:
+// it is another name for `target`, defined in the same file.
 typedef struct {
     bool is_weak;
+    InternedStr section, alias;   // NULL for none
+    Span section_span, alias_span;
     bool is_constructor, is_destructor;
     struct AstExpr *ctor_priority, *dtor_priority;   // `constructor(N)`: lower runs first; NULL for none
 } AstInitAttrs;
@@ -336,6 +340,7 @@ typedef struct AstStmt {
             bool is_extern;           // Declares a global variable or a function
             bool is_typedef;          // `typedef int Count;`: `type` gets the name `name`
             bool is_thread_local;     // `static __thread int n;`: one per thread
+            InternedStr section;      // A `static` one: `section("name")`, or NULL
         } var_decl;
 
         struct {
@@ -428,13 +433,13 @@ typedef struct AstDecl {
     Span span;
     AstStorage storage;    // DECL_FUNCTION, DECL_VAR
     InternedStr asm_name;  // DECL_FUNCTION: symbol from `__asm__("name")`, else NULL
+    AstInitAttrs sym;      // DECL_FUNCTION, DECL_VAR: `weak`, `section`, `alias`, `constructor`, ...
     union {
         struct {
             AstType *type;     // TYPE_FUNCTION
             AstStmt *body;     // NULL for a declaration
             bool is_noreturn;  // `_Noreturn` or `__attribute__((noreturn))`
             bool has_volatile; // `volatile` appears in it, maybe through a typedef
-            AstInitAttrs init; // `constructor`, `destructor`
         } func;
 
         struct {
@@ -465,7 +470,6 @@ typedef struct AstDecl {
             AstExpr *init;     // Constant initializer or EXPR_INIT_LIST, or NULL (zero-initialized)
             AstAttr *attrs;
             bool is_thread_local; // `__thread` or `_Thread_local`: one per thread
-            bool is_weak;         // `__attribute__((weak))`
         } var;
     };
 } AstDecl;
@@ -502,7 +506,7 @@ typedef struct {
     bool had_error;
     bool is_noreturn;   // The declaration being parsed has said so far that the function never returns
     bool saw_transparent;   // `transparent_union` was among the attributes read since it was cleared
-    AstInitAttrs init_attrs;  // `constructor` and `destructor` read for the declaration being parsed
+    AstInitAttrs init_attrs;  // The symbol attributes read for the declarator being parsed
     bool has_volatile;  // `volatile` appeared in the declaration being parsed, or in a typedef
     AstModeAttr mode;   // `mode(...)` and `vector_size(N)` in the attributes just read
     bool in_typedef;    // It appeared in a typedef, so any later function may use it

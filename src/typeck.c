@@ -25,8 +25,16 @@ typedef struct {
     bool is_thread_local;  // A global with one copy per thread
     InternedStr link_name; // Of a global variable: its symbol
     long long enum_val;    // SYM_ENUMERATOR: the value's bits
+    bool is_alias;         // `alias("target")`: it names the target's function or variable
     Span span;
 } Symbol;
+
+// An `alias` declaration, checked once the file's definitions are known
+typedef struct {
+    InternedStr name, link_name, target;
+    Span span;
+    bool is_function, is_static, is_weak, is_resolved;
+} PendingAlias;
 
 typedef struct Scope {
     struct Scope *parent;
@@ -90,6 +98,8 @@ typedef struct {
     ArenaVec typedefs;   // TypedefEntry
 
     ArenaVec globals;    // HirGlobal
+    ArenaVec aliases;    // PendingAlias
+    ArenaVec hir_aliases;   // HirAlias, for the module
 
     // Lexical scopes
     Scope *current_scope;
@@ -2342,7 +2352,7 @@ static HirExpr *check_expr_kind(TypeChecker *tc, const AstExpr *expr) {
             if (sym->kind == SYM_FUNC) {
                 out->kind = HIR_EXPR_FUNC;
                 out->type = sym->type;
-                out->var.name = sym->name;
+                out->var.name = sym->func_def->name;   // An alias's target
                 out->var.link_name = sym->func_def->link_name;
                 return out;
             }
@@ -5240,6 +5250,203 @@ static bool types_equal_unsized(const HirType *a, const HirType *b) {
            (a->array.length == 0) != (b->array.length == 0) && types_equal(a->array.elem, b->array.elem);
 }
 
+// `extern int x __attribute__((alias("y")));`: `x` names global `y`, which must be declared
+// before it, so that every use of `x` is one of `y`, and the safety checks see one variable.
+// `earlier` is an earlier declaration of `x`.
+static void declare_global_alias(TypeChecker *tc, const AstDecl *d, HirType *ty, Symbol *earlier) {
+    char msg[512];
+    if (earlier && !earlier->is_alias) {
+        snprintf(msg, sizeof(msg), "`%s` must be an alias in its first declaration", d->name);
+        diag_emit(tc->diag, DIAG_ERROR, d->sym.alias_span, msg, "an earlier declaration made it a variable of its own");
+        return;
+    }
+    if (d->var.init || (earlier && d->storage != STORAGE_EXTERN)) {
+        snprintf(msg, sizeof(msg), "`%s` is an alias, so it cannot be defined", d->name);
+        diag_emit(tc->diag, DIAG_ERROR, d->span, msg, "its target's definition is its own");
+        return;
+    }
+    if (earlier) {   // A later declaration of an alias
+        if (!types_equal(earlier->type, ty)) report_conflicting_types(tc, d->name, earlier->type, ty, d->span);
+        return;
+    }
+    Symbol *target = lookup_in_current_scope(tc, d->sym.alias);
+    if (!target || target->kind != SYM_VAR || !target->is_global) {
+        snprintf(msg, sizeof(msg), "the alias target `%s` of `%s` must be a variable declared before it", d->sym.alias, d->name);
+        diag_emit(tc->diag, DIAG_ERROR, d->sym.alias_span, msg, "not a global variable declared earlier");
+        return;
+    }
+    if (!types_equal(target->type, ty) || target->is_thread_local != d->var.is_thread_local) {
+        char want[128], got[128];
+        format_type_name(target->type, want, sizeof(want));
+        format_type_name(ty, got, sizeof(got));
+        snprintf(msg, sizeof(msg), "`%s` has type `%s`, and its alias target `%s` type `%s`", d->name, got, d->sym.alias, want);
+        diag_emit(tc->diag, DIAG_ERROR, d->sym.alias_span, msg, "an alias needs its target's type");
+        return;
+    }
+    insert_symbol(tc, (Symbol){
+        .name = d->name, .kind = SYM_VAR, .type = target->type, .is_global = true,
+        .is_thread_local = target->is_thread_local, .link_name = target->link_name, .is_alias = true, .span = d->span
+    });
+    ARENA_VEC_PUSH(tc->arena, tc->aliases, PendingAlias) = (PendingAlias){
+        .name = d->name, .link_name = d->name, .target = target->link_name, .span = d->sym.alias_span,
+        .is_static = d->storage == STORAGE_STATIC, .is_weak = d->sym.is_weak
+    };
+}
+
+// The function aliases, once every function is declared: each names its target's function,
+// which must be defined in this file. Chains of them are followed.
+static void resolve_function_aliases(TypeChecker *tc) {
+    PendingAlias *pending = tc->aliases.data;
+    char msg[512];
+    for (bool progress = true; progress;) {
+        progress = false;
+        for (size_t i = 0; i < tc->aliases.len; i++) {
+            PendingAlias *a = &pending[i];
+            if (!a->is_function || a->is_resolved) continue;
+            Symbol *alias = lookup_in_current_scope(tc, a->name);
+            Symbol *target = lookup_in_current_scope(tc, a->target);
+            bool waits = false;   // Its target is an alias that is not resolved yet
+            for (size_t k = 0; k < tc->aliases.len; k++) {
+                waits = waits || (k != i && pending[k].is_function && !pending[k].is_resolved && pending[k].name == a->target);
+            }
+            if (waits && a->target != a->name) continue;
+            a->is_resolved = true;
+            progress = true;
+            if (!alias || alias->kind != SYM_FUNC) continue;
+            if (a->target == a->name) {
+                snprintf(msg, sizeof(msg), "`%s` is an alias of itself", a->name);
+                diag_emit(tc->diag, DIAG_ERROR, a->span, msg, "an alias needs a function with a body");
+                continue;
+            }
+            if (!target || target->kind != SYM_FUNC) {
+                snprintf(msg, sizeof(msg), "the alias target `%s` of `%s` is not a function in this file", a->target, a->name);
+                diag_emit(tc->diag, DIAG_ERROR, a->span, msg, "unknown function");
+                continue;
+            }
+            if (!types_equal(alias->type, target->type)) {
+                char want[128], got[128];
+                format_type_name(target->type, want, sizeof(want));
+                format_type_name(alias->type, got, sizeof(got));
+                snprintf(msg, sizeof(msg), "`%s` has type `%s`, and its alias target `%s` type `%s`", a->name, got, a->target, want);
+                diag_emit(tc->diag, DIAG_ERROR, a->span, msg, "an alias needs its target's type");
+                continue;
+            }
+            if (alias->is_defined) {
+                snprintf(msg, sizeof(msg), "`%s` cannot have both a body and `alias`", a->name);
+                diag_emit(tc->diag, DIAG_ERROR, a->span, msg, "an alias names another function's body");
+                continue;
+            }
+            if (!target->is_defined) {
+                snprintf(msg, sizeof(msg), "`%s` is an alias of `%s`, which is not defined in this file", a->name, a->target);
+                diag_emit(tc->diag, DIAG_ERROR, a->span, msg, "its target needs a body here");
+                continue;
+            }
+            alias->func_def = target->func_def;
+            alias->is_alias = alias->is_defined = true;
+            ARENA_VEC_PUSH(tc->arena, tc->hir_aliases, HirAlias) = (HirAlias){
+                .name = a->link_name, .target = target->func_def->link_name, .is_function = true,
+                .is_static = a->is_static, .is_weak = a->is_weak
+            };
+        }
+    }
+    for (size_t i = 0; i < tc->aliases.len; i++) {   // Left waiting for each other
+        if (!pending[i].is_function || pending[i].is_resolved) continue;
+        snprintf(msg, sizeof(msg), "`%s` is an alias of itself, through other aliases", pending[i].name);
+        diag_emit(tc->diag, DIAG_ERROR, pending[i].span, msg, "an alias needs a function with a body");
+        pending[i].is_resolved = true;
+    }
+}
+
+// Whether every byte of `g` is zero
+static bool is_zero_filled(const HirGlobal *g) {
+    for (int i = 0; i < g->init_count; i++) {
+        const HirConstInit *c = &g->inits[i];
+        uint64_t bits = 0;   // Of a float: -0.0 is not zero bytes
+        if (c->kind == HIR_INIT_FLOAT) memcpy(&bits, &c->float_val, sizeof(bits));
+        if (c->kind == HIR_INIT_INT ? c->int_val != 0 : c->kind != HIR_INIT_FLOAT || bits != 0) return false;
+    }
+    return true;
+}
+
+// Whether an object of type `ty` is read-only: `const`, or an array of them
+static bool is_const_object(const HirType *ty) {
+    while (ty->kind == HIR_TY_ARRAY) ty = ty->array.elem;
+    return ty->is_const;
+}
+
+// The variable aliases' targets must be defined in this file; and the sections that
+// `section` names get gcc's flags: code, read-only data, writable data, or zero-filled for a
+// `.bss` one. One section cannot hold two kinds.
+static void check_symbol_attributes(TypeChecker *tc, HirFunction **funcs, int fn_count) {
+    char msg[320];
+    const PendingAlias *pending = tc->aliases.data;
+    for (size_t i = 0; i < tc->aliases.len; i++) {
+        const PendingAlias *a = &pending[i];
+        if (a->is_function) continue;
+        const HirGlobal *g = find_global(tc, a->target);
+        if (!g || g->is_extern) {
+            snprintf(msg, sizeof(msg), "`%s` is an alias of `%s`, which is not defined in this file", a->name, a->target);
+            diag_emit(tc->diag, DIAG_ERROR, a->span, msg, "its target needs a definition here");
+            continue;
+        }
+        ARENA_VEC_PUSH(tc->arena, tc->hir_aliases, HirAlias) = (HirAlias){
+            .name = a->link_name, .target = a->target, .is_static = a->is_static, .is_weak = a->is_weak
+        };
+    }
+
+    typedef struct { InternedStr section, name; const char *flags; } Placed;
+    ArenaVec placed = {0};
+    HirGlobal *globals = tc->globals.data;
+    for (int i = 0; i < fn_count + (int)tc->globals.len; i++) {
+        Placed p;
+        Span span;
+        if (i < fn_count) {
+            const HirFunction *fn = funcs[i];
+            if (!fn->section || !fn->body) continue;
+            p = (Placed){ fn->section, fn->name, "\"ax\",@progbits" };
+            span = fn->span;
+        } else {
+            HirGlobal *g = &globals[i - fn_count];
+            if (!g->section || g->is_extern) continue;
+            const char *s = g->section;
+            bool is_bss = strncmp(s, ".bss", 4) == 0 && (s[4] == '\0' || s[4] == '.');
+            bool has_relocs = false;
+            for (int k = 0; k < g->init_count; k++) {
+                has_relocs = has_relocs || g->inits[k].kind == HIR_INIT_ADDR || g->inits[k].kind == HIR_INIT_STRING;
+            }
+            if (is_bss && !is_zero_filled(g)) {
+                snprintf(msg, sizeof(msg), "`%s` has a value, so it cannot go in zero-filled section `%s`", g->name, s);
+                diag_emit(tc->diag, DIAG_ERROR, g->span, msg, "a `.bss` section holds no data");
+                continue;
+            }
+            // In a position-independent program, addresses in it are set when it is loaded
+            g->section_flags = is_bss ? "\"aw\",@nobits"
+                               : is_const_object(g->type) && !has_relocs ? "\"a\",@progbits" : "\"aw\",@progbits";
+            p = (Placed){ g->section, g->name, g->section_flags };
+            span = g->span;
+        }
+        const Placed *seen = placed.data;
+        bool conflict = false;
+        for (size_t k = 0; k < placed.len && !conflict; k++) {
+            if (seen[k].section != p.section || strcmp(seen[k].flags, p.flags) == 0) continue;
+            static const char *const kinds[][2] = {
+                { "\"ax\",@progbits", "code" }, { "\"a\",@progbits", "read-only data" },
+                { "\"aw\",@progbits", "writable data" }, { "\"aw\",@nobits", "zero-filled data" }
+            };
+            const char *was = "", *is = "";
+            for (int j = 0; j < 4; j++) {
+                if (strcmp(kinds[j][0], seen[k].flags) == 0) was = kinds[j][1];
+                if (strcmp(kinds[j][0], p.flags) == 0) is = kinds[j][1];
+            }
+            snprintf(msg, sizeof(msg), "`%s` is %s, and cannot share section `%s` with `%s`, which is %s", p.name, is,
+                     p.section, seen[k].name, was);
+            diag_emit(tc->diag, DIAG_ERROR, span, msg, "section type conflict");
+            conflict = true;
+        }
+        if (!conflict) ARENA_VEC_PUSH(tc->arena, placed, Placed) = p;
+    }
+}
+
 // `weak` is for a symbol other files see: gcc refuses it on a `static` one
 static void report_static_weak(TypeChecker *tc, InternedStr name, bool is_static_weak, Span span) {
     if (!is_static_weak) return;
@@ -5280,8 +5487,17 @@ static void check_global(TypeChecker *tc, const AstDecl *d) {
     HirGlobal def = {
         .name = d->name, .link_name = d->name, .type = ty, .span = d->span,
         .is_extern = is_extern, .is_static = d->storage == STORAGE_STATIC, .is_thread_local = tls,
-        .is_weak = d->var.is_weak
+        .is_weak = d->sym.is_weak, .section = d->sym.section
     };
+    if (d->sym.section && tls) {
+        diag_emit(tc->diag, DIAG_ERROR, d->sym.section_span, "`section` is not supported on a thread-local variable",
+                  "it goes in `.tdata` or `.tbss`");
+    }
+    Symbol *earlier = find_in_scope(tc->current_scope, d->name);
+    if (d->sym.alias || (earlier && earlier->is_alias)) {
+        declare_global_alias(tc, d, ty, earlier);
+        return;
+    }
     Symbol *prev = find_in_scope(tc->current_scope, d->name);
     if (prev && prev->kind == SYM_VAR && prev->is_global && prev->is_thread_local != tls) {
         char msg[160];
@@ -5318,7 +5534,13 @@ static void check_global(TypeChecker *tc, const AstDecl *d) {
         if (ty->align > g->type->align) g->type = with_alignment(tc, g->type, ty->align);
         else ty = with_alignment(tc, ty, g->type->align);
         if (d->storage == STORAGE_STATIC) g->is_static = true;
-        g->is_weak = g->is_weak || d->var.is_weak;
+        g->is_weak = g->is_weak || d->sym.is_weak;
+        if (d->sym.section && g->section && d->sym.section != g->section) {
+            char msg[256];
+            snprintf(msg, sizeof(msg), "`%s` was given section `%s` before, and `%s` here", d->name, g->section, d->sym.section);
+            diag_emit(tc->diag, DIAG_ERROR, d->sym.section_span, msg, "conflicting section");
+        }
+        if (!g->section) g->section = d->sym.section;
         report_static_weak(tc, d->name, g->is_static && g->is_weak, d->span);
         if (is_extern) return;
         // The definition of an earlier `extern` declaration
@@ -5353,7 +5575,8 @@ static void define_static_local(TypeChecker *tc, const AstStmt *stmt, HirType *t
     snprintf(symbol, sizeof(symbol), "%.200s.%d", stmt->var_decl.name, tc->static_count++);
     HirGlobal def = {
         .name = stmt->var_decl.name, .link_name = intern_cstr(tc->interner, symbol),
-        .type = ty, .is_static = true, .is_thread_local = stmt->var_decl.is_thread_local, .span = stmt->span
+        .type = ty, .is_static = true, .is_thread_local = stmt->var_decl.is_thread_local, .span = stmt->span,
+        .section = stmt->var_decl.section
     };
     insert_symbol(tc, (Symbol){
         .name = def.name, .kind = SYM_VAR, .type = ty, .is_global = true,
@@ -5396,14 +5619,24 @@ static HirFunction *declare_function(TypeChecker *tc, const AstDecl *d) {
     fn->span = d->span;
     fn->is_noreturn = !by_typedef && d->func.is_noreturn;
     fn->has_volatile = !by_typedef && d->func.has_volatile;
-    fn->ctor_priority = fn->dtor_priority = -1;
-    if (!by_typedef) {
-        const AstInitAttrs *init = &d->func.init;
-        fn->is_constructor = init->is_constructor;
-        fn->is_destructor = init->is_destructor;
-        fn->is_weak = init->is_weak;
-        fn->ctor_priority = init_priority(tc, init->ctor_priority);
-        fn->dtor_priority = init_priority(tc, init->dtor_priority);
+    const AstInitAttrs *init = &d->sym;
+    fn->is_constructor = init->is_constructor;
+    fn->is_destructor = init->is_destructor;
+    fn->is_weak = init->is_weak;
+    fn->ctor_priority = init_priority(tc, init->ctor_priority);
+    fn->dtor_priority = init_priority(tc, init->dtor_priority);
+    fn->section = init->section;
+    if (init->alias) {
+        if (has_body) {
+            char msg[160];
+            snprintf(msg, sizeof(msg), "`%s` cannot have both a body and `alias`", d->name);
+            diag_emit(tc->diag, DIAG_ERROR, init->alias_span, msg, "an alias names another function's body");
+        } else {
+            ARENA_VEC_PUSH(tc->arena, tc->aliases, PendingAlias) = (PendingAlias){
+                .name = d->name, .link_name = fn->link_name, .target = init->alias, .span = init->alias_span,
+                .is_function = true, .is_static = fn->is_static, .is_weak = fn->is_weak
+            };
+        }
     }
     fn->return_type = tc->ty_error;
     if (fty->kind == HIR_TY_FUNC) {
@@ -5473,6 +5706,13 @@ static HirFunction *declare_function(TypeChecker *tc, const AstDecl *d) {
     fn->dtor_priority = first->dtor_priority;
     first->is_weak = first->is_weak || fn->is_weak;
     fn->is_weak = first->is_weak;
+    if (fn->section && first->section && fn->section != first->section) {
+        char msg[256];
+        snprintf(msg, sizeof(msg), "`%s` was given section `%s` before, and `%s` here", d->name, first->section, fn->section);
+        diag_emit(tc->diag, DIAG_ERROR, init->section_span, msg, "conflicting section");
+    }
+    if (!first->section) first->section = fn->section;
+    fn->section = first->section;
     report_static_weak(tc, fn->name, fn->is_static && fn->is_weak, d->span);
     prev->is_defined = prev->is_defined || has_body;
     return fn;
@@ -5730,6 +5970,7 @@ HirModule *typeck_lower_ast(const AstTranslationUnit *tu, Arena *hir_arena,
     }
 
     tc.early_unit = NULL;
+    resolve_function_aliases(&tc);
 
     // Pass 3: In declaration order, define global variables (each visible only to what
     // follows it, as in C), and type-check function bodies, lowering them to HIR
@@ -5796,11 +6037,14 @@ HirModule *typeck_lower_ast(const AstTranslationUnit *tu, Arena *hir_arena,
         tc.current_func = NULL;
     }
 
+    check_symbol_attributes(&tc, funcs, fn_count);
     pop_scope(&tc);
 
     HirModule *mod = ARENA_NEW(hir_arena, HirModule);
     mod->structs = tc.structs.data;
     mod->struct_count = (int)tc.structs.len;
+    mod->aliases = tc.hir_aliases.data;
+    mod->alias_count = (int)tc.hir_aliases.len;
     mod->functions = funcs;
     mod->function_count = fn_count;
     mod->globals = tc.globals.data;

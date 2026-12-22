@@ -173,6 +173,7 @@ typedef struct {
     bool has_volatile;    // `volatile` appears in it: its named locals stay in memory
     bool is_constructor, is_destructor;   // Runs before `main`, or after it returns
     bool is_weak;         // `weak`: `.weak` instead of `.globl`, also when it is only declared
+    InternedStr section;  // `section("name")`, or NULL for `.text`
     int ctor_priority, dtor_priority;     // `constructor(N)`: lower runs first; -1 for none
 
     MirLocalDecl *locals;
@@ -195,6 +196,8 @@ typedef struct {
     int body_count;
     const HirGlobal *globals;   // Emitted as `.data` / `.bss` by the code generator
     int global_count;
+    const HirAlias *aliases;
+    int alias_count;
     const struct ResultFlows *flows;   // What functions do with their pointer parameters
 } MirModule;
 

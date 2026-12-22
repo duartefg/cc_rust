@@ -1085,9 +1085,9 @@ static const char *const BUILTINS[] = {
 
 // The attributes `__has_attribute` answers 1 for: those the compiler honors, and the hints
 // it may ignore without changing what the program does. Not those it refuses (`cleanup`,
-// `vector_size`), nor others it would ignore wrongly (`alias`, `section`).
+// `vector_size`), nor others it would ignore wrongly (`ifunc`, `tls_model`, ...).
 static const char *const ATTRIBUTES[] = {
-    "weak", "packed", "aligned", "mode", "noreturn", "transparent_union", "constructor", "destructor", "unused", "used", "deprecated", "unavailable", "noinline",
+    "weak", "section", "alias", "packed", "aligned", "mode", "noreturn", "transparent_union", "constructor", "destructor", "unused", "used", "deprecated", "unavailable", "noinline",
     "always_inline", "cold", "hot", "pure", "const", "malloc", "alloc_size", "alloc_align", "assume_aligned",
     "nonnull", "returns_nonnull", "nothrow", "leaf", "format", "format_arg", "sentinel", "warn_unused_result",
     "may_alias", "fallthrough", "flatten", "artificial", "error", "warning", "nonstring", "access",

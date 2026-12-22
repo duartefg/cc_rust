@@ -1450,6 +1450,8 @@ MirModule *mir_lower_hir(const HirModule *hir, Arena *mir_arena,
     MirModule *mod = ARENA_NEW(mir_arena, MirModule);
     mod->globals = hir->globals;
     mod->global_count = hir->global_count;
+    mod->aliases = hir->aliases;
+    mod->alias_count = hir->alias_count;
     mod->body_count = hir->function_count;
     if (hir->function_count > 0) {
         mod->bodies = ARENA_ARRAY(mir_arena, MirBody *, (size_t)hir->function_count);
@@ -1468,6 +1470,7 @@ MirModule *mir_lower_hir(const HirModule *hir, Arena *mir_arena,
         body->has_volatile = fn->has_volatile;
         body->is_constructor = fn->is_constructor;
         body->is_weak = fn->is_weak;
+        body->section = fn->section;
         body->is_destructor = fn->is_destructor;
         body->ctor_priority = fn->ctor_priority;
         body->dtor_priority = fn->dtor_priority;

@@ -406,10 +406,10 @@ static void emit_load_operand_to(CodegenCtx *cg, MirOperand op, Reg to) {
         }
         case MIR_OP_CONST_STR: {
             int str_id = cg->string_lit_count++;
-            fprintf(cg->out, "    .section .rodata\n");
+            fprintf(cg->out, "    .pushsection .rodata\n");   // Back to the function's section after it
             fprintf(cg->out, ".LC_%s_%d:\n", cg->body->name, str_id);
             emit_string_bytes(cg->out, op.str_val, op.str_len, true);
-            fprintf(cg->out, "    .text\n");
+            fprintf(cg->out, "    .popsection\n");
             fprintf(cg->out, "    leaq .LC_%s_%d(%%rip), %s\n", cg->body->name, str_id, REG_64[to]);
             break;
         }
@@ -1473,7 +1473,7 @@ static void emit_dispatch(CodegenCtx *cg, const SwitchCase *cases, int n, MirBlo
     fprintf(cg->out, "    movslq (%%rcx,%%rax,4), %%rax\n");
     fprintf(cg->out, "    addq %%rcx, %%rax\n");
     fprintf(cg->out, "    jmp *%%rax\n");
-    fprintf(cg->out, "    .section .rodata\n    .balign 4\n.L_%s_switch%d:\n", name, label);
+    fprintf(cg->out, "    .pushsection .rodata\n    .balign 4\n.L_%s_switch%d:\n", name, label);
     int next = 0;
     for (unsigned long long v = 0; v <= last; v++) {
         bool is_case = (unsigned long long)cases[next].val - (unsigned long long)cases[0].val == v;
@@ -1481,7 +1481,7 @@ static void emit_dispatch(CodegenCtx *cg, const SwitchCase *cases, int n, MirBlo
                 cg->jump_to[is_case ? cases[next].target : otherwise], name, label);
         next += is_case;
     }
-    fprintf(cg->out, "    .text\n");
+    fprintf(cg->out, "    .popsection\n");
 }
 
 // Emits the chain of case tests that starts at the end of `first`, and marks its other
@@ -1880,6 +1880,7 @@ static void emit_function(CodegenCtx *cg, const MirBody *body) {
     cg->frame_size = frame_offset(current_offset, frame_align);
 
     const char *sym = body->link_name;
+    if (body->section) fprintf(cg->out, "    .section %s,\"ax\",@progbits\n", body->section);
     if (!body->is_static) fprintf(cg->out, "    .%s %s\n", body->is_weak ? "weak" : "globl", sym);
     fprintf(cg->out, "    .type %s, @function\n", sym);
     fprintf(cg->out, "%s:\n", sym);
@@ -2007,6 +2008,7 @@ static void emit_function(CodegenCtx *cg, const MirBody *body) {
     if (cg->entry_off) fprintf(cg->out, "    leaq -8(%%r10), %%rsp\n");
     fprintf(cg->out, "    ret\n");
     fprintf(cg->out, "    .size %s, .-%s\n\n", sym, sym);
+    if (body->section) fprintf(cg->out, "    .text\n");
     // A constructor's address in `.init_array`, which the loader calls before `main`, and a
     // destructor's in `.fini_array`, after it. As in gcc, the linker sorts `.init_array.N`
     // by `N`, and runs `.fini_array` backwards.
@@ -2055,10 +2057,10 @@ static size_t emit_const_init(FILE *out, InternedStr name, const HirConstInit *c
         case HIR_INIT_STRING: {
             int id = (*string_id)++;
             fprintf(out, "    .quad .LG_%s_%d\n", name, id);
-            fprintf(out, "    .section .rodata\n");
+            fprintf(out, "    .pushsection .rodata\n");   // Back to the global's section after it
             fprintf(out, ".LG_%s_%d:\n", name, id);
             emit_string_bytes(out, c->str_val, c->str_len, true);
-            fprintf(out, "    .data\n");
+            fprintf(out, "    .popsection\n");
             return 8;
         }
         case HIR_INIT_CHARS: {
@@ -2079,7 +2081,9 @@ static void emit_global(FILE *out, const HirGlobal *g) {
         if (g->is_weak) fprintf(out, "    .weak %s\n", g->link_name);   // It may be missing: its address is null
         return;
     }
-    if (g->is_thread_local) {
+    if (g->section) {
+        fprintf(out, "    .section %s,%s\n", g->section, g->section_flags);
+    } else if (g->is_thread_local) {
         fprintf(out, g->init_count == 0 ? "    .section .tbss,\"awT\",@nobits\n" : "    .section .tdata,\"awT\",@progbits\n");
     } else {
         fprintf(out, g->init_count == 0 ? "    .bss\n" : "    .data\n");
@@ -2127,6 +2131,14 @@ bool codegen_emit_x86_64(const MirModule *mir, const char *out_asm_path) {
 
     for (int i = 0; i < mir->global_count; i++) {
         emit_global(out, &mir->globals[i]);
+    }
+
+    // `alias("target")`: another symbol for the target's address
+    for (int i = 0; i < mir->alias_count; i++) {
+        const HirAlias *a = &mir->aliases[i];
+        if (!a->is_static) fprintf(out, "    .%s %s\n", a->is_weak ? "weak" : "globl", a->name);
+        fprintf(out, "    .type %s, @%s\n", a->name, a->is_function ? "function" : "object");
+        fprintf(out, "    .set %s, %s\n", a->name, a->target);
     }
 
     // Mark stack as non-executable for modern Linux linkers (ld)
