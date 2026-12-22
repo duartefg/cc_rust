@@ -5547,7 +5547,8 @@ static void check_global(TypeChecker *tc, const AstDecl *d) {
     bool tls = d->var.is_thread_local;
     HirGlobal def = {
         .name = d->name, .link_name = d->name, .type = ty, .span = d->span,
-        .is_extern = is_extern, .is_static = d->storage == STORAGE_STATIC, .is_thread_local = tls,
+        .is_extern = is_extern, .has_initializer = d->var.init != NULL,
+        .is_static = d->storage == STORAGE_STATIC, .is_thread_local = tls,
         .is_weak = d->sym.is_weak, .section = d->sym.section
     };
     if (d->sym.section && tls) {
@@ -5569,7 +5570,9 @@ static void check_global(TypeChecker *tc, const AstDecl *d) {
     }
     if (prev) {
         HirGlobal *g = find_global(tc, d->name);
-        if (prev->kind == SYM_FUNC || !prev->is_global || (g && !g->is_extern && !is_extern)) {
+        // `int n;` is a tentative definition: with `int n = 5;` before or after it, that is
+        // the definition, and without one `n` is zero
+        if (prev->kind == SYM_FUNC || !prev->is_global || (g && g->has_initializer && d->var.init)) {
             char msg[256];
             snprintf(msg, sizeof(msg), "`%s` is already defined as %s", d->name,
                      prev->kind == SYM_FUNC ? "a function"
@@ -5604,11 +5607,13 @@ static void check_global(TypeChecker *tc, const AstDecl *d) {
         if (!g->section) g->section = d->sym.section;
         report_static_weak(tc, d->name, g->is_static && g->is_weak, d->span);
         if (is_extern) return;
-        // The definition of an earlier `extern` declaration
+        // The definition of an earlier `extern` declaration, or a tentative one
         g->is_extern = false;
         g->type = ty;
-        g->span = d->span;
         prev->type = ty;
+        if (!d->var.init && g->has_initializer) return;
+        g->span = d->span;
+        g->has_initializer = d->var.init != NULL;
         g->inits = def.inits;
         g->init_count = def.init_count;
         return;

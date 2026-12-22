@@ -402,6 +402,7 @@ typedef struct {
     InternedStr link_name; // Its symbol: `name`, or `name.N` for a `static` local
     HirType *type;
     bool is_extern;       // Declared only (`extern int x;`): defined elsewhere
+    bool has_initializer; // Defined with `= ...`; else zero, unless a later definition sets it
     bool is_static;       // Internal linkage: no `.globl`
     bool is_thread_local; // `__thread`/`_Thread_local`: in `.tdata` or `.tbss`, one copy per thread
     bool is_weak;         // `weak`: `.weak` instead of `.globl`, also when it is only declared
