@@ -11,7 +11,12 @@ SRCS     := $(wildcard $(SRC_DIR)/*.c)
 OBJS     := $(patsubst $(SRC_DIR)/%.c,$(OBJ_DIR)/%.o,$(SRCS))
 DEPS     := $(OBJS:.o=.d)
 
-.PHONY: all clean run test difftest fuzz
+.PHONY: all clean run test difftest fuzz self self-test
+
+# The compiler that `make test` checks: the one built here, unless given, as `make self-test`
+# gives the self-hosted one. The test scripts read it from the environment.
+CC_RUST ?= ./$(TARGET)
+export CC_RUST
 
 # Differential testing against gcc: `make test` runs a fixed seed range so CI is
 # reproducible; `make fuzz` explores new seeds (override with SEED=... N=...).
@@ -36,35 +41,35 @@ run: $(TARGET)
 
 test: $(TARGET) | $(OBJ_DIR)
 	@echo "=== Running Positive Codegen & Execution Tests ==="
-	./$(TARGET) $(TEST_DIR)/test_prog.c -o $(OBJ_DIR)/test_prog
+	$(CC_RUST) $(TEST_DIR)/test_prog.c -o $(OBJ_DIR)/test_prog
 	@out=$$(./$(OBJ_DIR)/test_prog); \
 	echo "  test_prog      -> $$out"; \
 	[ "$$out" = "fib(10) = 55" ]
-	./$(TARGET) $(TEST_DIR)/auto_drop_test.c -o $(OBJ_DIR)/auto_drop_test
+	$(CC_RUST) $(TEST_DIR)/auto_drop_test.c -o $(OBJ_DIR)/auto_drop_test
 	@out=$$(./$(OBJ_DIR)/auto_drop_test); \
 	echo "  auto_drop_test -> $$out"; \
 	[ "$$out" = "Result with auto-drop = 17" ]
-	./$(TARGET) $(TEST_DIR)/features_test.c -o $(OBJ_DIR)/features_test
+	$(CC_RUST) $(TEST_DIR)/features_test.c -o $(OBJ_DIR)/features_test
 	@out=$$(./$(OBJ_DIR)/features_test); \
 	echo "  features_test  -> $$out"; \
 	[ "$$out" = "Array length = 6, Total = 235" ]
-	./$(TARGET) $(TEST_DIR)/control_str_test.c -o $(OBJ_DIR)/control_str_test
+	$(CC_RUST) $(TEST_DIR)/control_str_test.c -o $(OBJ_DIR)/control_str_test
 	@out=$$(./$(OBJ_DIR)/control_str_test); \
 	echo "  control_str_test -> $$out"; \
 	[ "$$out" = "Vowels = 1, Digits = 4" ]
-	./$(TARGET) $(TEST_DIR)/codegen_regress_test.c -o $(OBJ_DIR)/codegen_regress_test
+	$(CC_RUST) $(TEST_DIR)/codegen_regress_test.c -o $(OBJ_DIR)/codegen_regress_test
 	@out=$$(./$(OBJ_DIR)/codegen_regress_test); \
 	echo "  codegen_regress_test -> $$out"; \
 	[ "$$out" = "sc=3/2 copied=154 many=8721" ]
-	./$(TARGET) $(TEST_DIR)/align_test.c -S -o $(OBJ_DIR)/align_test.s
+	$(CC_RUST) $(TEST_DIR)/align_test.c -S -o $(OBJ_DIR)/align_test.s
 	$(CC) -O0 $(OBJ_DIR)/align_test.s $(TEST_DIR)/align_check.c -o $(OBJ_DIR)/align_test
 	@./$(OBJ_DIR)/align_test || { echo "FAIL: call-site %rsp not 16-byte aligned"; exit 1; }
 	@echo "  align_test -> all call sites 16-byte aligned"
-	./$(TARGET) $(TEST_DIR)/bitwise_test.c -o $(OBJ_DIR)/bitwise_test
+	$(CC_RUST) $(TEST_DIR)/bitwise_test.c -o $(OBJ_DIR)/bitwise_test
 	@out=$$(./$(OBJ_DIR)/bitwise_test); \
 	echo "  bitwise_test -> $$out"; \
 	[ "$$out" = "ops=1181 prec=16 r=2081312 s=13 m=240" ]
-	./$(TARGET) $(TEST_DIR)/float_test.c -o $(OBJ_DIR)/float_test
+	$(CC_RUST) $(TEST_DIR)/float_test.c -o $(OBJ_DIR)/float_test
 	@./$(OBJ_DIR)/float_test > $(OBJ_DIR)/float_out.txt
 	@printf '%s\n' \
 		'arith 3.75 -0.75 1.125' \
@@ -79,22 +84,22 @@ test: $(TARGET) | $(OBJ_DIR)
 		'loop 2.083333 1 1' > $(OBJ_DIR)/float_expected.txt
 	@diff $(OBJ_DIR)/float_out.txt $(OBJ_DIR)/float_expected.txt || { echo "FAIL: float_test output differs"; exit 1; }
 	@echo "  float_test     -> SSE arithmetic, NaN compares, conversions match gcc"
-	./$(TARGET) $(TEST_DIR)/float_abi.c -S -o $(OBJ_DIR)/float_abi.s
+	$(CC_RUST) $(TEST_DIR)/float_abi.c -S -o $(OBJ_DIR)/float_abi.s
 	$(CC) -O0 $(OBJ_DIR)/float_abi.s $(TEST_DIR)/float_abi_check.c -o $(OBJ_DIR)/float_abi
 	@./$(OBJ_DIR)/float_abi || { echo "FAIL: float/double ABI mismatch with gcc"; exit 1; }
 	@echo "  float_abi      -> xmm and variadic args/returns interoperate with gcc both ways"
-	./$(TARGET) $(TEST_DIR)/variadic_test.c -o $(OBJ_DIR)/variadic_test
+	$(CC_RUST) $(TEST_DIR)/variadic_test.c -o $(OBJ_DIR)/variadic_test
 	@./$(OBJ_DIR)/variadic_test > $(OBJ_DIR)/variadic_out.txt
 	@diff $(OBJ_DIR)/variadic_out.txt $(TEST_DIR)/variadic_test.expected || { echo "FAIL: variadic_test output differs"; exit 1; }
 	@echo "  variadic_test  -> printf/vprintf calls and va_start/va_arg/va_copy match gcc"
 	@echo "=== Running Negative Compile-Time Safety Tests ==="
-	@if ./$(TARGET) $(TEST_DIR)/use_after_move.c --no-color -o $(OBJ_DIR)/use_after_move 2> $(OBJ_DIR)/move_err.txt; then \
+	@if $(CC_RUST) $(TEST_DIR)/use_after_move.c --no-color -o $(OBJ_DIR)/use_after_move 2> $(OBJ_DIR)/move_err.txt; then \
 		echo "FAIL: use_after_move.c should have been rejected!"; exit 1; \
 	fi
 	@grep -q "error: use of moved pointer \`p\`" $(OBJ_DIR)/move_err.txt
 	@grep -q "note: value moved here" $(OBJ_DIR)/move_err.txt
 	@echo "  use_after_move -> caught at compile time with move-site note!"
-	@if ./$(TARGET) $(TEST_DIR)/bitwise_type_error.c --no-color -o $(OBJ_DIR)/bitwise_type_error 2> $(OBJ_DIR)/bitwise_err.txt; then \
+	@if $(CC_RUST) $(TEST_DIR)/bitwise_type_error.c --no-color -o $(OBJ_DIR)/bitwise_type_error 2> $(OBJ_DIR)/bitwise_err.txt; then \
 		echo "FAIL: bitwise_type_error.c should have been rejected!"; exit 1; \
 	fi
 	@grep -q "error: cannot apply \`&\` to \`double\` and \`int\`" $(OBJ_DIR)/bitwise_err.txt
@@ -103,7 +108,7 @@ test: $(TARGET) | $(OBJ_DIR)
 	@# Each tests/reject/*.c must fail with exactly its `// expect-error:` lines (plus any `// expect-note:`)
 	@for f in $(TEST_DIR)/reject/*.c; do \
 		err=$(OBJ_DIR)/reject_err.txt; \
-		if timeout 10 ./$(TARGET) $$f --no-color -o $(OBJ_DIR)/reject_bin 2> $$err; then \
+		if timeout 10 $(CC_RUST) $$f --no-color -o $(OBJ_DIR)/reject_bin 2> $$err; then \
 			echo "FAIL: $$f should have been rejected"; exit 1; \
 		fi; \
 		want=$$(grep -c '^// expect-error: ' $$f); \
@@ -120,21 +125,21 @@ test: $(TARGET) | $(OBJ_DIR)
 	@# Each tests/accept/*.c must compile cleanly and exit with its `// expect-exit:` status
 	@for f in $(TEST_DIR)/accept/*.c; do \
 		name=$$(basename $$f .c); \
-		./$(TARGET) $$f --no-color -o $(OBJ_DIR)/accept_$$name || { echo "FAIL: $$f was rejected"; exit 1; }; \
+		$(CC_RUST) $$f --no-color -o $(OBJ_DIR)/accept_$$name || { echo "FAIL: $$f was rejected"; exit 1; }; \
 		want=$$(sed -n 's|^// expect-exit: ||p' $$f); \
 		./$(OBJ_DIR)/accept_$$name; got=$$?; \
 		if [ "$$want" != "$$got" ]; then echo "FAIL: $$f exited $$got, expected $$want"; exit 1; fi; \
 		echo "  accept/$$name.c -> exit $$got"; \
 	done
 	@# With --no-safety a program is plain C: nothing is checked, and no free() is inserted
-	@if ./$(TARGET) $(TEST_DIR)/no_safety.c --no-color -o $(OBJ_DIR)/no_safety 2> /dev/null; then \
+	@if $(CC_RUST) $(TEST_DIR)/no_safety.c --no-color -o $(OBJ_DIR)/no_safety 2> /dev/null; then \
 		echo "FAIL: no_safety.c should have been rejected without --no-safety"; exit 1; \
 	fi
-	./$(TARGET) $(TEST_DIR)/no_safety.c --no-safety -o $(OBJ_DIR)/no_safety
+	$(CC_RUST) $(TEST_DIR)/no_safety.c --no-safety -o $(OBJ_DIR)/no_safety
 	@./$(OBJ_DIR)/no_safety || { echo "FAIL: --no-safety changed what the program does"; exit 1; }
 	@echo "  no_safety      -> --no-safety inserts no free()"
 	@echo "=== Running Size Limit Tests (no silently dropped code) ==="
-	@python3 $(TEST_DIR)/limits.py ./$(TARGET) $(OBJ_DIR)/limits
+	@python3 $(TEST_DIR)/limits.py $(CC_RUST) $(OBJ_DIR)/limits
 	@$(MAKE) --no-print-directory difftest
 	@echo "=== All tests passed! ==="
 
@@ -163,6 +168,40 @@ fuzz: $(TARGET)
 	@GEN=bits_gen.py WORK=$(OBJ_DIR)/fuzz_bits $(TEST_DIR)/fuzz/fuzz.sh $(SEED) $(N)
 	@$(TEST_DIR)/fuzz/own.sh $(SEED) $(N)
 	@$(TEST_DIR)/fuzz/abi.sh $(SEED) $(N)
+
+# Self-hosting. Stage 1 is the compiler gcc builds (`cc_rust`); stage 2 is the compiler
+# stage 1 builds from the same source, and stage 3 the one stage 2 builds. cc_rust writes
+# assembly, which gcc assembles and links, as cc_rust's own driver does. Stage 2 and 3 must
+# be the same, assembly file for assembly file: a compiler built by gcc and one built by
+# cc_rust compile cc_rust alike.
+SELF_DIR := $(OBJ_DIR)/self
+HDRS     := $(wildcard include/*.h)
+STAGE2   := $(SELF_DIR)/stage2/cc_rust
+STAGE3   := $(SELF_DIR)/stage3/cc_rust
+
+$(SELF_DIR)/stage2/%.s: $(SRC_DIR)/%.c $(HDRS) $(TARGET)
+	@mkdir -p $(@D)
+	./$(TARGET) $< -Iinclude --no-safety --no-color -S -o $@
+
+$(SELF_DIR)/stage3/%.s: $(SRC_DIR)/%.c $(HDRS) $(STAGE2)
+	@mkdir -p $(@D)
+	$(STAGE2) $< -Iinclude --no-safety --no-color -S -o $@
+
+$(STAGE2): $(patsubst $(SRC_DIR)/%.c,$(SELF_DIR)/stage2/%.s,$(SRCS))
+	$(CC) $^ -pthread -lm -o $@
+
+$(STAGE3): $(patsubst $(SRC_DIR)/%.c,$(SELF_DIR)/stage3/%.s,$(SRCS))
+	$(CC) $^ -pthread -lm -o $@
+
+self: $(STAGE3)
+	@for f in $(SELF_DIR)/stage2/*.s; do \
+		cmp -s $$f $(SELF_DIR)/stage3/$$(basename $$f) || { echo "FAIL: stage 2 and stage 3 differ in $$(basename $$f)"; exit 1; }; \
+	done
+	@echo "=== Self-hosted: stage 2 and stage 3 are identical ($(STAGE2)) ==="
+
+# The whole test suite, run with the compiler that cc_rust built
+self-test: self
+	@$(MAKE) --no-print-directory test CC_RUST=$(STAGE2)
 
 clean:
 	rm -rf $(OBJ_DIR) $(TARGET)
