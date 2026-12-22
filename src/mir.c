@@ -2801,6 +2801,7 @@ static bool is_quiet_libc(const MirRvalue *call) {
         "isalpha", "isdigit", "isalnum", "isspace", "isupper", "islower", "isprint", "ispunct", "iscntrl", "isxdigit",
         "toupper", "tolower", "__ctype_b_loc", "__ctype_tolower_loc", "__ctype_toupper_loc", "__errno_location",
         "abs", "labs", "atoi", "atol", "atof", "rand", "random", "isatty", "exit", "abort", "_Exit", "__assert_fail",
+        "longjmp", "_longjmp", "siglongjmp",
     };
     if (call->call.is_indirect) return false;
     for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
@@ -3803,6 +3804,8 @@ static int block_succs(const MirBasicBlock *bb, MirBlockId succs[2]) {
 enum { SCRATCH_LIVE, SCRATCH_LIVE_DEFS, SCRATCH_USES, SCRATCH_DEFS, SCRATCH_HOLDERS };
 #define SCRATCH(bc, k) ((bc)->slot_sets + (size_t)(k) * (bc)->sw)
 
+static bool stmt_is_noreturn(const MirStmt *st);
+
 static void compute_liveness(BorrowCk *bc) {
     uint32_t sw = bc->sw, nb = bc->n_blocks;
     uint64_t *live_in = xcalloc((size_t)nb * sw, sizeof(uint64_t));
@@ -3822,6 +3825,8 @@ static void compute_liveness(BorrowCk *bc) {
             }
             term_uses(bc, &bb->terminator, live);
             for (int i = bb->stmt_count; i-- > 0;) {
+                // Nothing after `die(&g, "...")` or `exit(1)` runs
+                if (stmt_is_noreturn(&bb->stmts[i])) memset(live, 0, set_size);
                 memcpy(bc->live_after[bi] + (size_t)i * sw, live, set_size);
                 memset(defs, 0, set_size);
                 stmt_defs(bc, &bb->stmts[i], defs);
