@@ -1882,8 +1882,7 @@ typedef struct {
     bool is_call;
 } UseScan;
 
-static void scan_use(void *ctx, MirLocalId local, MirUseKind kind) {
-    UseScan *scan = ctx;
+static void scan_use(UseScan *scan, MirLocalId local, MirUseKind kind) {
     LocalUse *use = &scan->uses[local];
     if (kind == MIR_USE_SET) {
         if (use->is_set || use->is_used) use->in_memory = true;
@@ -1912,10 +1911,12 @@ static void assign_registers(CodegenCtx *cg, const bool *is_reached, bool *needs
         for (scan.at = 0; scan.at < bb->stmt_count; scan.at++) {
             const MirStmt *st = &bb->stmts[scan.at];
             scan.is_call = st->kind == MIR_STMT_ASSIGN && st->assign.rhs.kind == MIR_RV_CALL;
-            mir_visit_stmt(st, scan_use, &scan);
+            MirUses it = mir_stmt_uses(st);
+            for (MirUse u; mir_next_use(&it, &u);) scan_use(&scan, u.local, u.kind);
         }
         scan.is_call = false;
-        mir_visit_terminator(&bb->terminator, scan_use, &scan);
+        MirUses it = mir_terminator_uses(&bb->terminator);
+        for (MirUse u; mir_next_use(&it, &u);) scan_use(&scan, u.local, u.kind);
     }
     for (uint32_t i = 0; i < body->local_count; i++) {
         needs_slot[i] = scan.uses[i].is_set || scan.uses[i].is_used || body->locals[i].is_param;

@@ -9,47 +9,80 @@
 // Uses of locals
 // ----------------------------------------------------------------------------
 
-static void visit_place(MirPlace place, MirVisitor visit, void *ctx) {
-    visit(ctx, place.local, place.deref ? MIR_USE_POINTER : MIR_USE_READ);
+// The use of a local in `op`: 1 if there is one, else 0
+static int operand_use(const MirOperand *op, MirUse *out) {
+    if (op->kind != MIR_OP_COPY) return 0;
+    *out = (MirUse){ op->place.local, op->place.deref ? MIR_USE_POINTER : MIR_USE_READ };
+    return 1;
 }
 
-void mir_visit_operand(const MirOperand *op, MirVisitor visit, void *ctx) {
-    if (op->kind == MIR_OP_COPY) visit_place(op->place, visit, ctx);
-}
-
-void mir_visit_stmt(const MirStmt *st, MirVisitor visit, void *ctx) {
-    if (st->kind != MIR_STMT_ASSIGN) return;
+// The use at position `i` of `st`: 1 if there is one, 0 if that position has none, and -1 past
+// the last. The operands come first, in order, then what the statement sets.
+static int stmt_use_at(const MirStmt *st, int i, MirUse *out) {
+    if (st->kind != MIR_STMT_ASSIGN) return -1;
     const MirRvalue *rhs = &st->assign.rhs;
-    MirPlace lhs = st->assign.lhs;
+    int operands = 0;
     switch (rhs->kind) {
-        case MIR_RV_USE:      mir_visit_operand(&rhs->use, visit, ctx); break;
-        case MIR_RV_CAST:     mir_visit_operand(&rhs->cast_from, visit, ctx); break;
-        case MIR_RV_UNARY:    mir_visit_operand(&rhs->unary.operand, visit, ctx); break;
+        case MIR_RV_USE:
+        case MIR_RV_CAST:
+        case MIR_RV_UNARY:
         case MIR_RV_VA_START:
-        case MIR_RV_VA_ARG:   mir_visit_operand(&rhs->va_ap, visit, ctx); break;
-        case MIR_RV_REF:
-            visit(ctx, rhs->ref_place.local, rhs->ref_place.deref ? MIR_USE_POINTER : MIR_USE_MEMORY);
-            break;
-        case MIR_RV_BINARY:
-            mir_visit_operand(&rhs->binary.lhs, visit, ctx);
-            mir_visit_operand(&rhs->binary.rhs, visit, ctx);
-            break;
-        case MIR_RV_CALL:
-            for (int i = 0; i < rhs->call.arg_count; i++) mir_visit_operand(&rhs->call.args[i], visit, ctx);
-            if (rhs->call.is_indirect) visit(ctx, rhs->call.callee, MIR_USE_READ);
-            break;
+        case MIR_RV_VA_ARG:
+        case MIR_RV_REF:      operands = 1; break;
+        case MIR_RV_BINARY:   operands = 2; break;
+        case MIR_RV_CALL:     operands = rhs->call.arg_count + 1; break;   // Then the callee
         case MIR_RV_GLOBAL_ADDR:
         case MIR_RV_FUNC_ADDR:
-        case MIR_RV_ZERO:
-            break;
+        case MIR_RV_ZERO:     break;
     }
-    if (lhs.deref) visit(ctx, lhs.local, MIR_USE_POINTER_TO_STORE);
-    else visit(ctx, lhs.local, lhs.field || rhs->kind == MIR_RV_ZERO ? MIR_USE_MEMORY : MIR_USE_SET);
+    if (i < operands) {
+        switch (rhs->kind) {
+            case MIR_RV_USE:      return operand_use(&rhs->use, out);
+            case MIR_RV_CAST:     return operand_use(&rhs->cast_from, out);
+            case MIR_RV_UNARY:    return operand_use(&rhs->unary.operand, out);
+            case MIR_RV_VA_START:
+            case MIR_RV_VA_ARG:   return operand_use(&rhs->va_ap, out);
+            case MIR_RV_REF:
+                *out = (MirUse){ rhs->ref_place.local, rhs->ref_place.deref ? MIR_USE_POINTER : MIR_USE_MEMORY };
+                return 1;
+            case MIR_RV_BINARY:   return operand_use(i == 0 ? &rhs->binary.lhs : &rhs->binary.rhs, out);
+            case MIR_RV_CALL:
+                if (i < rhs->call.arg_count) return operand_use(&rhs->call.args[i], out);
+                if (!rhs->call.is_indirect) return 0;
+                *out = (MirUse){ rhs->call.callee, MIR_USE_READ };
+                return 1;
+            default:              return 0;
+        }
+    }
+    if (i > operands) return -1;
+    MirPlace lhs = st->assign.lhs;
+    if (lhs.deref) *out = (MirUse){ lhs.local, MIR_USE_POINTER_TO_STORE };
+    else *out = (MirUse){ lhs.local, lhs.field || rhs->kind == MIR_RV_ZERO ? MIR_USE_MEMORY : MIR_USE_SET };
+    return 1;
 }
 
-void mir_visit_terminator(const MirTerminator *term, MirVisitor visit, void *ctx) {
-    if (term->kind == MIR_TERM_SWITCH_INT) mir_visit_operand(&term->switch_int.cond, visit, ctx);
-    if (term->kind == MIR_TERM_RETURN && term->has_return_val) mir_visit_operand(&term->return_val, visit, ctx);
+static int terminator_use_at(const MirTerminator *term, int i, MirUse *out) {
+    if (i > 0) return -1;
+    if (term->kind == MIR_TERM_SWITCH_INT) return operand_use(&term->switch_int.cond, out);
+    if (term->kind == MIR_TERM_RETURN && term->has_return_val) return operand_use(&term->return_val, out);
+    return 0;
+}
+
+MirUses mir_stmt_uses(const MirStmt *st) {
+    return (MirUses){ .stmt = st };
+}
+
+MirUses mir_terminator_uses(const MirTerminator *term) {
+    return (MirUses){ .term = term };
+}
+
+bool mir_next_use(MirUses *it, MirUse *out) {
+    for (;;) {
+        int found = it->stmt ? stmt_use_at(it->stmt, it->next, out) : terminator_use_at(it->term, it->next, out);
+        if (found < 0) return false;
+        it->next++;
+        if (found) return true;
+    }
 }
 
 // ----------------------------------------------------------------------------
@@ -148,19 +181,21 @@ static bool fold_rvalue(const MirRvalue *rhs, const HirType *to, long long *out)
     return is_known;
 }
 
-static void count_use(void *ctx, MirLocalId local, MirUseKind kind) {
-    LocalInfo *info = (LocalInfo *)ctx + local;
-    if (kind == MIR_USE_SET) info->sets++;
-    else info->uses++;
-    if (kind == MIR_USE_MEMORY) info->in_memory = true;
+static void count_use(LocalInfo *info, MirUse use) {
+    LocalInfo *local = &info[use.local];
+    if (use.kind == MIR_USE_SET) local->sets++;
+    else local->uses++;
+    if (use.kind == MIR_USE_MEMORY) local->in_memory = true;
 }
 
 static void count_uses(const MirBody *body, LocalInfo *info) {
     for (uint32_t i = 0; i < body->local_count; i++) info[i].sets = info[i].uses = 0;
     for (uint32_t b = 0; b < body->block_count; b++) {
         const MirBasicBlock *bb = &body->blocks[b];
-        for (int i = 0; i < bb->stmt_count; i++) mir_visit_stmt(&bb->stmts[i], count_use, info);
-        mir_visit_terminator(&bb->terminator, count_use, info);
+        for (int i = 0; i <= bb->stmt_count; i++) {
+            MirUses it = i < bb->stmt_count ? mir_stmt_uses(&bb->stmts[i]) : mir_terminator_uses(&bb->terminator);
+            for (MirUse use; mir_next_use(&it, &use);) count_use(info, use);
+        }
     }
 }
 

@@ -72,9 +72,14 @@ typedef struct {
     uint8_t *stale;        // Per local: 1 + the member whose freed memory it points to, or 0
 } State;
 
+// What is known of the functions of the file: one summary per body
+typedef struct {
+    Summary *items;
+} Summaries;
+
 typedef struct {
     const MirModule *mir;
-    const Summary *summaries;
+    const Summaries *summaries;
     const MirBody *body;
     Member members[MAX_MEMBERS];
     int member_count;
@@ -102,7 +107,7 @@ static const Summary *find_summary(const Ctx *cx, const MirRvalue *call) {
     for (int i = 0; i < cx->mir->body_count && !call->call.is_indirect; i++) {
         const MirBody *body = cx->mir->bodies[i];
         if (body->name == call->call.func_name && body->block_count > 0 &&
-            body->blocks[0].terminator.kind != MIR_TERM_NONE) return &cx->summaries[i];
+            body->blocks[0].terminator.kind != MIR_TERM_NONE) return &cx->summaries->items[i];
     }
     return NULL;
 }
@@ -134,11 +139,6 @@ static int member_of_arg(Ctx *cx, const MirRvalue *call, const ParamMember *pm, 
     return find_member(cx, arg.place.local, pm->offset, pm->field, add);
 }
 
-static void count_local(void *ctx, MirLocalId local, MirUseKind kind) {
-    Ctx *cx = ctx;
-    if (kind == MIR_USE_SET) cx->sets[local]++;
-    if (kind == MIR_USE_MEMORY) cx->in_memory[local] = true;
-}
 
 static bool is_plain_copy(const MirStmt *st) {
     if (st->kind != MIR_STMT_ASSIGN || st->assign.lhs.deref || st->assign.lhs.field) return false;
@@ -155,7 +155,13 @@ static void find_members(Ctx *cx) {
     const MirBody *body = cx->body;
     for (uint32_t l = 0; l < body->local_count; l++) cx->same_as[l] = l;
     for (uint32_t b = 0; b < body->block_count; b++) {
-        for (int i = 0; i < body->blocks[b].stmt_count; i++) mir_visit_stmt(&body->blocks[b].stmts[i], count_local, cx);
+        for (int i = 0; i < body->blocks[b].stmt_count; i++) {
+            MirUses it = mir_stmt_uses(&body->blocks[b].stmts[i]);
+            for (MirUse u; mir_next_use(&it, &u);) {
+                if (u.kind == MIR_USE_SET) cx->sets[u.local]++;
+                if (u.kind == MIR_USE_MEMORY) cx->in_memory[u.local] = true;
+            }
+        }
     }
     for (uint32_t b = 0; b < body->block_count; b++) {
         for (int i = 0; i < body->blocks[b].stmt_count; i++) {
@@ -619,7 +625,7 @@ static bool find_stored(const Ctx *cx, Summary *out) {
     return true;
 }
 
-static Summary check_body(const MirModule *mir, const Summary *summaries, const MirBody *body, DiagEngine *diag) {
+static Summary check_body(const MirModule *mir, const Summaries *summaries, const MirBody *body, DiagEngine *diag) {
     uint32_t n = body->block_count, locals = body->local_count;
     Ctx cx = { .mir = mir, .summaries = summaries, .body = body };
     Summary out = {0};
@@ -716,7 +722,7 @@ static bool same_members(const ParamMembers *a, const ParamMembers *b) {
 }
 
 void mir_check_freed_members(const MirModule *mir, DiagEngine *diag) {
-    Summary *summaries = xcalloc((size_t)mir->body_count + 1, sizeof(Summary));
+    Summaries summaries = { xcalloc((size_t)mir->body_count + 1, sizeof(Summary)) };
     // A function may call others that come later. A few rounds are enough for real programs,
     // and with less known, less is reported.
     bool changed = true;
@@ -724,16 +730,16 @@ void mir_check_freed_members(const MirModule *mir, DiagEngine *diag) {
         changed = false;
         for (int i = 0; i < mir->body_count; i++) {
             if (!has_code(mir->bodies[i])) continue;
-            Summary now = check_body(mir, summaries, mir->bodies[i], NULL);
-            const Summary *was = &summaries[i];
+            Summary now = check_body(mir, &summaries, mir->bodies[i], NULL);
+            const Summary *was = &summaries.items[i];
             changed = changed || !same_members(&now.freed, &was->freed) || !same_members(&now.dangling, &was->dangling) ||
                       !same_members(&now.nulled, &was->nulled) || !same_members(&now.result, &was->result) || now.stores_little != was->stores_little ||
                       now.stored_count != was->stored_count || !same_members(&now.used, &was->used);
-            summaries[i] = now;
+            summaries.items[i] = now;
         }
     }
     for (int i = 0; i < mir->body_count; i++) {
-        if (has_code(mir->bodies[i])) check_body(mir, summaries, mir->bodies[i], diag);
+        if (has_code(mir->bodies[i])) check_body(mir, &summaries, mir->bodies[i], diag);
     }
-    free(summaries);
+    free(summaries.items);
 }

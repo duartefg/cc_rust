@@ -388,10 +388,15 @@ static const HirField *bit_field_of(const HirExpr *e) {
 
 // The type that arithmetic uses for the value of `e`. A bit-field narrower than `int`
 // becomes an `int`, whatever its type, as in gcc.
-static HirType *value_type(TypeChecker *tc, const HirExpr *e) {
-    const HirField *f = bit_field_of(e);
-    if (!f || f->bit_width > 32) return e->type;
+// The type of a value read from bit-field `f`, or NULL if it is not one that is promoted
+static HirType *bit_field_value_type(TypeChecker *tc, const HirField *f) {
+    if (!f || f->bit_width > 32) return NULL;
     return f->bit_width == 32 && f->type->is_unsigned ? tc->ty_uint : tc->ty_int;
+}
+
+static HirType *value_type(TypeChecker *tc, const HirExpr *e) {
+    HirType *promoted = bit_field_value_type(tc, bit_field_of(e));
+    return promoted ? promoted : e->type;
 }
 
 static HirExpr *promote_bits(TypeChecker *tc, HirExpr *e) {
@@ -2926,7 +2931,8 @@ static HirExpr *check_expr_kind(TypeChecker *tc, const AstExpr *expr) {
                 // A shift is computed in `t`'s promoted type, and only the count's value
                 // matters, so the count is converted to that type.
                 val = promote_bits(tc, val);
-                HirType *target_ty = value_type(tc, target);
+                HirType *target_ty = bit_field_value_type(tc, bit_field_of(target));
+                if (!target_ty) target_ty = target->type;
                 if (bin == TOKEN_LSHIFT || bin == TOKEN_RSHIFT) {
                     val = coerce_numeric(tc, val, promote(tc, target_ty));
                 } else if (is_numeric_type(target->type) && is_numeric_type(val->type)) {
@@ -6100,6 +6106,25 @@ static void define_tag(TypeChecker *tc, const AstDecl *d) {
     else define_struct(tc, d);
 }
 
+// A `typedef` at file scope, in the first pass
+static void declare_file_typedef(TypeChecker *tc, const AstDecl *d) {
+    HirType *target = resolve_typedef(tc, d->type_def.target, d->type_def.attrs, false, d->span);
+    if (d->type_def.is_transparent) make_transparent(tc, target, d->span);
+    // C11 allows repeating a typedef with the same type, which headers do
+    HirType *earlier = find_typedef(tc, d->name);
+    if (earlier) {
+        if (!types_equal(earlier, target)) {
+            char msg[160];
+            snprintf(msg, sizeof(msg), "typedef `%s` is redefined with a different type", d->name);
+            diag_emit(tc->diag, DIAG_ERROR, d->span, msg, "conflicts with an earlier typedef");
+        }
+        return;
+    }
+    ARENA_VEC_PUSH(tc->arena, tc->typedefs, TypedefEntry) = (TypedefEntry){
+        d->name, target, d->type_def.target, d->type_def.attrs, is_incomplete(target), d->span
+    };
+}
+
 HirModule *typeck_lower_ast(const AstTranslationUnit *tu, Arena *hir_arena,
                             StringInterner *interner, DiagEngine *diag) {
     TypeChecker tc;
@@ -6185,21 +6210,7 @@ HirModule *typeck_lower_ast(const AstTranslationUnit *tu, Arena *hir_arena,
         if (d->kind == DECL_STRUCT || d->kind == DECL_ENUM) {
             define_tag(&tc, d);
         } else if (d->kind == DECL_TYPEDEF) {
-            HirType *target = resolve_typedef(&tc, d->type_def.target, d->type_def.attrs, false, d->span);
-            if (d->type_def.is_transparent) make_transparent(&tc, target, d->span);
-            // C11 allows repeating a typedef with the same type, which headers do
-            HirType *earlier = find_typedef(&tc, d->name);
-            if (earlier) {
-                if (!types_equal(earlier, target)) {
-                    char msg[160];
-                    snprintf(msg, sizeof(msg), "typedef `%s` is redefined with a different type", d->name);
-                    diag_emit(diag, DIAG_ERROR, d->span, msg, "conflicts with an earlier typedef");
-                }
-                continue;
-            }
-            ARENA_VEC_PUSH(hir_arena, tc.typedefs, TypedefEntry) = (TypedefEntry){
-                d->name, target, d->type_def.target, d->type_def.attrs, is_incomplete(target), d->span
-            };
+            declare_file_typedef(&tc, d);
         }
     }
 

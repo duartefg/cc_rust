@@ -241,12 +241,23 @@ typedef enum {
     MIR_USE_MEMORY             // Its address, or a part of it is set
 } MirUseKind;
 
-typedef void (*MirVisitor)(void *ctx, MirLocalId local, MirUseKind kind);
+typedef struct {
+    MirLocalId local;
+    MirUseKind kind;
+} MirUse;
 
-// Calls `visit` for each local that a statement or terminator uses, what it sets last
-void mir_visit_stmt(const MirStmt *st, MirVisitor visit, void *ctx);
-void mir_visit_operand(const MirOperand *op, MirVisitor visit, void *ctx);
-void mir_visit_terminator(const MirTerminator *term, MirVisitor visit, void *ctx);
+// The locals that a statement or terminator uses, one at a time, what it sets last:
+//     MirUses it = mir_stmt_uses(st);
+//     for (MirUse u; mir_next_use(&it, &u);) ...
+typedef struct {
+    const MirStmt *stmt;         // Or NULL, for `term`
+    const MirTerminator *term;
+    int next;                    // The position to look at next
+} MirUses;
+
+MirUses mir_stmt_uses(const MirStmt *st);
+MirUses mir_terminator_uses(const MirTerminator *term);
+bool mir_next_use(MirUses *it, MirUse *out);
 
 // Calculates constant expressions, and leaves out values that nothing uses
 void mir_optimize(MirModule *mir);

@@ -11,7 +11,7 @@ SRCS     := $(wildcard $(SRC_DIR)/*.c)
 OBJS     := $(patsubst $(SRC_DIR)/%.c,$(OBJ_DIR)/%.o,$(SRCS))
 DEPS     := $(OBJS:.o=.d)
 
-.PHONY: all clean run test difftest fuzz self self-test
+.PHONY: all clean run test difftest fuzz self self-test self-check
 
 # The compiler that `make test` checks: the one built here, unless given, as `make self-test`
 # gives the self-hosted one. The test scripts read it from the environment.
@@ -143,6 +143,7 @@ test: $(TARGET) | $(OBJ_DIR)
 	@echo "  no_safety      -> --no-safety inserts no free()"
 	@echo "=== Running Size Limit Tests (no silently dropped code) ==="
 	@python3 $(TEST_DIR)/limits.py $(CC_RUST) $(OBJ_DIR)/limits
+	@$(MAKE) --no-print-directory self-check
 	@$(MAKE) --no-print-directory difftest
 	@echo "=== All tests passed! ==="
 
@@ -201,6 +202,12 @@ self: $(STAGE3)
 		cmp -s $$f $(SELF_DIR)/stage3/$$(basename $$f) || { echo "FAIL: stage 2 and stage 3 differ in $$(basename $$f)"; exit 1; }; \
 	done
 	@echo "=== Self-hosted: stage 2 and stage 3 are identical ($(STAGE2)) ==="
+
+# cc_rust's own source passes its safety checks, its files checked together
+self-check: $(TARGET)
+	@echo "=== Checking cc_rust's own source ==="
+	@$(CC_RUST) $(SRCS) -Iinclude --no-color --check
+	@echo "  src/*.c -> passes every check"
 
 # The whole test suite, run with the compiler that cc_rust built
 self-test: self

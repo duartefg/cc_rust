@@ -2575,11 +2575,16 @@ static void set_null(const CheckCtx *cx, SlotInfo *si, uint32_t s, Span span) {
     si->null_src = s;
 }
 
-static const HirGlobal *find_global(const CheckCtx *cx, const char *symbol) {
-    for (int i = 0; symbol && i < cx->global_count; i++) {
-        if (cx->globals[i].link_name == symbol) return &cx->globals[i];
+// The global of `globals` with this symbol, or NULL
+static const HirGlobal *find_global_in(const HirGlobal *globals, int global_count, const char *symbol) {
+    for (int i = 0; symbol && i < global_count; i++) {
+        if (globals[i].link_name == symbol) return &globals[i];
     }
     return NULL;
+}
+
+static const HirGlobal *find_global(const CheckCtx *cx, const char *symbol) {
+    return find_global_in(cx->globals, cx->global_count, symbol);
 }
 
 // Whether `op`, read from global variable `g`, is `const` and set by its initializer,
@@ -3475,8 +3480,11 @@ static void add_temp_use(BorrowCk *bc, MirOperand op, uint8_t use) {
     if (op.kind == MIR_OP_COPY) bc->temp_use[op.place.local] |= op.place.deref || op.place.field ? TEMP_OTHER : use;
 }
 
-static void other_temp_use(void *ctx, MirLocalId local, MirUseKind kind) {
-    if (kind != MIR_USE_SET) ((BorrowCk *)ctx)->temp_use[local] |= TEMP_OTHER;
+// Marks the locals that `it` uses, other than by being set, as used in other ways
+static void other_temp_uses(BorrowCk *bc, MirUses it) {
+    for (MirUse u; mir_next_use(&it, &u);) {
+        if (u.kind != MIR_USE_SET) bc->temp_use[u.local] |= TEMP_OTHER;
+    }
 }
 
 static void find_temp_uses(BorrowCk *bc) {
@@ -3497,10 +3505,10 @@ static void find_temp_uses(BorrowCk *bc) {
                     add_temp_use(bc, rhs->call.args[a], call_may_keep(bc->flows, rhs, a) ? use | TEMP_KEPT : use);
                 }
             } else {
-                mir_visit_stmt(st, other_temp_use, bc);
+                other_temp_uses(bc, mir_stmt_uses(st));
             }
         }
-        mir_visit_terminator(&bb->terminator, other_temp_use, bc);
+        other_temp_uses(bc, mir_terminator_uses(&bb->terminator));
     }
     for (uint32_t l = 0; l < bc->t->n_locals; l++) {
         if (!bc->body->locals[l].is_temp) bc->temp_use[l] = TEMP_OTHER;
@@ -4591,13 +4599,16 @@ static bool has_union(const HirType *ty) {
     return false;
 }
 
-// Lists the pointers that `cx->body` reads from global variables, or sets; the caller frees
-// them. The reads are those that null_from_global looks at.
-static GlobalPtr *find_global_ptrs(const CheckCtx *cx, uint32_t *count) {
-    uint32_t n = 0, cap = 8;
-    GlobalPtr *out = xmalloc(cap * sizeof(GlobalPtr));
-    for (uint32_t b = 0; b < cx->body->block_count; b++) {
-        const MirBasicBlock *bb = &cx->body->blocks[b];
+// Lists the pointers that `body` reads from the global variables of its file, or sets; the
+// caller frees them. The reads are those that null_from_global looks at.
+static GlobalPtr *find_global_ptrs(const MirBody *body, const HirGlobal *globals, int global_count,
+                                   uint32_t *count) {
+    size_t stmts = 0;   // Each adds at most two
+    for (uint32_t b = 0; b < body->block_count; b++) stmts += (size_t)body->blocks[b].stmt_count;
+    uint32_t n = 0;
+    GlobalPtr *out = xmalloc((2 * stmts + 1) * sizeof(GlobalPtr));
+    for (uint32_t b = 0; b < body->block_count; b++) {
+        const MirBasicBlock *bb = &body->blocks[b];
         for (int i = 0; i < bb->stmt_count; i++) {
             if (bb->stmts[i].kind != MIR_STMT_ASSIGN) continue;
             const MirRvalue *rhs = &bb->stmts[i].assign.rhs;
@@ -4607,20 +4618,16 @@ static GlobalPtr *find_global_ptrs(const CheckCtx *cx, uint32_t *count) {
             int n_places = 0;
             if (op.kind == MIR_OP_COPY && op.place.deref && type_is_pointer(op.type)) places[n_places++] = op.place;
             MirPlace lhs = bb->stmts[i].assign.lhs;
-            if (lhs.deref && type_is_pointer(mir_place_type(cx->body, lhs))) places[n_places++] = lhs;
+            if (lhs.deref && type_is_pointer(mir_place_type(body, lhs))) places[n_places++] = lhs;
             for (int p = 0; p < n_places; p++) {
-                if (places[p].local >= cx->body->local_count) continue;
-                InternedStr symbol = cx->body->locals[places[p].local].global;
+                if (places[p].local >= body->local_count) continue;
+                InternedStr symbol = body->locals[places[p].local].global;
                 size_t offset = places[p].field ? places[p].field->offset : 0;
                 uint32_t k = 0;
                 while (k < n && (out[k].symbol != symbol || out[k].offset != offset)) k++;
                 if (!symbol || k < n) continue;
-                const HirGlobal *g = find_global(cx, symbol);
+                const HirGlobal *g = find_global_in(globals, global_count, symbol);
                 if (!g) continue;
-                if (n == cap) {
-                    cap *= 2;
-                    out = xrealloc(out, cap * sizeof(GlobalPtr));
-                }
                 out[n++] = (GlobalPtr){ symbol, offset, g, places[p].field, has_union(g->type), NO_GLOBAL };
             }
         }
@@ -5526,7 +5533,8 @@ static void find_store_owners(StoreCtx *sc) {
                     }
                     int numbers = numbered_sources(sc->flows, body, sc->t, st, sc->sources);
                     for (int a = 0; a < numbers; a++) {
-                        changed |= mark_slot(pass == 0 ? sc->is_stored : is_owner, sc->sources[a].slot);
+                        if (pass == 0) changed |= mark_slot(sc->is_stored, sc->sources[a].slot);
+                        else changed |= mark_slot(is_owner, sc->sources[a].slot);
                     }
                     int n = pointer_sources(sc->flows, body, sc->t, st, sc->sources);
                     bool reaches_memory = dst == NO_SLOT || sc->is_stored[dst];
@@ -6816,7 +6824,9 @@ static void mir_check_body(const MirModule *mir, const MirBody *body, DiagEngine
         .facts = facts,
         .body_index = body_index
     };
-    GlobalPtr *global_ptrs = find_global_ptrs(&cx, &cx.n_global_ptrs);
+    uint32_t n_global_ptrs = 0;
+    GlobalPtr *global_ptrs = find_global_ptrs(body, mir->globals, mir->global_count, &n_global_ptrs);
+    cx.n_global_ptrs = n_global_ptrs;
     cx.global_ptrs = global_ptrs;
     for (uint32_t k = 0; facts && k < cx.n_global_ptrs; k++) {
         if (!global_ptrs[k].in_union) global_ptrs[k].id = facts_find(facts, global_ptrs[k].symbol, global_ptrs[k].offset);
@@ -7231,10 +7241,8 @@ static bool find_global_facts(const MirModule *mir, DiagEngine *diag, const Neve
     bool *reads = xcalloc((size_t)n_bodies + 1, sizeof(bool));
     size_t *first_key = xmalloc(((size_t)n_bodies + 1) * sizeof(size_t));
     for (int i = 0; i < n_bodies; i++) {
-        CheckCtx cx = all;
-        cx.body = mir->bodies[i];
         uint32_t n;
-        GlobalPtr *ptrs = find_global_ptrs(&cx, &n);
+        GlobalPtr *ptrs = find_global_ptrs(mir->bodies[i], mir->globals, mir->global_count, &n);
         first_key[i] = n_keys;
         for (uint32_t k = 0; k < n; k++) {
             if (ptrs[k].in_union) continue;
@@ -7356,12 +7364,12 @@ static bool find_global_facts(const MirModule *mir, DiagEngine *diag, const Neve
     }
     BodyGlobalUse *use = xcalloc((size_t)n_bodies + 1, sizeof(BodyGlobalUse));
     uint64_t *stores = xcalloc((size_t)n_bodies * w + 1, sizeof(uint64_t));   // Set to what may be null
+    CheckCtx cx = all;   // Owns `escaped` from here on
+    cx.escaped_globals = escaped;
     for (int i = 0; i < n_bodies; i++) {
         const MirBody *body = mir->bodies[i];
         BodyGlobalUse *u = &use[i];
-        CheckCtx cx = all;
         cx.body = body;
-        cx.escaped_globals = escaped;
         int cap_callees = 0;
         uint32_t n_events = 0, cap_events = 0;
         u->first_event = xmalloc(((size_t)body->block_count + 1) * sizeof(uint32_t));
@@ -7463,9 +7471,9 @@ static bool find_global_facts(const MirModule *mir, DiagEngine *diag, const Neve
     f->escaped = xcalloc(w, sizeof(uint64_t));
     for (uint32_t k = 0; k < count; k++) {
         const HirGlobal *g = find_global(&all, f->symbol[k]);
-        if (!g || escaped[g - mir->globals]) bit_set(f->escaped, k);
+        if (!g || cx.escaped_globals[g - mir->globals]) bit_set(f->escaped, k);
     }
-    free(escaped);
+    free(cx.escaped_globals);
 
     // From the most that may be known, down to what is. A body that sets global pointers runs
     // its dataflow again only when what that depends on has changed.
@@ -7491,8 +7499,8 @@ static bool find_global_facts(const MirModule *mir, DiagEngine *diag, const Neve
     ONES(full_calls, n_edges);
     uint64_t *static_stores = xmalloc((size + 1) * sizeof(uint64_t));
     memcpy(static_stores, stores, size * sizeof(uint64_t));
-    uint64_t *tracked_all = tracked;
-    uint64_t *scratch = xmalloc((size + 1) * sizeof(uint64_t));
+    // What one body's dataflow works out: `entry` holds, per callee, what is set at its calls
+    GlobalSummary one = { .entry = xmalloc((size + 1) * sizeof(uint64_t)) };
     uint64_t *old = xmalloc((size + 1) * sizeof(uint64_t));
     // What each dataflow ran with: its entry, its callees' may_null and exit, and outside
     uint64_t *seen_entry = xcalloc(size + 1, sizeof(uint64_t)), *seen_outside = xcalloc(size + 1, sizeof(uint64_t));
@@ -7607,7 +7615,7 @@ static bool find_global_facts(const MirModule *mir, DiagEngine *diag, const Neve
                     }
                 }
                 if (u->needs_dataflow) {   // Its dataflow knows better about what it tracks
-                    const uint64_t *mine = ROW(tracked_all, i);
+                    const uint64_t *mine = ROW(tracked, i);
                     for (uint32_t k = 0; k < w; k++) {
                         exit[k] = (ROW(full_exit, i)[k] & mine[k]) | (exit[k] & ~mine[k]);
                         for (int c = 0; c < u->n_callees; c++) {
@@ -7636,7 +7644,7 @@ static bool find_global_facts(const MirModule *mir, DiagEngine *diag, const Neve
             int i = order[o];
             const BodyGlobalUse *u = &use[i];
             if (!u->needs_dataflow) continue;
-            const uint64_t *mine = ROW(tracked_all, i);
+            const uint64_t *mine = ROW(tracked, i);
             bool stale = !has_run[i] || rows_differ(ROW(seen_entry, i), ROW(f->entry, i), mine, w) ||
                          (u->calls_outside && rows_differ(ROW(seen_outside, i), f->outside, mine, w));
             for (int c = 0; c < u->n_callees && !stale; c++) {
@@ -7654,13 +7662,14 @@ static bool find_global_facts(const MirModule *mir, DiagEngine *diag, const Neve
             }
             has_run[i] = true;
             ran = true;
-            for (int c = 0; c < u->n_callees; c++) ONES(ROW(scratch, u->callees[c]), 1);
+            for (int c = 0; c < u->n_callees; c++) ONES(ROW(one.entry, u->callees[c]), 1);
             memcpy(ROW(stores, i), ROW(static_stores, i), w * sizeof(uint64_t));
             ONES(ROW(full_exit, i), 1);
-            GlobalSummary one = { .stores = ROW(stores, i), .entry = scratch, .exit = ROW(full_exit, i) };
+            one.stores = ROW(stores, i);
+            one.exit = ROW(full_exit, i);
             mir_check_body(mir, mir->bodies[i], diag, never_null, NULL, f, i, &one, NULL);
             for (int c = 0; c < u->n_callees; c++) {
-                memcpy(full_calls + (first_edge[i] + (size_t)c) * w, ROW(scratch, u->callees[c]), w * sizeof(uint64_t));
+                memcpy(full_calls + (first_edge[i] + (size_t)c) * w, ROW(one.entry, u->callees[c]), w * sizeof(uint64_t));
             }
             // What it leaves set, for its callers that run after it
             uint64_t *exit = ROW(f->exit, i);
@@ -7682,7 +7691,7 @@ static bool find_global_facts(const MirModule *mir, DiagEngine *diag, const Neve
     free(full_exit);
     free(full_calls);
     free(static_stores);
-    free(scratch);
+    free(one.entry);
     free(old);
     free(seen_entry);
     free(seen_outside);
@@ -8180,6 +8189,7 @@ static void elaborate_drops_body(MirBody *body, Arena *arena, StringInterner *in
     int_ty->size = 4;
     int_ty->align = 4;
 
+    // `dc.flags` owns the flags from here on
     DropCtx dc = { .body = body, .t = t, .b = NULL, .flags = drop_flags, .int_ty = int_ty };
 
     // Step 1: Forward dataflow to compute ownership state at every basic block
@@ -8242,8 +8252,8 @@ static void elaborate_drops_body(MirBody *body, Arena *arena, StringInterner *in
                 MirLocalId dead = st.dead_local;
                 for (uint32_t i = 0; i <= t->count[dead]; i++) {
                     uint32_t slot = i == 0 ? dead : t->first[dead] + i - 1;
-                    if (cur[slot] == OWN_MAYBE && drop_flags[slot] == UINT32_MAX) {
-                        drop_flags[slot] = mir_new_temp(&builder, int_ty, st.span);
+                    if (cur[slot] == OWN_MAYBE && dc.flags[slot] == UINT32_MAX) {
+                        dc.flags[slot] = mir_new_temp(&builder, int_ty, st.span);
                     }
                 }
             }
@@ -8272,7 +8282,7 @@ static void elaborate_drops_body(MirBody *body, Arena *arena, StringInterner *in
         // Initialize drop flags to 0 in entry block bb0
         if (b == 0) {
             for (uint32_t s = 0; s < n_slots; s++) {
-                if (drop_flags[s] != UINT32_MAX) {
+                if (dc.flags[s] != UINT32_MAX) {
                     dc.b = &builder;
                     dc.span = body->span;
                     emit_flag_assign(&dc, s, (MirOperand){
@@ -8299,9 +8309,9 @@ static void elaborate_drops_body(MirBody *body, Arena *arena, StringInterner *in
                 if (reachable && dead < t->n_locals) {
                     // Rust-style Drop: the pointer fields, then the local itself
                     for (uint32_t i = 0; i < t->count[dead]; i++) {
-                        emit_slot_drop(&builder, t, drop_flags, cur, dead, t->first[dead] + i, int_ty, st.span);
+                        emit_slot_drop(&builder, t, dc.flags, cur, dead, t->first[dead] + i, int_ty, st.span);
                     }
-                    emit_slot_drop(&builder, t, drop_flags, cur, dead, dead, int_ty, st.span);
+                    emit_slot_drop(&builder, t, dc.flags, cur, dead, dead, int_ty, st.span);
                     dc.b = &builder;
                     drop_transfer_stmt(&dc, cur, st);
                     dc.b = NULL;
@@ -8317,7 +8327,7 @@ static void elaborate_drops_body(MirBody *body, Arena *arena, StringInterner *in
     free(in_own);
     free(out_own);
     free(cur);
-    free(drop_flags);
+    free(dc.flags);
     slot_table_free(&table);
 }
 
