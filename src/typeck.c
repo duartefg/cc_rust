@@ -1187,7 +1187,11 @@ static bool is_assignable(const HirType *target, const AstExpr *rhs_ast, const H
     if (target->kind == HIR_TY_POINTER) {
         if (is_null_constant(rhs_ast)) return true;
 
-        // `void *` holds object pointers only: C has no implicit conversion for function pointers
+        // `const void *address = sin;`, as gcc and clang allow (POSIX's `dlsym` needs it), and
+        // comparing the two. The way back takes a cast: `void (*lend)(const int *) = data`
+        // could make a function that frees its argument look like one that only borrows it.
+        if (is_func_ptr(rhs_ty) && target->pointee->kind == HIR_TY_VOID) return true;
+        // Otherwise C has no implicit conversion for function pointers
         if (is_func_ptr(target) || is_func_ptr(rhs_ty)) return false;
 
         // `void *` <-> `T *`
