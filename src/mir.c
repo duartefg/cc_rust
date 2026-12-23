@@ -6541,7 +6541,10 @@ static void forget_block_stores(const CheckCtx *cx, bool *is_set, const SlotInfo
 // (For a signed `n`, "not 0" is not enough: after `if (!p && n > 0) return;`, `n` may be
 // below 0 with `p` null.)
 
-#define MAX_LINKED 32
+#define MAX_LINKED 64
+
+typedef uint64_t LinkSet;   // Bit k: entry k of LinkedSlots
+#define ALL_LINKED UINT64_MAX
 
 // An error code works the other way: `p` is not null where `rc` is 0, after
 // `if (!p) rc = NOMEM; else rc = fill(p);`. An integer tested for 0 gets a second entry for
@@ -6557,10 +6560,10 @@ static void forget_block_stores(const CheckCtx *cx, bool *is_set, const SlotInfo
 typedef struct {
     int count;
     uint32_t slot[MAX_LINKED];
-    uint32_t ints;     // Bit k: `slot[k]` is an integer
-    uint32_t nonneg;   // Bit k: an integer that is never below 0
-    uint32_t negs;     // Bit k: `slot[k]` is `NEG_SLOT` of an integer: whether that one is 0
-    uint32_t exposed;  // Bit k: the address of the variable is taken
+    LinkSet ints;     // Bit k: `slot[k]` is an integer
+    LinkSet nonneg;   // Bit k: an integer that is never below 0
+    LinkSet negs;     // Bit k: `slot[k]` is `NEG_SLOT` of an integer: whether that one is 0
+    LinkSet exposed;  // Bit k: the address of the variable is taken
     // Follow also the branches that `exposed` integers contradict. Only once all else is known:
     // before that, a branch may look so because not every path to it has been followed.
     bool takes_exposed;
@@ -6833,20 +6836,20 @@ static int block_zero_tests(const CheckCtx *cx, const MirBasicBlock *bb, ZeroTes
 }
 
 typedef struct {
-    uint32_t implies[MAX_LINKED];   // Bit `b` of entry `a`: if `a` is not null, neither is `b`
+    LinkSet implies[MAX_LINKED];   // Bit `b` of entry `a`: if `a` is not null, neither is `b`
     // Bit `a`: entry `a` is surely null here, or an integer surely not above 0, so it implies
     // anything until it changes. In `p = n > 0 ? get(n) : NULL;`, setting `p` to null where
     // `n` is not above 0 keeps "`n` above 0 implies `p`" true, which the join then keeps.
-    uint32_t never;
+    LinkSet never;
     // Bit `a`: what entry `a` implies also holds when it is below 0, so `n != 0` is enough, as in
     // `if (!p) n = 0; while (n--) use(p);`. Not where it was only known not to be above 0.
-    uint32_t nz_ok;
+    LinkSet nz_ok;
 } NullLinks;
 
 // Entries that are never true imply anything
 static void keep_never(const LinkedSlots *ls, NullLinks *links) {
     for (int a = 0; a < ls->count; a++) {
-        if (links->never >> a & 1) links->implies[a] = UINT32_MAX;
+        if (links->never >> a & 1) links->implies[a] = ALL_LINKED;
     }
 }
 
@@ -6861,7 +6864,7 @@ static void add_linked(LinkedSlots *ls, uint32_t s, bool is_int) {
     int k = 0;
     while (k < ls->count && ls->slot[k] != s) k++;
     if (k < ls->count || ls->count == MAX_LINKED) return;
-    if (is_int) ls->ints |= (uint32_t)1 << k;
+    if (is_int) ls->ints |= (LinkSet)1 << k;
     ls->slot[ls->count++] = s;
 }
 
@@ -6879,8 +6882,8 @@ static void add_negated(const CheckCtx *cx, LinkedSlots *out, int from, ZeroTest
         if (!is_tested) continue;
         int x = out->count;
         add_linked(out, NEG_SLOT(s), true);
-        out->nonneg |= (uint32_t)1 << x;
-        out->negs |= (uint32_t)1 << x;
+        out->nonneg |= (LinkSet)1 << x;
+        out->negs |= (LinkSet)1 << x;
         out->exposed |= (out->exposed >> k & 1) << x;
         for (uint32_t b = 0; b < cx->body->block_count; b++) {
             for (int j = 0, nz = n_ztests[b]; j < nz && n_ztests[b] < MAX_ZERO_TESTS; j++) {
@@ -6895,7 +6898,7 @@ static void add_negated(const CheckCtx *cx, LinkedSlots *out, int from, ZeroTest
 static void add_exposed(LinkedSlots *ls, uint32_t s, bool is_int) {
     int n = ls->count;
     add_linked(ls, s, is_int);
-    if (ls->count > n) ls->exposed |= (uint32_t)1 << n;
+    if (ls->count > n) ls->exposed |= (LinkSet)1 << n;
 }
 
 static bool int_slot_nonneg(const CheckCtx *cx, uint32_t s) {
@@ -6962,7 +6965,7 @@ static LinkedSlots find_linked_slots(const CheckCtx *cx, ZeroTest (*ztests)[MAX_
             if (cx->is_exposed[zt[k].slot]) continue;   // Below
             add_linked(&out, zt[k].slot, true);
             int x = linked_index(&out, zt[k].slot);
-            if (x >= 0 && int_slot_nonneg(cx, zt[k].slot)) out.nonneg |= (uint32_t)1 << x;
+            if (x >= 0 && int_slot_nonneg(cx, zt[k].slot)) out.nonneg |= (LinkSet)1 << x;
         }
     }
     // And the integers whose value they take: in `bool ok = t && t->kind == 1;`, `ok` is a copy
@@ -6984,7 +6987,7 @@ static LinkedSlots find_linked_slots(const CheckCtx *cx, ZeroTest (*ztests)[MAX_
                 if (!is_linkable_int(cx, y) || cx->is_exposed[y] || linked_index(&out, y) >= 0) continue;
                 add_linked(&out, y, true);
                 int k = linked_index(&out, y);
-                if (k >= 0 && int_slot_nonneg(cx, y)) out.nonneg |= (uint32_t)1 << k;
+                if (k >= 0 && int_slot_nonneg(cx, y)) out.nonneg |= (LinkSet)1 << k;
             }
         }
     }
@@ -7016,7 +7019,7 @@ static LinkedSlots find_linked_slots(const CheckCtx *cx, ZeroTest (*ztests)[MAX_
             if ((s & NEG_SLOT(0)) || !cx->is_exposed[s]) continue;
             add_exposed(&out, s, true);
             int x = linked_index(&out, s);
-            if (x >= 0 && int_slot_nonneg(cx, s)) out.nonneg |= (uint32_t)1 << x;
+            if (x >= 0 && int_slot_nonneg(cx, s)) out.nonneg |= (LinkSet)1 << x;
         }
     }
     add_negated(cx, &out, first_exposed, ztests, n_ztests);
@@ -7036,7 +7039,7 @@ static LinkedSlots find_linked_slots(const CheckCtx *cx, ZeroTest (*ztests)[MAX_
             if (s < cx->t->n_locals && cx->is_exposed[s]) add_exposed(&out, s, false);
         }
     }
-    uint32_t all = out.count == 32 ? UINT32_MAX : ((uint32_t)1 << out.count) - 1;
+    LinkSet all = out.count == MAX_LINKED ? ALL_LINKED : ((LinkSet)1 << out.count) - 1;
     if (out.ints == all || out.count < 2) out.count = 0;   // No pointer to tell about
     if (out.count == 0) out.ints = out.negs = out.exposed = 0;
     return out;
@@ -7052,10 +7055,10 @@ static bool apply_zero_tests(const LinkedSlots *ls, NullLinks *links, SlotInfo *
         if (a < 0) continue;
         IntFact f = then_edge ? tests[k].if_true : tests[k].if_false;
         if (f == FACT_ZERO || f == FACT_NONPOS) {
-            links->implies[a] = UINT32_MAX;
-            links->never |= (uint32_t)1 << a;
-            if (f == FACT_ZERO) links->nz_ok |= (uint32_t)1 << a;
-            else links->nz_ok &= ~((uint32_t)1 << a);
+            links->implies[a] = ALL_LINKED;
+            links->never |= (LinkSet)1 << a;
+            if (f == FACT_ZERO) links->nz_ok |= (LinkSet)1 << a;
+            else links->nz_ok &= ~((LinkSet)1 << a);
             continue;
         }
         bool nonzero_will_do = (ls->nonneg >> a & 1) || (links->nz_ok >> a & 1);
@@ -7065,7 +7068,7 @@ static bool apply_zero_tests(const LinkedSlots *ls, NullLinks *links, SlotInfo *
             return false;
         }
         for (int b = 0; b < ls->count; b++) {
-            links->implies[b] |= (uint32_t)1 << a;
+            links->implies[b] |= (LinkSet)1 << a;
             if (!(links->implies[a] >> b & 1) || (ls->ints >> b & 1)) continue;
             SlotInfo *si = &edge[ls->slot[b]];
             if (si->state == STATE_BOTTOM || si->null != NULL_MAYBE) continue;
@@ -7085,18 +7088,18 @@ static bool is_surely_set(const SlotInfo *si) { return si->state != STATE_BOTTOM
 
 // Adds what the state of the pointers themselves says
 static void links_from_state(const LinkedSlots *ls, NullLinks *links, const SlotInfo *slots) {
-    uint32_t set = 0;
+    LinkSet set = 0;
     for (int k = 0; k < ls->count; k++) {
-        if (!(ls->ints >> k & 1)) set |= (uint32_t)is_surely_set(&slots[ls->slot[k]]) << k;
+        if (!(ls->ints >> k & 1)) set |= (LinkSet)is_surely_set(&slots[ls->slot[k]]) << k;
     }
     for (int k = 0; k < ls->count; k++) {
         if (ls->ints >> k & 1) {
             links->implies[k] |= set;   // What its state says is not kept
         } else if (ls->exposed >> k & 1) {
-            links->implies[k] = set | (uint32_t)1 << k;   // It may become set unseen
+            links->implies[k] = set | (LinkSet)1 << k;   // It may become set unseen
         } else if (is_surely_null(&slots[ls->slot[k]])) {
-            links->implies[k] = UINT32_MAX;
-            links->never |= (uint32_t)1 << k;
+            links->implies[k] = ALL_LINKED;
+            links->never |= (LinkSet)1 << k;
         } else {
             links->implies[k] |= set;
         }
@@ -7134,13 +7137,13 @@ static void links_transfer_inner(const LinkedSlots *ls, NullLinks *links, const 
     int x = linked_index(ls, is_dead ? st->dead_local : st->assign.lhs.local), y = -1;
     if (x < 0) return;
     if (!is_dead && (ls->ints >> x & 1)) {
-        uint32_t bit = (uint32_t)1 << x;
+        LinkSet bit = (LinkSet)1 << x;
         long long c;
         // It may not be above 0 now: nothing implies that it is
         for (int a = 0; a < ls->count; a++) if (a != x) links->implies[a] &= ~bit;
         if (st->assign.rhs.kind == MIR_RV_USE && const_int(st->assign.rhs.use, &c)) {
             bool is_pos = (ls->nonneg >> x & 1) ? c != 0 : c > 0;
-            links->implies[x] = is_pos ? bit : UINT32_MAX;
+            links->implies[x] = is_pos ? bit : ALL_LINKED;
             if (!is_pos) links->never |= bit;
             links->nz_ok = c >= 0 ? links->nz_ok | bit : links->nz_ok & ~bit;
             if (is_pos) {
@@ -7156,7 +7159,7 @@ static void links_transfer_inner(const LinkedSlots *ls, NullLinks *links, const 
             // the value above 0.
             MirOperand ops[2];
             int n_ops = nonzero_operands(ls->body, ls->slot[x], &st->assign.rhs, ops);
-            uint32_t keep = 0;
+            LinkSet keep = 0;
             bool is_self = false, nz_ok = true;
             bool keeps_sign = false;
             if (st->assign.rhs.kind == MIR_RV_CAST) {
@@ -7171,7 +7174,7 @@ static void links_transfer_inner(const LinkedSlots *ls, NullLinks *links, const 
                 // If it is not 0, nor are these operands: what they imply holds where they do
                 nz_ok = nz_ok && (links->nz_ok >> y & 1);
                 if (y == x) is_self = true;
-                else keep |= (links->implies[y] & ~bit) | (uint32_t)1 << y;
+                else keep |= (links->implies[y] & ~bit) | (LinkSet)1 << y;
             }
             links->implies[x] = (is_self ? links->implies[x] : 0) | keep | bit;
             links->nz_ok = nz_ok ? links->nz_ok | bit : links->nz_ok & ~bit;
@@ -7184,8 +7187,8 @@ static void links_transfer_inner(const LinkedSlots *ls, NullLinks *links, const 
         y = linked_index(ls, slot_of_place(t, st->assign.rhs.use.place));
     }
     if (x == y) return;
-    uint32_t bit = (uint32_t)1 << x;
-    if (y >= 0) links->implies[x] = links->implies[y] | (uint32_t)1 << y;
+    LinkSet bit = (LinkSet)1 << x;
+    if (y >= 0) links->implies[x] = links->implies[y] | (LinkSet)1 << y;
     else links->implies[x] = 0;
     bool nz_ok = y < 0 || (links->nz_ok >> y & 1);
     links->nz_ok = nz_ok ? links->nz_ok | bit : links->nz_ok & ~bit;
@@ -7199,7 +7202,7 @@ static void links_transfer_inner(const LinkedSlots *ls, NullLinks *links, const 
 
 // Updates entry `nx`, `!rc`, for `st`, which sets `rc` (or ends it) and has led to `after`
 static void neg_transfer(const LinkedSlots *ls, NullLinks *links, const SlotInfo *after, const MirStmt *st, int nx) {
-    uint32_t bit = (uint32_t)1 << nx;
+    LinkSet bit = (LinkSet)1 << nx;
     long long c;
     links->never &= ~bit;
     links->nz_ok |= bit;
@@ -7208,7 +7211,7 @@ static void neg_transfer(const LinkedSlots *ls, NullLinks *links, const SlotInfo
     if (st->kind == MIR_STMT_STORAGE_DEAD) return;
     if (st->assign.rhs.kind == MIR_RV_USE && const_int(st->assign.rhs.use, &c)) {
         if (c != 0) {
-            links->implies[nx] = UINT32_MAX;   // `rc` is not 0: its being 0 implies anything
+            links->implies[nx] = ALL_LINKED;   // `rc` is not 0: its being 0 implies anything
             links->never |= bit;
             return;
         }
@@ -7220,12 +7223,12 @@ static void neg_transfer(const LinkedSlots *ls, NullLinks *links, const SlotInfo
 // Forgets the integers that `st`, which has led to the state `after`, may set unseen
 static void forget_exposed_ints(const CheckCtx *cx, const LinkedSlots *ls, NullLinks *links, const SlotInfo *after,
                                 const MirStmt *st) {
-    uint32_t gone = ls->exposed & ls->ints;
+    LinkSet gone = ls->exposed & ls->ints;
     if (!gone || !may_set_exposed_int(cx, st)) return;
     links->never &= ~gone;
     links->nz_ok |= gone;
     for (int a = 0; a < ls->count; a++) {
-        if (gone >> a & 1) links->implies[a] = (uint32_t)1 << a;
+        if (gone >> a & 1) links->implies[a] = (LinkSet)1 << a;
         else links->implies[a] &= ~gone;
     }
     links_from_state(ls, links, after);
@@ -7256,9 +7259,9 @@ static void links_transfer(const CheckCtx *cx, const LinkedSlots *ls, NullLinks 
                     ? linked_index(ls, slot_of_place(t, from.place)) : -1;
         copies_never = y >= 0 && (links->never >> y & 1) && (!is_cast || ((ls->ints >> y & 1) && (ls->nonneg >> y & 1)));
     }
-    links->never &= ~((uint32_t)1 << x);
+    links->never &= ~((LinkSet)1 << x);
     links_transfer_inner(ls, links, t, after, st);
-    if (copies_never) links->never |= (uint32_t)1 << x;
+    if (copies_never) links->never |= (LinkSet)1 << x;
     keep_never(ls, links);
 }
 
@@ -7480,7 +7483,7 @@ static void mir_check_body(const MirModule *mir, const MirBody *body, DiagEngine
     NullLinks *links_in = linked.count ? xmalloc(n_blocks * sizeof(NullLinks)) : NULL, links = {0};
     if (links_in) {
         memset(links_in, 0xff, n_blocks * sizeof(NullLinks));
-        links.nz_ok = UINT32_MAX;   // Nothing is implied yet
+        links.nz_ok = ALL_LINKED;   // Nothing is implied yet
         links_in[0] = links;
     }
     // Each block's state at its start. What leaves a block goes into its successors' at once,
