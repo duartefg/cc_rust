@@ -6549,12 +6549,21 @@ static void forget_block_stores(const CheckCtx *cx, bool *is_set, const SlotInfo
 // of other entries then work for it.
 #define NEG_SLOT(s) ((s) | 0x80000000u)
 
+// A variable whose address is taken takes part as well, as in `rc = get(&p); if (rc) return rc;`.
+// Such an integer is forgotten wherever something may set it unseen, and in the end makes no
+// branch one that is not taken: another thread may set it. Such a pointer is trusted not to become null
+// unseen, as everywhere (see escape_slot), but it may become set, so it implies nothing.
+
 typedef struct {
     int count;
     uint32_t slot[MAX_LINKED];
     uint32_t ints;     // Bit k: `slot[k]` is an integer
     uint32_t nonneg;   // Bit k: an integer that is never below 0
     uint32_t negs;     // Bit k: `slot[k]` is `NEG_SLOT` of an integer: whether that one is 0
+    uint32_t exposed;  // Bit k: the address of the variable is taken
+    // Follow also the branches that `exposed` integers contradict. Only once all else is known:
+    // before that, a branch may look so because not every path to it has been followed.
+    bool takes_exposed;
     const MirBody *body;
 } LinkedSlots;
 
@@ -6576,9 +6585,26 @@ typedef struct {
 
 // Whether `slot` is an integer local that integer links can follow
 static bool is_linkable_int(const CheckCtx *cx, uint32_t s) {
-    if (s >= cx->t->n_locals || cx->is_exposed[s]) return false;
+    if (s >= cx->t->n_locals) return false;
     const HirType *ty = cx->body->locals[s].type;
     return ty && hir_is_integer(ty);
+}
+
+// Whether `st` may set an integer local whose address is taken, other than by its name
+static bool may_set_exposed_int(const CheckCtx *cx, const MirStmt *st) {
+    if (st->kind != MIR_STMT_ASSIGN) return false;
+    const MirRvalue *call = &st->assign.rhs;
+    if (call->kind == MIR_RV_CALL) {
+        if (call->call.atomic_op || find_flow(cx->flows, call) || !is_quiet_libc(call)) return true;
+        for (int a = 0; a < call->call.arg_count; a++) {   // `printf("%n", &rc)`
+            const HirType *ty = call->call.args[a].type;
+            if (type_is_pointer(ty) && !type_is_ptr_to_const(ty)) return true;
+        }
+    }
+    MirPlace lhs = st->assign.lhs;
+    if (!lhs.deref || (lhs.local < cx->t->n_locals && cx->body->locals[lhs.local].global)) return false;
+    const HirType *ty = mir_place_type(cx->body, lhs);   // An integer never holds a pointer
+    return !ty || (ty->kind != HIR_TY_POINTER && ty->kind != HIR_TY_FLOAT && ty->kind != HIR_TY_DOUBLE);
 }
 
 static bool const_int(MirOperand op, long long *v) {
@@ -6681,6 +6707,9 @@ static void collect_zero_tests(const CheckCtx *cx, const MirBasicBlock *bb, MirO
     if (if_true == FACT_UNKNOWN && if_false == FACT_UNKNOWN) return;
     uint32_t s = slot_of_place(t, op.place);
     if (s == NO_SLOT || slot_assigned_in(body, t, bb, s, pos, bb->stmt_count)) return;
+    for (int i = pos; cx->is_exposed[s] && i < bb->stmt_count; i++) {
+        if (may_set_exposed_int(cx, &bb->stmts[i])) return;
+    }
     // A named variable, or a temporary set in an earlier block: `switch (len & 15)` tests the
     // temporary in one block per `case`
     bool is_named = s < t->n_locals && !body->locals[s].is_temp;
@@ -6836,6 +6865,39 @@ static void add_linked(LinkedSlots *ls, uint32_t s, bool is_int) {
     ls->slot[ls->count++] = s;
 }
 
+// `!s` for each integer from entry `from` on that is tested for 0, with the tests turned
+// around. `if (rc)` says on its `else` edge that `!rc` is above 0.
+static void add_negated(const CheckCtx *cx, LinkedSlots *out, int from, ZeroTest (*ztests)[MAX_ZERO_TESTS],
+                        int *n_ztests) {
+    for (int k = from, n = out->count; k < n; k++) {
+        if (!(out->ints >> k & 1) || out->count == MAX_LINKED) continue;
+        uint32_t s = out->slot[k];
+        bool is_tested = false;
+        for (uint32_t b = 0; b < cx->body->block_count && !is_tested; b++) {
+            for (int j = 0; j < n_ztests[b]; j++) is_tested = is_tested || ztests[b][j].slot == s;
+        }
+        if (!is_tested) continue;
+        int x = out->count;
+        add_linked(out, NEG_SLOT(s), true);
+        out->nonneg |= (uint32_t)1 << x;
+        out->negs |= (uint32_t)1 << x;
+        out->exposed |= (out->exposed >> k & 1) << x;
+        for (uint32_t b = 0; b < cx->body->block_count; b++) {
+            for (int j = 0, nz = n_ztests[b]; j < nz && n_ztests[b] < MAX_ZERO_TESTS; j++) {
+                if (ztests[b][j].slot != s) continue;
+                ztests[b][n_ztests[b]++] = (ZeroTest){ NEG_SLOT(s), negated_fact(ztests[b][j].if_true),
+                                                       negated_fact(ztests[b][j].if_false) };
+            }
+        }
+    }
+}
+
+static void add_exposed(LinkedSlots *ls, uint32_t s, bool is_int) {
+    int n = ls->count;
+    add_linked(ls, s, is_int);
+    if (ls->count > n) ls->exposed |= (uint32_t)1 << n;
+}
+
 static bool int_slot_nonneg(const CheckCtx *cx, uint32_t s) {
     const HirType *ty = cx->body->locals[s].type;
     return ty->is_unsigned || ty->kind == HIR_TY_BOOL || (cx->never_negative && cx->never_negative[s]);
@@ -6896,10 +6958,11 @@ static LinkedSlots find_linked_slots(const CheckCtx *cx, ZeroTest (*ztests)[MAX_
         ZeroTest *zt = ztests[b];
         int nz = n_ztests[b] = block_zero_tests(cx, &cx->body->blocks[b], zt);
         for (int k = 0; k < nz; k++) {
+            any_int = true;
+            if (cx->is_exposed[zt[k].slot]) continue;   // Below
             add_linked(&out, zt[k].slot, true);
             int x = linked_index(&out, zt[k].slot);
             if (x >= 0 && int_slot_nonneg(cx, zt[k].slot)) out.nonneg |= (uint32_t)1 << x;
-            any_int = true;
         }
     }
     // And the integers whose value they take: in `bool ok = t && t->kind == 1;`, `ok` is a copy
@@ -6918,7 +6981,7 @@ static LinkedSlots find_linked_slots(const CheckCtx *cx, ZeroTest (*ztests)[MAX_
                                                                     : (MirOperand){ .kind = MIR_OP_CONST_INT };
                 if (from.kind != MIR_OP_COPY || from.place.deref || from.place.field) continue;
                 uint32_t y = from.place.local;
-                if (!is_linkable_int(cx, y) || linked_index(&out, y) >= 0) continue;
+                if (!is_linkable_int(cx, y) || cx->is_exposed[y] || linked_index(&out, y) >= 0) continue;
                 add_linked(&out, y, true);
                 int k = linked_index(&out, y);
                 if (k >= 0 && int_slot_nonneg(cx, y)) out.nonneg |= (uint32_t)1 << k;
@@ -6942,31 +7005,40 @@ static LinkedSlots find_linked_slots(const CheckCtx *cx, ZeroTest (*ztests)[MAX_
             }
         }
     }
-    // Last, so that they take no room from the others: `!rc` for each integer tested for 0, with
-    // the tests turned around. `if (rc)` says on its `else` edge that `!rc` is above 0.
-    for (int k = 0, n = out.count; k < n && any_int; k++) {
-        if (!(out.ints >> k & 1) || out.count == MAX_LINKED) continue;
-        uint32_t s = out.slot[k];
-        bool is_tested = false;
-        for (uint32_t b = 0; b < cx->body->block_count && !is_tested; b++) {
-            for (int j = 0; j < n_ztests[b]; j++) is_tested = is_tested || ztests[b][j].slot == s;
+    // After the others, so that they take no room from them
+    if (any_int) add_negated(cx, &out, 0, ztests, n_ztests);
+    // Last, the variables whose address is taken: integers tested for 0, and pointers set to
+    // null or tested, which those may tell about
+    int first_exposed = out.count;
+    for (uint32_t b = 0; b < cx->body->block_count; b++) {
+        for (int k = 0, nz = n_ztests[b]; k < nz; k++) {
+            uint32_t s = ztests[b][k].slot;
+            if ((s & NEG_SLOT(0)) || !cx->is_exposed[s]) continue;
+            add_exposed(&out, s, true);
+            int x = linked_index(&out, s);
+            if (x >= 0 && int_slot_nonneg(cx, s)) out.nonneg |= (uint32_t)1 << x;
         }
-        if (!is_tested) continue;
-        int x = out.count;
-        add_linked(&out, NEG_SLOT(s), true);
-        out.nonneg |= (uint32_t)1 << x;
-        out.negs |= (uint32_t)1 << x;
-        for (uint32_t b = 0; b < cx->body->block_count; b++) {
-            for (int j = 0, nz = n_ztests[b]; j < nz && n_ztests[b] < MAX_ZERO_TESTS; j++) {
-                if (ztests[b][j].slot != s) continue;
-                ztests[b][n_ztests[b]++] = (ZeroTest){ NEG_SLOT(s), negated_fact(ztests[b][j].if_true),
-                                                       negated_fact(ztests[b][j].if_false) };
-            }
+    }
+    add_negated(cx, &out, first_exposed, ztests, n_ztests);
+    for (uint32_t b = 0; b < cx->body->block_count && any_int; b++) {
+        const MirBasicBlock *bb = &cx->body->blocks[b];
+        for (int i = 0; i < bb->stmt_count; i++) {
+            const MirStmt *st = &bb->stmts[i];
+            if (st->kind != MIR_STMT_ASSIGN || st->assign.lhs.deref || st->assign.lhs.field) continue;
+            uint32_t s = st->assign.lhs.local;
+            if (cx->is_exposed[s] && st->assign.rhs.kind == MIR_RV_USE && is_null_const(st->assign.rhs.use) &&
+                slot_is_pointer(cx->body, cx->t, s)) add_exposed(&out, s, false);
+        }
+        NullTest tests[MAX_NULL_TESTS];
+        int n = block_null_tests(cx, bb, tests);
+        for (int k = 0; k < n; k++) {
+            uint32_t s = tests[k].slot;
+            if (s < cx->t->n_locals && cx->is_exposed[s]) add_exposed(&out, s, false);
         }
     }
     uint32_t all = out.count == 32 ? UINT32_MAX : ((uint32_t)1 << out.count) - 1;
     if (out.ints == all || out.count < 2) out.count = 0;   // No pointer to tell about
-    if (out.count == 0) out.ints = out.negs = 0;
+    if (out.count == 0) out.ints = out.negs = out.exposed = 0;
     return out;
 }
 
@@ -6988,7 +7060,10 @@ static bool apply_zero_tests(const LinkedSlots *ls, NullLinks *links, SlotInfo *
         }
         bool nonzero_will_do = (ls->nonneg >> a & 1) || (links->nz_ok >> a & 1);
         if (f != FACT_POS && !(f == FACT_NONZERO && nonzero_will_do)) continue;
-        if (links->never >> a & 1) return false;
+        if (links->never >> a & 1) {
+            if (ls->takes_exposed && (ls->exposed >> a & 1)) continue;
+            return false;
+        }
         for (int b = 0; b < ls->count; b++) {
             links->implies[b] |= (uint32_t)1 << a;
             if (!(links->implies[a] >> b & 1) || (ls->ints >> b & 1)) continue;
@@ -7017,6 +7092,8 @@ static void links_from_state(const LinkedSlots *ls, NullLinks *links, const Slot
     for (int k = 0; k < ls->count; k++) {
         if (ls->ints >> k & 1) {
             links->implies[k] |= set;   // What its state says is not kept
+        } else if (ls->exposed >> k & 1) {
+            links->implies[k] = set | (uint32_t)1 << k;   // It may become set unseen
         } else if (is_surely_null(&slots[ls->slot[k]])) {
             links->implies[k] = UINT32_MAX;
             links->never |= (uint32_t)1 << k;
@@ -7140,10 +7217,27 @@ static void neg_transfer(const LinkedSlots *ls, NullLinks *links, const SlotInfo
     links_from_state(ls, links, after);   // What is set where it gets its value
 }
 
+// Forgets the integers that `st`, which has led to the state `after`, may set unseen
+static void forget_exposed_ints(const CheckCtx *cx, const LinkedSlots *ls, NullLinks *links, const SlotInfo *after,
+                                const MirStmt *st) {
+    uint32_t gone = ls->exposed & ls->ints;
+    if (!gone || !may_set_exposed_int(cx, st)) return;
+    links->never &= ~gone;
+    links->nz_ok |= gone;
+    for (int a = 0; a < ls->count; a++) {
+        if (gone >> a & 1) links->implies[a] = (uint32_t)1 << a;
+        else links->implies[a] &= ~gone;
+    }
+    links_from_state(ls, links, after);
+    keep_never(ls, links);
+}
+
 // Updates `links` for `st`, which has led to the state `after`
-static void links_transfer(const LinkedSlots *ls, NullLinks *links, const SlotTable *t, const SlotInfo *after,
+static void links_transfer(const CheckCtx *cx, const LinkedSlots *ls, NullLinks *links, const SlotInfo *after,
                            const MirStmt *st) {
+    const SlotTable *t = cx->t;
     if (ls->count == 0) return;
+    forget_exposed_ints(cx, ls, links, after, st);
     bool is_dead = st->kind == MIR_STMT_STORAGE_DEAD;
     if (!is_dead && (st->kind != MIR_STMT_ASSIGN || st->assign.lhs.deref || st->assign.lhs.field)) return;
     int x = linked_index(ls, is_dead ? st->dead_local : st->assign.lhs.local);
@@ -7441,7 +7535,7 @@ static void mir_check_body(const MirModule *mir, const MirBody *body, DiagEngine
             bool ends = false;   // Nothing after `exit(1)` runs
             for (int s = 0; s < bb->stmt_count && !ends; s++) {
                 transfer_with_globals(&cx, cur, &bb->stmts[s]);
-                if (links_in) links_transfer(&linked, &links, &table, cur, &bb->stmts[s]);
+                if (links_in) links_transfer(&cx, &linked, &links, cur, &bb->stmts[s]);
                 if (stmt_is_noreturn(&bb->stmts[s])) {
                     memset(cur, 0, n_slots * sizeof(SlotInfo));
                     ends = true;
@@ -7487,6 +7581,7 @@ static void mir_check_body(const MirModule *mir, const MirBody *body, DiagEngine
                 }
             }
         }
+        if (!changed && linked.exposed && !linked.takes_exposed) linked.takes_exposed = changed = true;
     }
 
     if (never_null_out || summary || returns_nonnull) {
