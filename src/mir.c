@@ -2060,6 +2060,8 @@ typedef struct {
     bool may_free;       // It may free memory, or call a function that does
     bool allocates;      // It returns new memory, see find_allocators
     bool nonnull;        // An allocator whose result is never null, see find_allocator_nulls
+    bool nonzero;        // It returns an integer, never 0 if the parameters in `nonzero_if` are not
+    uint64_t nonzero_if;
 } ResultFlow;
 
 // A pointer in a global variable, `offset` bytes from its start
@@ -2243,6 +2245,7 @@ typedef struct {
     bool *null_reported;     // Per slot: a null error has named it
     bool emit_errors;
     const bool *never_negative;   // Per local: an integer that only counts up from 0, or NULL
+    const struct NonZero *nonzero;   // Per local, see find_nonzero_locals; or NULL
     SpanTable *spans;        // Of the spans that SlotInfo names; NULL where they are not needed
     const GlobalFacts *facts;     // Or NULL: nothing is known about other functions
     int body_index;               // Of `body` in the module
@@ -6318,6 +6321,181 @@ done:
     return result;
 }
 
+// ----------------------------------------------------------------------------
+// Integers that are never 0
+// ----------------------------------------------------------------------------
+//
+// SQLite sets its error codes with calls: `rc = SQLITE_CORRUPT_BKPT;` is
+// `rc = sqlite3CorruptError(__LINE__);`, which returns `sqlite3ReportError(11, ...)`, which
+// returns its first parameter. So for each function that returns an integer, this works out
+// whether that is never 0, given that some of its parameters are not.
+
+typedef struct NonZero {
+    bool holds;        // The value is not 0 if none of `params` is
+    uint64_t params;   // Bit i: parameter i, as ResultFlow counts them
+} NonZero;
+
+static bool is_plain_copy(MirOperand op) {
+    return op.kind == MIR_OP_COPY && !op.place.deref && !op.place.field;
+}
+
+// Whether a value of type `from` that is not 0 is not 0 as a `to` either
+static bool keeps_nonzero(const HirType *from, const HirType *to) {
+    return from && to && hir_is_integer(from) && hir_is_integer(to) &&
+           (to->kind == HIR_TY_BOOL || to->size >= from->size);
+}
+
+// Of `op`, converted to type `to`, given what is known of the locals
+static NonZero nonzero_operand(const NonZero *locals, MirOperand op, const HirType *to) {
+    if (!to || !hir_is_integer(to)) return (NonZero){0};
+    if (op.kind == MIR_OP_CONST_INT) {
+        unsigned long long v = (unsigned long long)op.int_val;
+        if (to->kind != HIR_TY_BOOL && to->size < 8) v &= (1ULL << to->size * 8) - 1;
+        return (NonZero){ .holds = v != 0 };
+    }
+    if (!is_plain_copy(op) || !keeps_nonzero(op.type, to)) return (NonZero){0};
+    return locals[op.place.local];
+}
+
+// Of the value that a local of type `to` is set to
+static NonZero nonzero_rvalue(const ResultFlows *flows, const NonZero *locals, const MirRvalue *rhs, const HirType *to) {
+    if (rhs->kind == MIR_RV_USE) return nonzero_operand(locals, rhs->use, to);
+    if (rhs->kind == MIR_RV_CAST) return nonzero_operand(locals, rhs->cast_from, to);
+    if (rhs->kind != MIR_RV_CALL || rhs->call.atomic_op || !keeps_nonzero(rhs->call.result_type, to)) return (NonZero){0};
+    const ResultFlow *flow = find_flow(flows, rhs);
+    if (!flow || !flow->nonzero || flow->body->is_weak) return (NonZero){0};
+    NonZero out = { .holds = true };
+    for (int a = 0; a < 64 && flow->nonzero_if >> a; a++) {
+        if (!(flow->nonzero_if >> a & 1)) continue;
+        if (a >= rhs->call.arg_count) return (NonZero){0};
+        NonZero arg = nonzero_operand(locals, rhs->call.args[a], rhs->call.args[a].type);
+        if (!arg.holds) return (NonZero){0};
+        out.params |= arg.params;
+    }
+    return out;
+}
+
+// Per local that is in `wanted`, or that one of those is set to: whether every value it is ever
+// set to is not 0. The caller frees the result.
+static NonZero *find_nonzero_locals(const ResultFlows *flows, const MirBody *body, bool *wanted) {
+    NonZero *out = xcalloc(body->local_count + 1, sizeof(NonZero));
+    bool *is_set = xcalloc(body->local_count + 1, sizeof(bool)), *is_bad = xcalloc(body->local_count + 1, sizeof(bool));
+    for (bool changed = true; changed;) {
+        changed = false;
+        for (uint32_t b = 0; b < body->block_count; b++) {
+            for (int i = 0; i < body->blocks[b].stmt_count; i++) {
+                const MirStmt *st = &body->blocks[b].stmts[i];
+                if (st->kind != MIR_STMT_ASSIGN) continue;
+                const MirRvalue *rhs = &st->assign.rhs;
+                if (rhs->kind == MIR_RV_REF && !rhs->ref_place.deref) is_bad[rhs->ref_place.local] = true;
+                if (st->assign.lhs.deref) continue;
+                uint32_t l = st->assign.lhs.local;
+                is_set[l] = true;
+                if (st->assign.lhs.field) is_bad[l] = true;
+                if (!wanted[l]) continue;
+                for (int a = 0, n = rhs->kind == MIR_RV_CALL ? rhs->call.arg_count : 1; a < n; a++) {
+                    MirOperand from = rhs->kind == MIR_RV_CALL ? rhs->call.args[a] : rhs->kind == MIR_RV_USE ? rhs->use
+                                      : rhs->kind == MIR_RV_CAST ? rhs->cast_from : (MirOperand){ .kind = MIR_OP_CONST_INT };
+                    if (!is_plain_copy(from) || wanted[from.place.local]) continue;
+                    wanted[from.place.local] = changed = true;
+                }
+            }
+        }
+    }
+    // They hold until something sets the local to a value that may be 0
+    for (uint32_t l = 0; l < body->local_count; l++) {
+        const HirType *ty = body->locals[l].type;
+        bool is_param = body->locals[l].is_param;
+        int index = is_param ? param_index(body, l) : 0;
+        out[l].holds = wanted[l] && !is_bad[l] && !body->locals[l].global && ty && hir_is_integer(ty) &&
+                       (is_param ? index < 64 : is_set[l]);
+        if (out[l].holds && is_param) out[l].params = (uint64_t)1 << index;
+    }
+    for (bool changed = true; changed;) {
+        changed = false;
+        for (uint32_t b = 0; b < body->block_count; b++) {
+            for (int i = 0; i < body->blocks[b].stmt_count; i++) {
+                const MirStmt *st = &body->blocks[b].stmts[i];
+                if (st->kind != MIR_STMT_ASSIGN || st->assign.lhs.deref || !out[st->assign.lhs.local].holds) continue;
+                uint32_t l = st->assign.lhs.local;
+                NonZero v = nonzero_rvalue(flows, out, &st->assign.rhs, body->locals[l].type);
+                if (v.holds && !(v.params & ~out[l].params)) continue;
+                out[l].holds = v.holds;
+                out[l].params |= v.params;
+                changed = true;
+            }
+        }
+    }
+    free(is_set);
+    free(is_bad);
+    return out;
+}
+
+// Whether the integer that `body` returns is never 0
+static NonZero returns_nonzero(const ResultFlows *flows, const MirBody *body) {
+    NonZero out = { .holds = true };
+    bool *reached = xcalloc(body->block_count + 1, sizeof(bool)), *wanted = xcalloc(body->local_count + 1, sizeof(bool));
+    reached[0] = true;
+    for (bool changed = true; changed;) {
+        changed = false;
+        for (uint32_t b = 0; b < body->block_count; b++) {
+            const MirBasicBlock *bb = &body->blocks[b];
+            bool ends = !reached[b];
+            for (int i = 0; i < bb->stmt_count && !ends; i++) ends = stmt_is_noreturn(&bb->stmts[i]);
+            if (ends) continue;
+            const MirTerminator *term = &bb->terminator;
+            if (term->kind == MIR_TERM_RETURN) {
+                // Most functions end here: `return 0;`
+                if (!term->has_return_val || (term->return_val.kind != MIR_OP_CONST_INT && !is_plain_copy(term->return_val)) ||
+                    (term->return_val.kind == MIR_OP_CONST_INT &&
+                     !nonzero_operand(NULL, term->return_val, body->return_type).holds)) {
+                    out.holds = changed = false;
+                    break;
+                }
+                if (is_plain_copy(term->return_val)) wanted[term->return_val.place.local] = true;
+                continue;
+            }
+            MirBlockId to[2] = { b, b };
+            if (term->kind == MIR_TERM_GOTO) to[0] = term->goto_target;
+            if (term->kind == MIR_TERM_SWITCH_INT) {
+                to[0] = term->switch_int.then_bb;
+                to[1] = term->switch_int.else_bb;
+            }
+            for (int k = 0; k < 2; k++) {
+                if (reached[to[k]]) continue;
+                reached[to[k]] = changed = true;
+            }
+        }
+    }
+    NonZero *locals = out.holds ? find_nonzero_locals(flows, body, wanted) : NULL;
+    for (uint32_t b = 0; b < body->block_count && out.holds; b++) {
+        const MirTerminator *term = &body->blocks[b].terminator;
+        if (!reached[b] || term->kind != MIR_TERM_RETURN || !term->has_return_val) continue;
+        NonZero v = nonzero_operand(locals, term->return_val, body->return_type);
+        out.holds = v.holds;
+        out.params |= v.params;
+    }
+    free(locals);
+    free(reached);
+    free(wanted);
+    return out;
+}
+
+static void find_nonzero_results(MirModule *const *mods, ResultFlows *all) {
+    // What is known of callees helps their callers
+    for (bool changed = true; changed;) {
+        changed = false;
+        for (int i = 0; i < all->count; i++) {
+            ResultFlow *flow = &all->items[i];
+            if (flow->nonzero || !flow->body->return_type || !hir_is_integer(flow->body->return_type)) continue;
+            NonZero result = returns_nonzero(mods[flow->module]->flows, flow->body);
+            if (!result.holds) continue;
+            flow->nonzero_if = result.params;
+            flow->nonzero = changed = true;
+        }
+    }
+}
+
 static void find_allocators(MirModule *const *mods, int mod_count, ResultFlows *all) {
     // An allocator may call another: callees are found first
     for (bool changed = true; changed;) {
@@ -6403,6 +6581,7 @@ void mir_infer_flows(MirModule *const *mods, int mod_count, Arena *arena) {
         }
     }
     find_allocators(mods, mod_count, &all);
+    find_nonzero_results(mods, &all);
     for (int m = 0; m < mod_count; m++) {
         for (int i = 0; i < mods[m]->body_count; i++) {
             if (mods[m]->bodies[i]->block_count == 0) continue;
@@ -7201,7 +7380,7 @@ static void links_transfer_inner(const LinkedSlots *ls, NullLinks *links, const 
 }
 
 // Updates entry `nx`, `!rc`, for `st`, which sets `rc` (or ends it) and has led to `after`
-static void neg_transfer(const LinkedSlots *ls, NullLinks *links, const SlotInfo *after, const MirStmt *st, int nx) {
+static void neg_transfer(const CheckCtx *cx, const LinkedSlots *ls, NullLinks *links, const SlotInfo *after, const MirStmt *st, int nx) {
     LinkSet bit = (LinkSet)1 << nx;
     long long c;
     links->never &= ~bit;
@@ -7209,12 +7388,13 @@ static void neg_transfer(const LinkedSlots *ls, NullLinks *links, const SlotInfo
     for (int a = 0; a < ls->count; a++) if (a != nx) links->implies[a] &= ~bit;   // It may not be 0 now
     links->implies[nx] = bit;
     if (st->kind == MIR_STMT_STORAGE_DEAD) return;
+    NonZero v = nonzero_rvalue(cx->flows, cx->nonzero, &st->assign.rhs, cx->body->locals[st->assign.lhs.local].type);
+    if (v.holds && v.params == 0) {
+        links->implies[nx] = ALL_LINKED;   // `rc` is not 0: its being 0 implies anything
+        links->never |= bit;
+        return;
+    }
     if (st->assign.rhs.kind == MIR_RV_USE && const_int(st->assign.rhs.use, &c)) {
-        if (c != 0) {
-            links->implies[nx] = ALL_LINKED;   // `rc` is not 0: its being 0 implies anything
-            links->never |= bit;
-            return;
-        }
         for (int a = 0; a < ls->count; a++) links->implies[a] |= bit;   // It is 0, whatever else holds
     }
     links_from_state(ls, links, after);   // What is set where it gets its value
@@ -7246,7 +7426,7 @@ static void links_transfer(const CheckCtx *cx, const LinkedSlots *ls, NullLinks 
     int x = linked_index(ls, is_dead ? st->dead_local : st->assign.lhs.local);
     if (x < 0) return;
     int nx = ls->negs ? linked_index(ls, NEG_SLOT(ls->slot[x])) : -1;
-    if (nx >= 0) neg_transfer(ls, links, after, st, nx);
+    if (nx >= 0) neg_transfer(cx, ls, links, after, st, nx);
     // It changes. A copy of what is never true is not true either, nor a cast of an integer that
     // is 0 for sure: one never below 0 and not above it.
     bool copies_never = false;
@@ -7480,6 +7660,16 @@ static void mir_check_body(const MirModule *mir, const MirBody *body, DiagEngine
     ZeroTest (*ztests)[MAX_ZERO_TESTS] = xmalloc(n_blocks * sizeof(*ztests));
     int *n_ztests = xmalloc(n_blocks * sizeof(int));
     LinkedSlots linked = find_linked_slots(&cx, ztests, n_ztests);
+    NonZero *nonzero = NULL;
+    if (linked.negs) {
+        bool *wanted = xcalloc(body->local_count + 1, sizeof(bool));
+        for (int k = 0; k < linked.count; k++) {
+            if (linked.negs >> k & 1) wanted[linked.slot[k] & ~NEG_SLOT(0)] = true;
+        }
+        nonzero = find_nonzero_locals(cx.flows, body, wanted);
+        free(wanted);
+    }
+    cx.nonzero = nonzero;
     NullLinks *links_in = linked.count ? xmalloc(n_blocks * sizeof(NullLinks)) : NULL, links = {0};
     if (links_in) {
         memset(links_in, 0xff, n_blocks * sizeof(NullLinks));
@@ -7602,6 +7792,7 @@ static void mir_check_body(const MirModule *mir, const MirBody *body, DiagEngine
         free(cx.null_reported);
         free(is_exposed);
         free(never_negative);
+        free(nonzero);
         free(ztests);
         free(n_ztests);
         free(links_in);
@@ -7622,6 +7813,7 @@ static void mir_check_body(const MirModule *mir, const MirBody *body, DiagEngine
     free(cx.null_reported);
     free(is_exposed);
     free(never_negative);
+    free(nonzero);
     free(ztests);
     free(n_ztests);
     free(links_in);
